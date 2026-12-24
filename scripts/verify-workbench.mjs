@@ -169,6 +169,8 @@ console.log('PASS section segments', slice.length/6);
 const exportStl = () => call('export_crown', {format:'stl'});
 const initial = await exportStl();
 if(process.argv.includes('--review')) {
+  const {checkGeneratedBrush}=await import('./check-generated-brush.mjs');
+  await checkGeneratedBrush(call,design,tooth,initial);
   const {checkCrownReview}=await import('./check-crown-review.mjs');
   await checkCrownReview(call,design,tooth,initial);
 }

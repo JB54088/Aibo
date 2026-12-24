@@ -61,6 +61,7 @@ interface ViewportProps {
   transformMode: TransformMode;
   transformEnabled: boolean;
   /** 任务 6：牙冠局部雕刻笔刷——开启时在牙冠表面按住左键拖动即形变表面 */
+  crownOuterOffset: number;
   brushStamp: boolean;
   deformBrush: boolean;
   sculptStrength: number;
@@ -115,6 +116,7 @@ interface Live extends MarginScene {
   deformBrush: boolean;
   modelRadius: number;
   onMarginEnd: (cancelled: boolean) => void;
+  crownOuterOffset: number;
   brushStamp: boolean;
   sculptMode: boolean;
   sculptRadius: number;
@@ -200,6 +202,7 @@ export default function Viewport({
   crownTransform,
   transformMode,
   transformEnabled,
+  crownOuterOffset = 0,
   brushStamp,
   deformBrush = false,
   sculptStrength = 0.6,
@@ -248,6 +251,7 @@ export default function Viewport({
     marginSnap: true,
     marginPending: false,
     onMarginEnd: () => {},
+    crownOuterOffset: 0,
     brushStamp: false,
     sculptMode: false,
     sculptRadius: 1.5,
@@ -304,6 +308,7 @@ export default function Viewport({
     live.onSculpt = onSculpt;
     live.onSculptStart = onSculptStart;
     live.onSculptEnd = onSculptEnd;
+    live.crownOuterOffset = crownOuterOffset;
     live.brushStamp = brushStamp;
     live.deformBrush = deformBrush;
     live.sculptMode = sculptMode;
@@ -495,6 +500,10 @@ export default function Viewport({
       const p = hit.point.clone().sub(st.content.position);
       b.position.copy(p);
       b.scale.setScalar(Math.max(st.sculptRadius, 0.05));
+      if (hit.face && st.crownObj) {
+        const local = st.crownObj.worldToLocal(hit.point.clone());
+        b.project(st.crownObj.geometry, local, hit.face, st.crownOuterOffset);
+      }
       const normal = hit.normal ?? hit.face?.normal;
       const n = normal
         ? normal.clone().transformDirection(hit.object.matrixWorld)
@@ -1471,6 +1480,7 @@ export default function Viewport({
     brush.scale.setScalar(Math.max(sculptRadius, 0.05));
     brush.settings(deformBrush, sculptStrength);
     if (!sculptMode || !crown || !showCrown) brush.visible = false;
+    else live.refreshHover?.();
   }, [sculptMode, sculptRadius, sculptStrength, deformBrush, crown, showCrown]);
 
   // 任务 9：选中目标牙叠加网格（数据修整对象；稍微偏移深度避免与原网格 z-fighting）

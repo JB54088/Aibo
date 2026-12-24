@@ -30,6 +30,7 @@ import JawSimulator from './components/JawSimulator';
 import Requirements from './components/Requirements';
 import { Icon } from './components/Icon';
 import { occlusionMap } from './lib/occlusion';
+import {liveOverlay, type LiveRequest, type LiveOverlay} from './lib/liveContacts';
 import { displayMap, Profile, type SectionPlane } from './components/Inspection';
 import { Layer, Views, ToolPanel, MarginHelp, Stepper, BrushControls, BrushIcon, type Detector, type Tool } from './components/Workbench';
 import { defaults, type Plan, exportPlan, calculationKey } from './lib/prescription';
@@ -375,6 +376,8 @@ export default function App() {
   const [sculptStatus, setSculptStatus] = useState<string | null>(null);
   const [sculptSteps, setSculptSteps] = useState(0);
   const [sculptBusy, setSculptBusy] = useState(false);
+  const [strokeActive,setStrokeActive]=useState(false);
+  const [live,setLive]=useState<LiveOverlay>();
 
   // -------------------------------------------------------------------------
   // 任务 9：多文件叠加建模 / FDI 牙位划分 / 数据修整 / 冠编辑
@@ -1038,6 +1041,8 @@ export default function App() {
   /** 丢弃在途雕刻与撤销历史（设计被重新生成 / 变换 / 形态调整 / 边缘线编辑时调用）。 */
   const invalidateSculpt = () => {
     sculptEpochRef.current++;
+    setStrokeActive(false);
+    setLive(undefined);
     sculptQueueRef.current = [];
     strokeDirtyRef.current = false;
     setSculptSteps(0);
@@ -2107,7 +2112,19 @@ export default function App() {
   const prepCheck = tool === 'model' || (tool === 'margin' && detection === 'occlusion');
   const measured = prepCheck ? focus?.positions : crownBuffers?.positions;
   const threshold = detection === 'thickness' ? heatThreshold : occlusionThreshold;
-  const geometryBusy = sculptBusy || reconBusy || designBusy || crownEditBusy || transformBusy || shapeBusy || editBusy;
+  const geometryBusy = strokeActive || sculptBusy || reconBusy || designBusy || crownEditBusy || transformBusy || shapeBusy || editBusy;
+  // Keep the exact post-stroke checks out of the paint loop, including
+  // pauses between pointer events while the button is still held.
+  const liveRequest=useMemo<LiveRequest|undefined>(()=>{
+    if(prepCheck || pendingEdit || page!=='editor' || !sculptMode)return;
+    if(detection==='contacts' && importMode!=='crown')
+      return {side:contactSide,tooth,target:+plan.proximal,nearOnly:false};
+    if(detection==='occlusion' && !occlusionIssue)
+      return {side:'occlusion',tooth,opposing:oppositeIndex,target:threshold,nearOnly};
+  },[prepCheck,pendingEdit,page,sculptMode,detection,importMode,contactSide,tooth,plan.proximal,
+    occlusionIssue,oppositeIndex,threshold,nearOnly,sources]);
+  const liveRequestRef=useRef(liveRequest);
+  liveRequestRef.current=liveRequest;
   const {review,error:reviewError,recheck:repeatReview}=useCrownReview({
     client:clientRef.current,positions:crownBuffers?.positions,tooth,sources,guidance,
     minimum:design?+plan.minimum:heatThreshold,proximal:+plan.proximal,occlusal:+plan.occlusal,
@@ -2524,7 +2541,7 @@ export default function App() {
   /** 任务 8：导出当前牙冠（已生成或导入编辑后）为 STL / PLY / OBJ 并触发下载。 */
   const exportCrown = async (format: 'stl' | 'ply' | 'obj') => {
     const client = clientRef.current;
-    if (!client || locked || pendingEdit || !review?.complete || !review.closed) return;
+    if (!client || locked || pendingEdit || !review?.complete || !review.closed || review.selfIntersection) return;
     setExportBusy(true);
     setExportStatus(null);
     try {
@@ -2654,12 +2671,15 @@ export default function App() {
           }
           continue;
         }
+        const request=liveRequestRef.current;
         if (!crownMode && crownOverride) {
           try {
             const res = await client.call<EditResult>('shell_brush', {
+              live:request,
               hit:item.hit, delta:item.delta, mode:item.mode, radius:item.radius, strength:item.strength,
             });
             if (epoch !== sculptEpochRef.current) return;
+            setLive(prev=>liveOverlay(request,res.positions,res.live,prev));
             applyCrownOverride(res, crownOverride.indices, true);
             setSculptStatus(null);
           } catch (err) {
@@ -2672,6 +2692,7 @@ export default function App() {
           // 任务 8：导入牙冠的真实顶点编辑（拖动形变 / 平滑），撤销步数由算法返回
           try {
             const res = await client.call<EditResult>('crown_sculpt', {
+              live:request,
               hit: item.hit,
               delta: item.delta,
               radius: item.radius,
@@ -2679,6 +2700,7 @@ export default function App() {
               smooth: brushKindRef.current === 'smooth',
             });
             if (epoch !== sculptEpochRef.current) return;
+            setLive(prev=>liveOverlay(request,res.positions,res.live,prev));
             applyEditResult(res);
             setSculptStatus(null);
           } catch (err) {
@@ -2690,6 +2712,7 @@ export default function App() {
         }
         try {
           const res = await client.call<SculptResult>('sculpt_crown', {
+            live:request,
             mode: item.mode,
             hit: item.hit,
             delta: item.delta,
@@ -2697,6 +2720,7 @@ export default function App() {
             strength: item.strength,
           });
           if (epoch !== sculptEpochRef.current) return;
+          setLive(prev=>liveOverlay(request,res.crownPositions,res.live,prev));
           strokeDirtyRef.current = true;
           setSculptStatus(null);
           setDesign((prev) =>
@@ -2732,6 +2756,7 @@ export default function App() {
   };
 
   const handleSculptStart = () => {
+    setStrokeActive(true);
     strokeDirtyRef.current = false;
     sculptQueueRef.current.push({ kind: 'begin' });
     void drainSculptQueue();
@@ -2750,6 +2775,7 @@ export default function App() {
   };
 
   const handleSculptEnd = () => {
+    setStrokeActive(false);
     sculptQueueRef.current.push({ kind: 'end' });
     void drainSculptQueue();
   };
@@ -2942,6 +2968,7 @@ export default function App() {
     editBusy ||
     transformBusy ||
     shapeBusy ||
+    strokeActive ||
     sculptBusy ||
     axisBusy ||
     crownEditBusy ||
@@ -3383,9 +3410,12 @@ export default function App() {
   const editing = !showSetup && !inOverview && (!!selected || !!crownBuffers) && !inspectBoth;
   const currentHeat = heat && heat.prep === prepCheck && detection === heat.mode &&
     heat.positions === measured && heat.threshold === threshold ? heat : null;
+  const liveMap=live && live.request===liveRequest && live.positions===measured &&
+    (detection==='contacts' ? !review&&!reviewError : !currentHeat&&!heatStatus) ? live : undefined;
+  const previewGap=liveMap?.request.side==='occlusion' ? liveMap : undefined;
   const gaps = useMemo(() => currentHeat?.mode === 'occlusion' ?
-    occlusionMap(currentHeat.values,currentHeat.threshold,nearOnly) : null,[currentHeat,nearOnly]);
-  const occlusalSamples = currentHeat ? currentHeat.vertexCount -
+    occlusionMap(currentHeat.values,currentHeat.threshold,nearOnly) : previewGap,[currentHeat,nearOnly,previewGap]);
+  const occlusalSamples = gaps ? gaps.colors.length/3 -
     (prepCheck ? 0 : editCrown?.outerOffset ?? crownOverride?.outerOffset ?? design?.innerVertexCount ?? 0) : 0;
   const heatColors = gaps?.colors ?? currentHeat?.colors;
   const checkOcclusion = () => {
@@ -3429,16 +3459,17 @@ export default function App() {
       setView({id:9});
     }
   };
-  const readings = useMemo(() => currentSide?{values:currentSide.values,prep:false,checkFront:inOverview && multiTooth}:currentHeat && currentHeat.positions === measured ?
+  const readings = useMemo(() => liveMap?{values:liveMap.values,prep:false,checkFront:inOverview && multiTooth}:
+    currentSide?{values:currentSide.values,prep:false,checkFront:inOverview && multiTooth}:currentHeat && currentHeat.positions === measured ?
     {values:currentHeat.values,prep:prepCheck,checkFront:inOverview && multiTooth} : null,
-    [currentSide,currentHeat,measured,prepCheck,inOverview,multiTooth]);
+    [liveMap,currentSide,currentHeat,measured,prepCheck,inOverview,multiTooth]);
   const sinkLine = useMemo(() => tool !== 'sink' ? null :
     appliedSink && sinkLayers[2] ? {points:appliedSink.after,applied:true} :
     preview && sinkLayers[1] ? {points:preview.points,applied:false} : null,
     [tool,appliedSink,sinkLayers,preview]);
   const mapLimit=currentHeat?.limit ?? (detection === 'thickness' ? Math.max(1,threshold*2) : Math.max(0.4,threshold));
   const nearLabel = threshold.toFixed(2);
-  const updatingGaps = !gaps || heatBusy || geometryBusy;
+  const updatingGaps = !gaps || (!previewGap && (heatBusy || geometryBusy));
   const compactGaps = editing && group === 1 && toolsOpen && !wide;
   const gapDetails = !updatingGaps && gaps && <>
     <div className="gap-count">≤ {nearLabel} mm · {gaps.near.toLocaleString()} / {gaps.valid.toLocaleString()} 个测点</div>
@@ -3456,8 +3487,8 @@ export default function App() {
       <button aria-pressed={nearOnly} onClick={()=>setNearOnly(true)}>仅看阈值内</button>
     </div>
     <div className="gap-readout" role="status">
-      <span>{prepCheck ? '预备体' : tooth+' 号冠'} · 最小间隙</span>
-      <strong>{updatingGaps ? '更新中…' : gaps?.min?.toFixed(3) + ' mm'}</strong>
+      <span>{prepCheck ? '预备体' : tooth+' 号冠'} · {previewGap?'顶点预览':'最小间隙'}</span>
+      <strong>{updatingGaps ? '更新中…' : mm(gaps?.min)}</strong>
     </div>
     <div className={'gap-palette'+(nearOnly?' near-only':'')} aria-hidden="true"/>
     <div className={'gap-ticks'+(nearOnly?' near-only':'')}>
@@ -3467,6 +3498,7 @@ export default function App() {
     {!compactGaps && gapDetails}
   </>;
   const inspectionPanel=detection==='contacts' ? <ContactPanel report={review} error={reviewError}
+      preview={liveMap}
       side={contactSide} change={setContactSide} recheck={repeatReview} disabled={locked||!!pendingEdit}
       adapt={()=>void applyLocalEdit()} status={crownEditStatus}/>
     :detection==='slice' ? <div className="inspect-body">
@@ -3764,6 +3796,7 @@ export default function App() {
               patchFaces={patchFaces}
               colorArch={!!design && !trimView && !inOverview && !inspectBoth}
               opposingSource={oppositeIndex}
+              crownOuterOffset={editCrown?.outerOffset ?? crownOverride?.outerOffset ?? design?.innerVertexCount ?? 0}
               brushStamp={!direct && crownBrush !== 0}
               deformBrush={brushIndex === 0}
               sculptStrength={sculptStrength}
@@ -3818,7 +3851,7 @@ export default function App() {
               sculptRadius={sculptRadius}
               focus={focus}
               focusColors={currentHeat?.prep ? heatColors ?? null : focusColors ?? focus?.scanColors}
-              crownColors={neighborColors??featureColors??(currentHeat && !currentHeat.prep ? heatColors ?? null : null)}
+              crownColors={liveMap?.colors??neighborColors??featureColors??(currentHeat && !currentHeat.prep ? heatColors ?? null : null)}
               sectionSegments={detection === 'slice' ? sliceSegments : null}
               reconBrushMode={reconBrushMode}
               onReconBrush={(p) => void handleReconBrush(p)}
@@ -4175,13 +4208,13 @@ export default function App() {
                             个三角面。导出前请复核牙位、厚度及咬合。
                           </p>
                           <div className="transform-box" data-testid="export-panel">
-                            <h3>{needsContactReview ? '导出待复核草稿' : '导出牙冠模型'}</h3>
+                            <h3>{review?.selfIntersection?'检测到自交，已暂停导出':needsContactReview ? '导出待复核草稿' : '导出牙冠模型'}</h3>
                             <div className="row-actions">
                               <button
                                 type="button"
                                 className="btn"
                                 data-testid="export-stl"
-                                disabled={!review?.complete || !review.closed || locked || !!pendingEdit}
+                                disabled={!review?.complete || !review.closed || !!review.selfIntersection || locked || !!pendingEdit}
                                 onClick={() => void exportCrown('stl')}
                               >
                                 {needsContactReview?'草稿':'导出'} STL
@@ -4190,7 +4223,7 @@ export default function App() {
                                 type="button"
                                 className="btn"
                                 data-testid="export-ply"
-                                disabled={!review?.complete || !review.closed || locked || !!pendingEdit}
+                                disabled={!review?.complete || !review.closed || !!review.selfIntersection || locked || !!pendingEdit}
                                 onClick={() => void exportCrown('ply')}
                               >
                                 {needsContactReview?'草稿':'导出'} PLY
@@ -4199,7 +4232,7 @@ export default function App() {
                                 type="button"
                                 className="btn"
                                 data-testid="export-obj"
-                                disabled={!review?.complete || !review.closed || locked || !!pendingEdit}
+                                disabled={!review?.complete || !review.closed || !!review.selfIntersection || locked || !!pendingEdit}
                                 onClick={() => void exportCrown('obj')}
                               >
                                 {needsContactReview?'草稿':'导出'} OBJ

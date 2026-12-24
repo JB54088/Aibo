@@ -1,10 +1,9 @@
 //! Measurements and reversible edits on the current (possibly sculpted) crown.
-use super::super::{CrownBuildCache, build_vertex_adjacency};
+use super::super::{CrownBuildCache, brush::Walk};
 use super::{
     Bvh, CrownEditor, EditMeshResult, MarginTracerHandle, TriMesh, check_no_fold, limit_deformation,
 };
 use glam::DVec3;
-use std::{cmp::Reverse, collections::BinaryHeap};
 use wasm_bindgen::prelude::*;
 
 // A normal ray must *exit* material. An entry through a nearby fold on the
@@ -12,6 +11,7 @@ use wasm_bindgen::prelude::*;
 pub(super) fn wall_exit(
     mesh: &TriMesh,
     bvh: &Bvh,
+    neighbors: &[u32],
     i: usize,
     n: DVec3,
     orientation: f64,
@@ -29,6 +29,25 @@ pub(super) fn wall_exit(
             return None;
         }
         if dot > 0. && !mesh.triangles[face].contains(&(i as u32)) {
+            // A ray grazing a fold may exit through a neighbouring face and
+            // immediately re-enter through its edge mate. Without a partition
+            // we cannot identify an opposite wall here. Report missing coverage
+            // instead of skipping ahead to a more distant (thicker) surface.
+            // There is no lower distance cutoff: a single thin exit is valid.
+            let local = |tri: &[u32; 3]| tri.iter().any(|v| neighbors.contains(v));
+            let first = &mesh.triangles[face];
+            if local(first)
+                && let Some(next) = bvh.raycast(mesh, p + dir * (d + eps), dir)
+            {
+                let j = next.triangle as usize;
+                let second = &mesh.triangles[j];
+                if local(second)
+                    && second.iter().filter(|v| first.contains(v)).count() == 2
+                    && mesh.triangle_cross(j).dot(dir) * orientation < 0.
+                {
+                    return None;
+                }
+            }
             return Some(d);
         }
         // Only step through a local re-entry. Don't jump a cavity in a broken scan.
@@ -38,6 +57,34 @@ pub(super) fn wall_exit(
         start = d + eps;
     }
     None
+}
+
+#[cfg(test)]
+mod wall_tests {
+    use super::*;
+
+    // Two facets of a local crease, joined along (1, 2). The ray from
+    // vertex 0 towards +Z crosses both. Removing the second leaves a single
+    // real exit, which must be returned even at less than 0.01 mm.
+    #[test]
+    fn local_reentry_is_unknown_but_a_thin_single_exit_is_measured() {
+        let p = vec![
+            DVec3::ZERO,
+            DVec3::new(-1., -1., 0.007),
+            DVec3::new(1., -1., 0.007),
+            DVec3::new(0., 1., 0.009),
+            DVec3::new(0., 1., 0.011),
+            DVec3::new(0., -1., 0.),
+        ];
+        let mut mesh = TriMesh::new(p, vec![[0, 5, 1], [1, 2, 3], [2, 1, 4]]);
+        let measure = |m: &TriMesh| {
+            let adj = m.vertex_adjacency();
+            wall_exit(m, &Bvh::build(m), adj.neighbors(0), 0, -DVec3::Z, 1.)
+        };
+        assert_eq!(measure(&mesh), None);
+        mesh.triangles.pop();
+        assert!((measure(&mesh).unwrap() - 0.008).abs() < 1e-10);
+    }
 }
 
 struct Feature {
@@ -98,33 +145,8 @@ fn features(cache: &CrownBuildCache) -> Vec<Feature> {
         .collect()
 }
 
-// Dijkstra on the outer mesh avoids pulling the opposite side of a fissure.
-fn distances(mesh: &TriMesh, offset: usize, seeds: &[usize], radius: f64) -> Vec<f64> {
-    let adj = build_vertex_adjacency(mesh);
-    let mut dist = vec![f64::INFINITY; mesh.positions.len()];
-    let mut queue = BinaryHeap::new();
-    for &v in seeds {
-        dist[v] = 0.;
-        queue.push(Reverse((0_u64, v)));
-    }
-    while let Some(Reverse((bits, i))) = queue.pop() {
-        let d = f64::from_bits(bits);
-        if d > dist[i] {
-            continue;
-        }
-        for &v in &adj[i] {
-            let j = v as usize;
-            if j < offset {
-                continue;
-            }
-            let next = d + mesh.positions[i].distance(mesh.positions[j]);
-            if next < radius && next < dist[j] {
-                dist[j] = next;
-                queue.push(Reverse((next.to_bits(), j)));
-            }
-        }
-    }
-    dist
+pub(in super::super) fn anatomical_vertices(cache: &CrownBuildCache) -> Vec<usize> {
+    features(cache).into_iter().map(|f| f.index).collect()
 }
 
 #[wasm_bindgen]
@@ -190,8 +212,20 @@ impl CrownEditor {
             .filter(|m| m.index != seed)
             .map(|m| m.index)
             .collect();
-        let d = distances(&self.mesh, self.outer_offset, &[seed], radius);
-        let competing = distances(&self.mesh, self.outer_offset, &neighbors, radius * 2.);
+        let adjacency = self.mesh.vertex_adjacency();
+        let distances = |seeds: &[usize], radius| {
+            let mut walk = Walk::new(self.mesh.vertex_count());
+            walk.run(
+                &self.mesh,
+                &adjacency,
+                seeds.iter().map(|&s| (s, 0.)),
+                radius,
+                |i| i >= self.outer_offset,
+            );
+            walk.distance
+        };
+        let d = distances(&[seed], radius);
+        let competing = distances(&neighbors, radius * 2.);
         let direction = if f.axial {
             cache.placement.occlusal.normalize()
         } else {
