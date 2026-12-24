@@ -3,7 +3,7 @@ import * as THREE from 'three';
 import { MarginProbe, type MarginScene } from '../viewer/MarginProbe';
 import { DentalCameraControls } from '../viewer/DentalCameraControls';
 import { TransformControls } from 'three/examples/jsm/controls/TransformControls.js';
-import type { CrownPlacementData, MeshBuffers, OpenStlResult } from '../workers/worker';
+import type { AxisAnalyzeResult, CrownPlacementData, MeshBuffers, OpenStlResult } from '../workers/worker';
 import type { CrownTransform, TransformMode } from '../lib/transform';
 
 import type { SectionPlane } from './Inspection';
@@ -59,6 +59,7 @@ interface ViewportProps {
   focus?: MeshBuffers | null;
   /** 任务 9：选中牙网格顶点色（就位道倒凹热力图） */
   focusColors?: Float32Array | null;
+  survey?: AxisAnalyzeResult | null;
   /** 任务 9：牙冠顶点色（厚度 / 咬合热力图） */
   crownColors?: Float32Array | null;
   /** 任务 9：剖面图解线段（扁平 x1,y1,z1,x2,y2,z2 ...） */
@@ -179,6 +180,7 @@ export default function Viewport({
   sculptRadius,
   focus = null,
   focusColors = null,
+  survey = null,
   crownColors = null,
   sectionSegments = null,
   reconBrushMode = false,
@@ -1191,6 +1193,41 @@ export default function Viewport({
     if (handleGroupRef.current) handleGroupRef.current.visible = !hide && marginEditMode;
     if (seedRef.current) seedRef.current.visible = !hide && !!seed;
   }, [showCrown, crown, crownXray, marginPoints, marginHandles, seed, marginEditMode, marginView, alpha.focus]);
+
+  // The preparation and margin use the same parent and model coordinates.
+  // Depth-test sample points; only the two endpoints stay visible through the die.
+  useEffect(() => {
+    const root = liveRef.current.content;
+    const peak = survey?.overhang;
+    if (!root || !peak || !survey?.obstructions.length) return;
+    const group = new THREE.Group();
+    const dots = new THREE.BufferGeometry();
+    dots.setAttribute('position', new THREE.BufferAttribute(survey.obstructions, 3));
+    const samples = new THREE.Points(dots, new THREE.PointsMaterial({
+      color: 0xc300cb, size: 4, sizeAttenuation: false, depthWrite: false,
+    }));
+    samples.renderOrder = 20;
+    const endpoints = new THREE.BufferGeometry().setFromPoints([
+      new THREE.Vector3().fromArray(peak.point), new THREE.Vector3().fromArray(peak.marginPoint),
+    ]);
+    const through = { transparent: true, depthTest: false, depthWrite: false };
+    const guide = new THREE.Line(endpoints, new THREE.LineBasicMaterial({...through, color: 0xffffff}));
+    guide.renderOrder = 27;
+    const marks = new THREE.Points(endpoints, new THREE.PointsMaterial({
+      ...through, color: 0xcc00b6, size: 9, sizeAttenuation: false,
+    }));
+    marks.renderOrder = 28;
+    group.add(samples, guide, marks);
+    root.add(group);
+    return () => {
+      root.remove(group);
+      dots.dispose();
+      endpoints.dispose();
+      samples.material.dispose();
+      guide.material.dispose();
+      marks.material.dispose();
+    };
+  }, [survey, focus]);
 
   // 种子点标记
   useEffect(() => {

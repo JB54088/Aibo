@@ -9,6 +9,11 @@
 }
 .review small { color:#526680; font-size:11.5px; line-height:1.55 }
 .review p { margin:0 }
+.survey-panel { padding:9px 10px; margin:6px 0; border-radius:8px; background:#f3f6fb; overflow-wrap:anywhere }
+.survey-panel:empty { display:none }
+.survey-panel small { font-variant-numeric:tabular-nums }
+.survey-panel summary { cursor:pointer; color:#325998 }
+.survey-panel .line-action { margin:0 }
 .review .negative { color:#ad4026 }
 .review .map-label { flex-wrap:wrap; gap:4px; margin:0 }
 .review .feature-grid { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:5px }

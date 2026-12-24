@@ -1,4 +1,5 @@
 //! A constrained height-field intaglio surface, with exact margin positions.
+//! Aibo modification: expose the original seating and orientation checks before meshing.
 
 use std::{
     cmp::Ordering,
@@ -689,6 +690,39 @@ fn reject_reversed_prep(prep: &Region, axis: DVec3) -> Result<(), DesignError> {
     Ok(())
 }
 
+/// Evaluate the same constraints as the intaglio builder, without casting a grid.
+/// The callback receives every obstructing sample above the builder's threshold.
+/// A blocked margin remains measurable so a viewer can locate the failure.
+pub fn seating_check(
+    mesh: &TriMesh,
+    region: &[u32],
+    margin: &[DVec3],
+    axis: DVec3,
+    params: &InnerSurfaceParams,
+    mut report: impl FnMut(crate::MarginOverhang),
+) -> Result<crate::MarginOverhang, DesignError> {
+    validate(params)?;
+    let axis = unit_axis(axis)?;
+    let frame = Frame::new(*margin.first().ok_or(DesignError::InvalidMargin)?, axis);
+    let polygon = Polygon::new(margin, frame)?;
+    let prep = Region::new(mesh, region)?;
+    reject_reversed_prep(&prep, axis)?;
+    Ok(crate::margin_overhang::measure_with(
+        &prep,
+        &polygon,
+        frame,
+        |sample| {
+            if obstructs(sample.depth, params.min_undercut_depth, &prep) {
+                report(sample);
+            }
+        },
+    ))
+}
+
+fn obstructs(depth: f64, threshold: f64, prep: &Region) -> bool {
+    depth > threshold + prep.tolerance
+}
+
 /// Reject when the region cannot seat on the margin along `axis`: the worst
 /// horizontal extension beyond the projected margin (region vertices, edge
 /// midpoints and centroids) must stay within `threshold`. Samples within the
@@ -701,7 +735,7 @@ fn reject_margin_undercut(
     threshold: f64,
 ) -> Result<(), DesignError> {
     let overhang = crate::margin_overhang::measure_polygon(prep, polygon, frame);
-    if overhang.depth > threshold + prep.tolerance {
+    if obstructs(overhang.depth, threshold, prep) {
         Err(DesignError::MarginUndercut {
             depth: overhang.depth,
             sector_deg: overhang.sector_deg,

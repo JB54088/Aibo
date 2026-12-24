@@ -1,4 +1,5 @@
 //! One margin seating metric shared by axis ranking and inner-surface rejection.
+//! Aibo modification: expose the same obstruction samples to the preflight overlay.
 
 use dentcraft_mesh::TriMesh;
 use glam::DVec3;
@@ -62,6 +63,15 @@ pub(crate) fn measure(
 pub const SEAL_BAND_MM: f64 = 0.2;
 
 pub(crate) fn measure_polygon(prep: &Region, polygon: &Polygon, frame: Frame) -> MarginOverhang {
+    measure_with(prep, polygon, frame, |_| {})
+}
+
+pub(crate) fn measure_with(
+    prep: &Region,
+    polygon: &Polygon,
+    frame: Frame,
+    mut report: impl FnMut(MarginOverhang),
+) -> MarginOverhang {
     let center = polygon.margin.iter().sum::<DVec3>() / polygon.margin.len() as f64;
     let floor = polygon
         .margin
@@ -80,26 +90,14 @@ pub(crate) fn measure_polygon(prep: &Region, polygon: &Polygon, frame: Frame) ->
         if frame.height(p) <= floor + prep.tolerance || polygon.contains(q) {
             return;
         }
-        let mut distance = f64::INFINITY;
-        let mut nearest = center;
-        for (i, (a, b)) in polygon.edges().enumerate() {
-            let t = ((q - a).dot(b - a) / (b - a).length_squared()).clamp(0.0, 1.0);
-            let d = q.distance_squared(a + (b - a) * t);
-            if d < distance {
-                distance = d;
-                nearest = polygon.margin[i].lerp(polygon.margin[(i + 1) % polygon.margin.len()], t);
-            }
-        }
-        let depth = distance.sqrt();
+        let (depth, i, t) = polygon.nearest(q);
+        let nearest = polygon.margin[i].lerp(polygon.margin[(i + 1) % polygon.margin.len()], t);
         // The seal band around the margin line (± SEAL_BAND_MM axially) is the
         // margin's own vicinity; a skirt further below or an overhang above the
         // band still counts as a seating obstruction.
-        if depth > worst.depth
-            && depth > prep.tolerance
-            && (p - nearest).dot(frame.w).abs() > SEAL_BAND_MM
-        {
+        if depth > prep.tolerance && (p - nearest).dot(frame.w).abs() > SEAL_BAND_MM {
             let d = p - center;
-            worst = MarginOverhang {
+            let sample = MarginOverhang {
                 depth,
                 sector_deg: d
                     .dot(frame.v)
@@ -110,6 +108,10 @@ pub(crate) fn measure_polygon(prep: &Region, polygon: &Polygon, frame: Frame) ->
                 margin_point: nearest,
                 height_above_margin: (p - nearest).dot(frame.w),
             };
+            report(sample);
+            if sample.depth > worst.depth {
+                worst = sample;
+            }
         }
     };
     for &p in &prep.mesh.positions {

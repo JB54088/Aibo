@@ -187,6 +187,10 @@ function undercutColors(depths: Float32Array): Float32Array {
   const n = depths.length;
   const colors = new Float32Array(n * 3);
   for(let i=0;i<n;i++) {
+    if (depths[i] < 0) {
+      colors.set([0.63, 0.62, 0.57], i*3);
+      continue;
+    }
     const t=Math.max(0,Math.min(1,depths[i]/0.5));
     colors[i*3]=Math.min(1,2*t);
     colors[i*3+1]=Math.min(1,2*(1-t));
@@ -393,14 +397,9 @@ export default function App() {
   const initialMargin = useRef<Float32Array | null>(null);
   // 数据修整：就位道
   const [axisDraft, setAxisDraft] = useState<[number, number, number]>([0, 0, -1]);
-  const [axisInfo, setAxisInfo] = useState<{
-    ratio: number;
-    undercutArea: number;
-    totalArea: number;
-    vertexCount: number;
-    axis: number[];
-    depthCount: number;
-  } | null>(null);
+  const [axisInfo, setAxisInfo] = useState<(AxisAnalyzeResult & {depthCount:number}) | null>(null);
+  const surveySeq = useRef(0);
+  const [surveyError, setSurveyError] = useState<string | null>(null);
   const [axisBusy, setAxisBusy] = useState(false);
   const [axisStatus, setAxisStatus] = useState<string | null>(null);
   // 数据修整：边缘线下沉
@@ -817,7 +816,10 @@ export default function App() {
     reconSteps,
     reconCanUndo,
     marginTool,
-    axisInfo,
+    axisInfo: axisInfo && {
+      ratio: axisInfo.ratio, undercutArea: axisInfo.undercutArea, totalArea: axisInfo.totalArea,
+      vertexCount: axisInfo.vertexCount, axis: axisInfo.axis, depthCount: axisInfo.depthCount,
+    },
     axisBusy,
     axisStatus,
     sinkDepth,
@@ -1174,6 +1176,21 @@ export default function App() {
     setShapeStatus(null);
     setTransformStatus(null);
     try {
+      if (!axis) throw Error('请先设置就位方向');
+      const report = await client.call<AxisAnalyzeResult>('analyze_axis', { axis, points: pts });
+      if (token !== designTokenRef.current || marginVersion !== marginVersionRef.current) return;
+      if (!report.overhang || report.obstructions.length) {
+        showSurvey(report);
+        setGroup(0);
+        setOverview(false);
+        setTool('axis');
+        setToolsOpen(true);
+        setMarginEditMode(false);
+        setDetection(null);
+        setAlpha(a => ({...a, focus:100}));
+        setAxisStatus('生成已暂停。请优化或手动调整就位道，也可返回边缘线编辑。');
+        return;
+      }
       const params = revised ? {...paramsRef.current,plan:revised} : paramsRef.current;
       const res = await client.call<DesignGenResult>('design_crown', {
         marginPoints: Array.from(pts),
@@ -1776,27 +1793,50 @@ export default function App() {
     }
   };
 
-  /** 数据修整：就位道分析（倒凹占比 + 逐顶点倒凹深度 → 叠加网格热力着色）。 */
+  function showSurvey(result: AxisAnalyzeResult, paint = true) {
+    setSurveyError(null);
+    setAxisInfo({ ...result, depthCount: result.depths.length });
+    setFocusColors(paint ? undercutColors(result.depths) : null);
+  }
+
+  // Never paint a previous curve during a drag. Wait for surface projection to
+  // finish, then coalesce edits without locking the next pointer gesture.
+  useEffect(() => {
+    if (tool !== 'margin') return;
+    const seq = ++surveySeq.current;
+    setAxisInfo(null);
+    setSurveyError(null);
+    setFocusColors(null);
+    if (!axis || !marginPoints || !focus || projectingMargin || marginStroke.current || designBusy) return;
+    const timer = window.setTimeout(async () => {
+      try {
+        const res = await clientRef.current?.call<AxisAnalyzeResult>('analyze_axis', {axis, points:marginPoints});
+        if (res && seq === surveySeq.current && marginPointsRef.current === marginPoints) showSurvey(res, false);
+      } catch (error) {
+        if (seq === surveySeq.current) setSurveyError(error instanceof Error ? error.message : String(error));
+      }
+    }, 260);
+    return () => { window.clearTimeout(timer); surveySeq.current++; };
+  }, [axis, marginPoints, focus, tool, projectingMargin, designBusy]);
+
   const runAxisAnalyze = async (vec?: number[]) => {
     const client = clientRef.current;
     if (!client) return null;
     const base = vec ?? axis ?? [0, 0, -1];
+    const points = marginPointsRef.current ?? undefined;
+    const version = marginVersionRef.current;
     setAxisBusy(true);
     setAxisStatus(null);
+    setAxisInfo(null);
+    setFocusColors(null);
+    setSurveyError(null);
     try {
-      const res = await client.call<AxisAnalyzeResult>('analyze_axis', { axis: base });
-      setAxisInfo({
-        ratio: res.ratio,
-        undercutArea: res.undercutArea,
-        totalArea: res.totalArea,
-        vertexCount: res.vertexCount,
-        axis: res.axis,
-        depthCount: res.depths.length,
-      });
-      setFocusColors(undercutColors(res.depths));
+      const res = await client.call<AxisAnalyzeResult>('analyze_axis', {axis:base, points});
+      if (version !== marginVersionRef.current) return null;
+      showSurvey(res);
       return res;
     } catch (err) {
-      setAxisStatus(err instanceof Error ? err.message : String(err));
+      setSurveyError(err instanceof Error ? err.message : String(err));
       return null;
     } finally {
       setAxisBusy(false);
@@ -1820,6 +1860,7 @@ export default function App() {
       const applied = await client.call<number[]>('set_axis', { axis: unit });
       const arr = Array.from(applied);
       setAxis(arr);
+      setWorkingSide(arr[2] < 0 ? -1 : 1);
       setDesign(null);
       setDesignTooth(null);
       setDesignStatus(null);
@@ -1832,8 +1873,8 @@ export default function App() {
       invalidateSculpt();
       setSculptMode(false);
       setMarginMeta(prev => prev ? { ...prev, axis: arr } : prev);
-      if (!(await runAxisAnalyze(arr))) return;
       resetTransformState();
+      if (!(await runAxisAnalyze(arr))) return;
       if (seed && !marginPointsRef.current) void runDetect(seed, arr);
       setAxisStatus(
         `已设置就位方向 (${arr.map((v) => v.toFixed(3)).join(', ')})，${marginPointsRef.current ? '已保留当前边缘线' : '正在识别边缘线'}`,
@@ -1853,24 +1894,24 @@ export default function App() {
     setAxisBusy(true);
     setAxisStatus(null);
     try {
-      const prevRatio = axisInfo?.ratio;
+      const previous = axisInfo?.overhang;
+      const points = marginPointsRef.current ?? undefined;
       const opt = await client.call<OptimizeAxisResult>('optimize_axis', {
         axis: base,
+        points,
         maxTiltDeg: 15,
       });
-      const ana = await client.call<AxisAnalyzeResult>('analyze_axis', { axis: opt.axis });
+      const ana = opt.after ?? await client.call<AxisAnalyzeResult>('analyze_axis', { axis: opt.axis, points });
+      if (points && points !== marginPointsRef.current) return;
+      if (previous && ana.overhang && ana.overhang.depth > previous.depth + 1e-8) {
+        setAxisStatus('候选方向使悬突增加，已保留原方向。');
+        return;
+      }
       const applied = await client.call<number[]>('set_axis', { axis: opt.axis });
       const arr = Array.from(applied);
-      setAxisInfo({
-        ratio: ana.ratio,
-        undercutArea: ana.undercutArea,
-        totalArea: ana.totalArea,
-        vertexCount: ana.vertexCount,
-        axis: ana.axis,
-        depthCount: ana.depths.length,
-      });
-      setFocusColors(undercutColors(ana.depths));
+      showSurvey(ana);
       setAxis(arr);
+      setWorkingSide(arr[2] < 0 ? -1 : 1);
       setDesign(null);
       setDesignTooth(null);
       setDesignStatus(null);
@@ -1884,11 +1925,9 @@ export default function App() {
       setSculptMode(false);
       setMarginMeta(prev => prev ? { ...prev, axis: arr } : prev);
       resetTransformState();
-      setAxisStatus(
-        `就位道已优化：倒凹占比 ${(ana.ratio * 100).toFixed(2)}%（优化前 ${
-          prevRatio !== undefined ? (prevRatio * 100).toFixed(2) + '%' : '—'
-        }），方向 (${arr.map((v) => v.toFixed(3)).join(', ')})，${marginPointsRef.current ? '已保留当前边缘线' : '正在识别边缘线'}`,
-      );
+      setAxisStatus(ana.overhang
+        ? `已调整 ${opt.tilt?.toFixed(1)}°，悬突 ${previous ? previous.depth.toFixed(4)+' → ' : ''}${ana.overhang.depth.toFixed(4)} mm。${ana.obstructions.length ? '仍有超限点，请复核边缘线。' : '边缘线已保留。'}`
+        : '已按所选网格优化方向，尚未检查边缘线。');
       if (seed && !marginPointsRef.current) void runDetect(seed, arr);
     } catch (err) {
       setAxisStatus(err instanceof Error ? err.message : String(err));
@@ -2918,6 +2957,32 @@ export default function App() {
     window.addEventListener('keydown', keydown);
     return () => window.removeEventListener('keydown', keydown);
   });
+  const worst = axisInfo?.overhang;
+  const seatBlocked = !!axisInfo?.obstructions.length;
+  const surveyPanel = (
+    <div className="review survey-panel" data-testid="seat-check" aria-live="polite">
+      {surveyError ? <p className="negative">{surveyError}</p> :
+        worst && axisInfo ? <>
+          <div className="map-label">
+            <strong className={seatBlocked ? 'negative' : ''}>{seatBlocked ? '悬突超限' : '边缘就位检查通过'}</strong>
+            <b>{worst.depth.toFixed(4)} mm</b>
+          </div>
+          {seatBlocked && <small>限值 {axisInfo.marginLimit.toFixed(3)} mm · 方位 {worst.sector.toFixed(1)}°<br/>
+            紫色为 {axisInfo.obstructions.length / 3} 个超限采样点，白线连接最大悬突与对应边缘。</small>}
+          {tool === 'axis' && <details><summary>测量位置与贴合偏差</summary>
+            <small>扫描坐标 XYZ（mm）<br/>
+              {worst.depth > 0 && <>最大悬突 {fmtPoint(worst.point)}<br/>对应边缘 {fmtPoint(worst.marginPoint)}<br/>
+              轴向高度 {worst.height.toFixed(3)} mm<br/></>}
+              边缘采样点离开牙面的最大距离 {axisInfo.surfaceDeviation.toFixed(4)} mm
+            </small>
+          </details>}
+        </> : marginPoints && <small>{axisBusy ? '正在计算倒凹与悬突…' : '等待边缘线复核…'}</small>}
+      {tool === 'margin' && (seatBlocked || surveyError) &&
+        <button type="button" className="line-action" disabled={locked} onClick={() => openTool('axis')}>检查就位方向</button>}
+      {tool === 'axis' && marginPoints && <button type="button" className="line-action" disabled={locked}
+        onClick={() => void runAxisAnalyze()}>重新检测当前方向</button>}
+    </div>
+  );
   const marginActions = (
     <div className="margin-actions" role="group" aria-label="边缘线操作">
       <button type="button" disabled={locked || !marginHistory.past.length} title="撤销 (Ctrl+Z)"
@@ -3702,6 +3767,8 @@ export default function App() {
               opposingSource={oppositeIndex}
               brushStamp={!direct && crownBrush !== 0}
               axisVector={tool === 'axis' ? axis : null}
+              survey={(tool === 'axis' || tool === 'margin') && !inOverview && !projectingMargin && alpha.focus > 0
+                ? axisInfo : null}
               workingSide={workingSide}
               tooth={tooth}
               crownPlacement={design?.placement}
@@ -3915,10 +3982,10 @@ export default function App() {
               }}
               detectionBody={inspectionPanel}
               undercut={<div className="inspect-body">
-                <strong>倒凹检测</strong>
+                <strong>水平倒凹深度</strong>
                 <div className="scale-bar undercut"/>
                 <div className="map-label"><span>0.00</span><span>0.50 mm</span></div>
-                {axisInfo && <p className="hint">倒凹面积占比 {(axisInfo.ratio*100).toFixed(2)}%</p>}
+                {axisInfo && <p className="hint">倒凹占比 {(axisInfo.ratio*100).toFixed(2)}% · 面积判定 {axisInfo.mapLimit.toFixed(2)} mm，灰色为选区外。</p>}
               </div>}
               groove={<>
                 <div className="map-label"><span>开沟</span><strong>{plan.groove}</strong></div>
@@ -4165,7 +4232,13 @@ export default function App() {
                           if (direction) void applyAxis(direction);
                         }}><Icon name="target" size={16}/>设定当前视角为就位道</button>
                         {axisStatus && <p className="hint" data-testid="axis-status">{axisStatus}</p>}
-                        <details><summary>精确方向与自动优化</summary>
+                        {surveyPanel}
+                        {axisBusy && <p className="hint" role="status">正在检查预备体与候选方向…</p>}
+                        <button type="button" className="btn primary" data-testid="axis-optimize"
+                          disabled={locked || !selected} onClick={() => void optimizeAxis()}>
+                          {marginPoints ? '按边缘线优化就位道' : '自动优化就位道'}
+                        </button>
+                        <details><summary>手动设置方向与详细测量</summary>
                         <label className="field">
                           <span>就位方向 X</span>
                           <input
@@ -4210,7 +4283,7 @@ export default function App() {
                             type="button"
                             className="btn"
                             data-testid="axis-apply"
-                            disabled={axisBusy || pickBusy}
+                            disabled={locked}
                             onClick={() => void applyAxis(axisDraft)}
                           >
                             设置就位方向
@@ -4219,22 +4292,12 @@ export default function App() {
                             type="button"
                             className="btn"
                             data-testid="axis-analyze"
-                            disabled={axisBusy || pickBusy || !selected}
+                            disabled={locked || !selected}
                             onClick={() => void runAxisAnalyze()}
                           >
                             分析倒凹
                           </button>
-                          <button
-                            type="button"
-                            className="btn primary"
-                            data-testid="axis-optimize"
-                            disabled={axisBusy || pickBusy || !selected}
-                            onClick={() => void optimizeAxis()}
-                          >
-                            自动优化就位道
-                          </button>
                         </div>
-                        {axisBusy ? <p className="hint">正在计算倒凹与搜索最优方向…</p> : null}
                         {axisInfo ? (
                           <dl className="stats" data-testid="axis-stats">
                             <div>
@@ -4252,8 +4315,8 @@ export default function App() {
                               <dd>{axisInfo.totalArea.toFixed(2)} mm²</dd>
                             </div>
                             <div>
-                              <dt>顶点</dt>
-                              <dd data-testid="axis-vertices">{axisInfo.vertexCount}</dd>
+                              <dt>选区顶点 / 面</dt>
+                              <dd data-testid="axis-vertices">{axisInfo.regionVertices} / {axisInfo.regionFaces}</dd>
                             </div>
                           </dl>
                         ) : null}
@@ -4311,6 +4374,7 @@ export default function App() {
                         </div>
                       </div>
                       {marginStatus && <div className="warn-box" data-testid="margin-status">{marginStatus}</div>}
+                      {marginPoints && surveyPanel}
                       {mesh && importMode === 'prep' && (marginExtras || !marginPoints) ? (
                         <section className="panel section" data-testid="margin-panel">
                           <h2>

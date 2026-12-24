@@ -906,14 +906,17 @@ pub fn make_margin_tracer(mesh: &ImportedMesh) -> Result<MarginTracerHandle, JsV
 impl MarginTracerHandle {
     // Both operations must use the visible curve, including after a surface rebuild.
     // Avoid re-projecting unchanged f32 round trips, but never ignore a real edit.
-    fn resolve_margin(&self, curve: &[DVec3]) -> Result<Margin, JsValue> {
-        if let Some(m) = &self.margin
-            && m.points.len() == curve.len()
+    fn saved_curve(&self, curve: &[DVec3]) -> Option<&Margin> {
+        self.margin.as_ref().filter(|m| m.points.len() == curve.len()
             && m.points
                 .iter()
                 .zip(curve)
                 .all(|(a, b)| a == b || a.as_vec3().as_dvec3() == *b)
-        {
+        )
+    }
+
+    fn resolve_margin(&self, curve: &[DVec3]) -> Result<Margin, JsValue> {
+        if let Some(m) = self.saved_curve(curve) {
             return Ok(m.clone());
         }
         self.tracer
@@ -1644,8 +1647,8 @@ impl MarginTracerHandle {
             }
         }
 
-        // 1) 边缘线：与已识别的曲线一致就复用，否则跟随（吸附）当前编辑曲线。
-        let base_margin = self.resolve_margin(&curve)?;
+        // 1) 复用已保存曲线的精度，按可见边缘线构建选区边界。
+        let base_margin = self.stored_curve(&curve)?;
         let axis = DVec3::from_array(self.axis).normalize_or_zero();
         let axis = if axis.length_squared() < 1e-24 {
             DVec3::Z
@@ -1689,19 +1692,11 @@ impl MarginTracerHandle {
                     .map_err(|e| JsValue::from_str(&format!("边缘线跟随失败：{e}")))?
             };
             let retry = attempt + 1 < MAX_SMOOTH_RETRIES;
-            // 2) 边缘线内的预备体三角区域：从边缘线中心沿轴向下射线首击作为种子。
-            let centroid = cand.points.iter().copied().sum::<DVec3>() / cand.points.len() as f64;
-            let seed = self
-                .bvh
-                .raycast(&self.mesh, centroid + axis * 50.0, -axis)
-                .map(|h| h.point)
-                .ok_or_else(|| {
-                    JsValue::from_str("无法在边缘线内定位预备体表面，请检查边缘线与插入轴")
-                })?;
-            let region = self.tracer.region(&cand, seed);
-            if region.is_empty() {
-                return Err(JsValue::from_str("边缘线内未找到预备体三角面片"));
-            }
+            // Use the very same visible curve, region and axis as survey_margin.
+            // A failed seat may not be smoothed away or bypassed by a template replay.
+            self.surface_deviation(&cand)?;
+            let region = self.preparation(&cand, axis)?;
+            tools::check_before_inner(&self.mesh, &region, &cand, axis, &inner_params)?;
 
             // 3) 内表面（真实算法：倒凹填补 + 粘接间隙 + 边缘封闭）。
             let inner = match inner_surface(&self.mesh, &region, &cand.points, axis, &inner_params)

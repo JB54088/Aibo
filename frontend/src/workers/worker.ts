@@ -61,11 +61,43 @@ export interface AxisAnalyzeResult {
   vertexCount: number;
   axis: number[];
   depths: Float32Array;
+  regionFaces: number;
+  regionVertices: number;
+  mapLimit: number;
+  marginLimit: number;
+  surfaceDeviation: number;
+  obstructions: Float32Array;
+  overhang: null | {
+    depth: number;
+    sector: number;
+    height: number;
+    point: number[];
+    marginPoint: number[];
+  };
 }
 
 export interface OptimizeAxisResult {
   axis: number[];
   ratio: number;
+  tilt?: number;
+  after?: AxisAnalyzeResult;
+}
+
+function packSurvey(res: AxisUndercutResult): AxisAnalyzeResult {
+  try {
+    const m = res.overhang();
+    return {
+      axis: Array.from(res.axis()), ratio: res.ratio, vertexCount: res.vertex_count,
+      undercutArea: res.undercut_area, totalArea: res.total_area, depths: res.depths(),
+      regionFaces: res.region_faces, regionVertices: res.region_vertices,
+      mapLimit: res.map_limit, marginLimit: res.margin_limit,
+      surfaceDeviation: res.surface_deviation, obstructions: res.obstructions(),
+      overhang: m.length ? {
+        depth: m[0], sector: m[1], height: m[2], point: Array.from(m.slice(3,6)),
+        marginPoint: Array.from(m.slice(6,9)),
+      } : null,
+    };
+  } finally { res.free(); }
 }
 
 /// 检测热力图（厚度 / 咬合）：逐顶点颜色 + 数值 + 统计。
@@ -519,8 +551,8 @@ export type CoreRequest =
     }
   | { id: number; method: 'recon_undo' }
   | { id: number; method: 'recon_reset' }
-  | { id: number; method: 'analyze_axis'; args: { axis: number[] } }
-  | { id: number; method: 'optimize_axis'; args: { axis: number[]; maxTiltDeg: number } }
+  | { id: number; method: 'analyze_axis'; args: { axis: number[]; points?: Float32Array } }
+  | { id: number; method: 'optimize_axis'; args: { axis: number[]; points?: Float32Array; maxTiltDeg: number } }
   | { id: number; method: 'set_axis'; args: { axis: number[] } }
   | { id: number; method: 'preview_sink'; args: { depth: number; expansion: number; center: number; points: Float32Array } }
   | { id: number; method: 'prep_slice'; args: { origin: number[]; normal: number[] } }
@@ -798,19 +830,13 @@ self.onmessage = async (event: MessageEvent<CoreRequest>) => {
         const mesh = activeMesh();
         if (!mesh) throw new Error('请先导入模型文件（并选择目标牙）');
         const [ax, ay, az] = req.args.axis;
-        const res: AxisUndercutResult = analyze_axis(mesh, ax, ay, az);
-        const depths = res.depths();
-        const out: AxisAnalyzeResult = {
-          ratio: res.ratio,
-          undercutArea: res.undercut_area,
-          totalArea: res.total_area,
-          vertexCount: res.vertex_count,
-          axis: Array.from(res.axis()),
-          depths,
-        };
-        res.free();
+        const points = req.args.points;
+        if (points && !marginTracer) throw Error('请重新定位预备体');
+        const out = packSurvey(points
+          ? marginTracer!.survey_margin(Float64Array.from(points), ax, ay, az, 0)
+          : analyze_axis(mesh, ax, ay, az));
         result = out;
-        transfer = [depths.buffer];
+        transfer = [out.depths.buffer, out.obstructions.buffer];
         break;
       }
       case 'optimize_axis': {
@@ -818,6 +844,16 @@ self.onmessage = async (event: MessageEvent<CoreRequest>) => {
         const mesh = activeMesh();
         if (!mesh) throw new Error('请先导入模型文件（并选择目标牙）');
         const [ax, ay, az] = req.args.axis;
+        const points = req.args.points;
+        if (points) {
+          if (!marginTracer) throw Error('请重新定位预备体');
+          const res = marginTracer.survey_margin(Float64Array.from(points), ax, ay, az, req.args.maxTiltDeg);
+          const tilt = res.tilt_deg;
+          const after = packSurvey(res);
+          result = { axis: after.axis, ratio: after.ratio, tilt, after } satisfies OptimizeAxisResult;
+          transfer = [after.depths.buffer, after.obstructions.buffer];
+          break;
+        }
         const opt = optimize_axis(mesh, ax, ay, az, req.args.maxTiltDeg);
         const out: OptimizeAxisResult = {
           axis: [opt[0], opt[1], opt[2]],

@@ -1,15 +1,12 @@
 // Exercise the production worker with local files and a synthetic lower first molar.
 // Run after npm run build in frontend. Requires Node 22.18 or later.
 import assert from 'node:assert/strict';
-import { readFileSync, readdirSync } from 'node:fs';
+import { call } from './worker-harness.mjs';
 import { marginHandles, moveMargin } from '../frontend/src/lib/margin.ts';
 import { defaults, fields, validate, calculationKey } from '../frontend/src/lib/prescription.ts';
 import { occlusionMap } from '../frontend/src/lib/occlusion.ts';
 import { indexOpposition, excursions, initialGuidance, jawPose, steps } from '../frontend/src/lib/jawMotion.ts';
 
-const dist = new URL('../frontend/dist/assets/', import.meta.url);
-const workers = readdirSync(dist).filter(name => /^worker-.*\.js$/.test(name));
-assert.equal(workers.length, 1, 'Build the web app before testing');
 const measured = fields.filter(f => !f.ticket);
 assert.equal(fields.length, 22);
 assert.equal(measured.length, 9);
@@ -23,24 +20,6 @@ for (const field of fields) {
 }
 console.log('PASS fields, recalculation and validation', measured.map(f => f.label).join(' '));
 
-// Supply the worker's browser globals in this standalone Node process.
-let reply;
-globalThis.self = {
-  postMessage(value, transfer = []) { reply = structuredClone(value, {transfer}); },
-};
-globalThis.fetch = async url => {
-  assert.equal(new URL(url).protocol, 'file:');
-  assert(new URL(url).pathname.endsWith('.wasm'));
-  return new Response(readFileSync(new URL(url)), { headers: { 'Content-Type': 'application/wasm' } });
-};
-await import(new URL(workers[0], dist));
-let id = 0;
-const call = async (method, args = {}) => {
-  await self.onmessage({data: {id: ++id, method, args}});
-  assert.equal(reply.id, id);
-  if (!reply.ok) throw Error(method + ' ' + reply.error);
-  return reply.result;
-};
 const tooth = process.argv.includes('--upper') ? 16 : 46;
 const sign = tooth === 16 ? -1 : 1;
 const axis = [0,0,sign];

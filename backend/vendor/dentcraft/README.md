@@ -8,7 +8,8 @@
 
 - 将 `crates/` 下的 `dentcraft-anatomy`、`dentcraft-case`、`dentcraft-design`、`dentcraft-io`、`dentcraft-mesh` 和 `dentcraft-workflow` 直接放入本目录。保留各模块的算法源码、示例及几何测试。
 - [工作区清单](Cargo.toml) 调整成员和相对路径，移除未引入的 `dentcraft-render` 和 `dentcraft-mcp` 引用。
-- 排除依赖 GPU 的 `dentcraft-anatomy/tests/preview.rs`，并从[对应清单](dentcraft-anatomy/Cargo.toml) 去掉专为该测试使用的 `dentcraft-render` 和 `image` 开发依赖。其余 Rust 文件与上游提交一致。
+- 排除依赖 GPU 的 `dentcraft-anatomy/tests/preview.rs`，并从[对应清单](dentcraft-anatomy/Cargo.toml) 去掉专为该测试使用的 `dentcraft-render` 和 `image` 开发依赖。
+- 艾珀对 `dentcraft-design/src` 下的三个文件做了局部修改。[inner.rs](dentcraft-design/src/inner.rs) 公开生成前检查，和内表面共用超限判定。[margin_overhang.rs](dentcraft-design/src/margin_overhang.rs) 允许回传超限采样位置。[polygon.rs](dentcraft-design/src/polygon.rs) 对射线交点和最近边查询增加索引，并以逐边遍历核对结果。升级时需复核这三个差异，保留原始许可及版权声明。详见[就位道集成报告](../../../docs/就位道与内冠生成检查.md)。
 - 本目录的 `Cargo.lock` 用于单独测试这六个库。Aibo 构建使用 [backend/core/Cargo.lock](../../core/Cargo.lock)。
 
 ## 验证和升级
