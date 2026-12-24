@@ -1,0 +1,52 @@
+# Aibo · 艾尔牙科 CAD 工作台
+
+Aibo 是一个在浏览器中运行的单冠设计工作台。可以导入 STL、PLY 和 OBJ 模型，编辑边缘线、生成牙冠、检查咬合并导出结果。初次体验可在「设计需求」中选择牙号，再点击「双颌示例」。
+
+## 前端与后端
+
+| 目录 | 职责 | 主要入口 |
+| --- | --- | --- |
+| [frontend/](frontend/) | React、TypeScript、Three.js 界面和 Web Worker | [App.tsx](frontend/src/App.tsx) · [算法客户端](frontend/src/services/coreClient.ts) |
+| [backend/](backend/) · [core/](backend/core/) | Rust 几何算法、WASM 接口、原生测试和示例生成器 | [lib.rs](backend/core/src/lib.rs) · [api.rs](backend/core/src/api.rs) |
+| [backend/server/](backend/server/) | 预留给后续服务端 API | [当前状态](backend/server/README.md) |
+
+当前版本在浏览器的 Web Worker 内运行 Rust 编译生成的 WASM，无需单独启动 API 服务。开发服务器默认使用 5174 端口。生产构建可以静态部署。
+
+## 快速开始
+
+准备 Node.js 22.18 或以上版本（推荐 24）、Rust stable、Git 和 `wasm-pack`。首次构建需要联网下载依赖。在 Windows 上还需要可用的 Rust 链接工具。
+
+```bash
+git clone https://github.com/JB54088/Aibo.git
+cd Aibo
+rustup target add wasm32-unknown-unknown
+cargo install wasm-pack --version 0.15.2 --locked
+npm ci --prefix frontend
+npm run build:core
+npm run dev
+```
+
+已安装 `wasm-pack` 时可跳过安装命令。[Cargo.toml](backend/core/Cargo.toml) 固定了 [DentCraft 的上游版本](https://github.com/elnajar1/DentCraft/tree/cdb0d99386652559407747705df1bcc3b33b0536)，Cargo 会自动获取所需的六个算法库。
+
+## 构建和测试
+
+以下命令从仓库根目录执行。
+
+| 命令 | 用途 |
+| --- | --- |
+| `npm run build:core` | 首次使用或修改 Rust 后，生成 `frontend/src/wasm/` |
+| `npm run dev` | 启动前端开发服务 |
+| `npm run build` | 检查 TypeScript 并生成 `frontend/dist/` |
+| `npm run preview -- --host 127.0.0.1` | 在本机预览生产构建，默认端口为 4174 |
+| `npm run test:core` | 运行 Rust 原生测试 |
+| `npm test` | 使用已生成的 WASM 构建前端，运行前端测试和工作台集成验证 |
+
+Windows 完成首次依赖安装与 WASM 构建后，也可以双击 [启动牙科工作台.cmd](启动牙科工作台.cmd) 预览。脚本会复用已有的生产构建，修改源码后请先重新构建。部署时只需要 `frontend/dist/`。
+
+## 文档和数据
+
+- [工作台操作与参数](docs/设计需求与工作台.md) · [动态咬合](docs/动态咬合.md) · [架构与调用关系](docs/architecture.md)
+- [模拟样本及生成方式](fixtures/README.md) · [构建和验证脚本](scripts/) · [旧版工作台验收记录](docs/旧版工作台与验收.md)
+- [提交与分支约定](CONTRIBUTING.md)
+
+仓库样本由程序生成，仅用于演示和测试。请将真实病例保存在项目外或本地 `scratch/` 中。不要将病例、含身份信息的截图或设计单提交到公开仓库。

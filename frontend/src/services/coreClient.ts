@@ -1,0 +1,136 @@
+// 前端侧与算法 Worker 通信的客户端：Promise 风格的扁平 RPC。
+// 以后切换到后端 API 时，只需要替换这个文件里的实现，界面与 store 不用动。
+
+import type { CoreRequest, CoreResponse } from '../workers/worker';
+
+type Method = CoreRequest['method'];
+
+// Only inputs used to reconstruct a placement. A position rebuild intentionally
+// drops free sculpting, and only after confirmation and successful commit.
+type Step = {method:Method; args?:Record<string,unknown>};
+const replayable = new Set<Method>([
+  'open_stl','open_mesh','append_mesh','select_tooth','extract_component',
+  'recon_edit','recon_undo','recon_reset','set_axis','detect_margin','follow_margin',
+  'sink_margin','design_crown','shape_crown','transform_crown',
+]);
+export class CoreClient {
+  private steps: Step[] = [];
+  private candidate?: CoreClient;
+  private disposed = false;
+  private worker: Worker;
+  private seq = 0;
+  private pending = new Map<
+    number,
+    { resolve: (v: unknown, fittedTemplate?: Float64Array) => void; reject: (e: Error) => void }
+  >();
+
+  constructor() {
+    this.worker = new Worker(new URL('../workers/worker.ts', import.meta.url), {
+      type: 'module',
+    });
+    this.attach();
+  }
+
+  private attach() {
+    this.worker.onmessage = (event: MessageEvent<CoreResponse>) => {
+      const res = event.data;
+      const slot = this.pending.get(res.id);
+      if (!slot) return;
+      this.pending.delete(res.id);
+      if (res.ok) slot.resolve(res.result, res.fittedTemplate);
+      else slot.reject(new Error(res.error));
+    };
+    this.worker.onerror = (event) => {
+      for (const [, slot] of this.pending) {
+        slot.reject(new Error(event.message || '核心 Worker 出错'));
+      }
+      this.pending.clear();
+    };
+  }
+
+  call<T>(
+    method: Method,
+    args?: Record<string, unknown>,
+    transfer?: Transferable[]
+  ): Promise<T> {
+    if (this.disposed) return Promise.reject(new Error('计算已取消'));
+    // Keep an independent input copy before postMessage detaches a transferred scan.
+    const step: Step | null = replayable.has(method)
+      ? {method,args: structuredClone(args)} : null;
+    const id = ++this.seq;
+    return new Promise<T>((resolve, reject) => {
+      this.pending.set(id, {
+        resolve: (value, fittedTemplate) => {
+          if (step) {
+            if (method === 'design_crown' && fittedTemplate && step.args) {
+              step.args.fittedTemplate = fittedTemplate;
+            }
+            if (method === 'open_mesh' || method === 'open_stl') this.steps = [];
+            if (method === 'extract_component' || method === 'select_tooth') {
+              this.steps = this.steps.filter(s => ['open_mesh','open_stl','append_mesh'].includes(s.method));
+            }
+            if (method === 'design_crown' || method === 'shape_crown' ||
+                (method === 'transform_crown' && args?.resetFirst)) {
+              this.steps = this.steps.filter(s => s.method !== 'transform_crown');
+            }
+            this.steps.push(step);
+          }
+          resolve(value as T);
+        },
+        reject,
+      });
+      const req = { id, method, ...(args ? { args } : {}) } as CoreRequest;
+      this.worker.postMessage(req, transfer ?? []);
+    });
+  }
+
+  // WASM calls are synchronous. Run placement in a disposable worker so Cancel
+  // stops the CPU work immediately and leaves the original edit stack intact.
+  async place<T>(args:Record<string,unknown>, progress:(label:string,step:number,count:number)=>void):Promise<T> {
+    if (this.candidate || this.disposed) throw new Error('暂时无法开始就位计算');
+    const candidate = new CoreClient();
+    this.candidate = candidate;
+    const steps = this.steps.filter(s => !(args.resetFirst && s.method === 'transform_crown'));
+    const count = steps.length + (args.resetFirst ? 0 : 1);
+    let adopted = false;
+    try {
+      let result: T | undefined;
+      let index = 0;
+      for (const step of steps) {
+        const {method,args:input} = step;
+        progress(method === 'design_crown' ? (input?.fittedTemplate ? '复用匹配模板并检查网格' : '重建基准牙冠') : method === 'shape_crown' ? '恢复形态'
+          : method === 'transform_crown' ? '恢复上次就位' : '载入扫描和预备体', ++index, count);
+        const value = await candidate.call<T>(method, input);
+        if (method === 'design_crown' || method === 'shape_crown') result = value;
+      }
+      if (!args.resetFirst) {
+        progress('重算就位并检查网格', ++index, count);
+        result = await candidate.call<T>('transform_crown',args);
+      }
+      if (!result || this.disposed || candidate.disposed || this.candidate !== candidate) throw new Error('计算已取消');
+      this.shutdown();
+      this.worker = candidate.worker;
+      this.steps = candidate.steps;
+      this.attach();
+      adopted = true;
+      return result;
+    } finally {
+      if (!adopted) candidate.dispose();
+      this.candidate = undefined;
+    }
+  }
+
+  cancelPlacement() { this.candidate?.dispose(); }
+
+  private shutdown() {
+    this.worker.terminate();
+    for (const p of this.pending.values()) p.reject(new Error('计算已取消'));
+    this.pending.clear();
+  }
+
+  dispose() {
+    this.disposed = true;
+    this.cancelPlacement();
+    this.shutdown();
+  }
+}

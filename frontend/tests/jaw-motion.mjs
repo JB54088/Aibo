@@ -1,0 +1,59 @@
+import assert from 'node:assert/strict';
+import {initialGuidance,steps,excursions,jawPose,relativePose,indexOpposition,mergeMinimum} from '../src/lib/jawMotion.ts';
+import {occlusionMap} from '../src/lib/occlusion.ts';
+
+const lowerBounds=[-36,-40,-13,36,19,0];
+const close=(a,b,tol=1e-6)=>assert(Math.abs(a-b)<tol,`${a} vs ${b}`);
+const apply=(m,p)=>[0,4,8].map(i=>m[i]*p[0]+m[i+1]*p[1]+m[i+2]*p[2]+m[i+3]);
+for(const reverse of [false,true]) {
+  const pos=reverse ? -1:1;
+  for(const motion of Object.keys(excursions)) {
+    const query={motion,lowerBounds,guidance:{...initialGuidance,reverse}};
+    const incisor=[0,reverse?19:-40,0];
+    const sample=[-24,-5,3];
+    for(let i=0;i<=steps;i++){
+      const m=jawPose(query,i);
+      const reference=apply(m,incisor), moved=apply(m,sample);
+      const inverse=apply(relativePose(m,true),moved);
+      inverse.forEach((v,j)=>close(v,sample[j]));
+      assert.deepEqual(relativePose(m,false),m);
+      const supplied=i/steps*excursions[motion].mm;
+      if(motion==='open') close(-reference[2],supplied);
+      else if(motion==='forward') close(incisor[1]-reference[1],pos*supplied);
+      else close(reference[0],(motion==='left'?pos:-pos)*supplied);
+      if(!i) moved.forEach((v,j)=>close(v,sample[j]));
+      const separation=(a,b)=>Math.hypot(...a.map((v,j)=>v-b[j]));
+      close(separation(moved,reference),separation(sample,incisor));
+    }
+  }
+}
+console.log('PASS 4 excursions, both orientations, rigid motion, inverse transforms and exact incisal travel');
+
+// Two superposed sloping sheets with an unrelated X origin catch indexing,
+// occlusal envelope, barycentric interpolation, and missing-coverage errors.
+const xyz=Float32Array.of(10,1,1,12,1,2,10,3,3, 10,1,-1,12,1,0,10,3,1);
+const triangles=Uint32Array.of(0,1,2,5,4,3);
+const zero=jawPose({motion:'open',guidance:initialGuidance,lowerBounds},0);
+const lift=jawPose({motion:'open',guidance:{...initialGuidance,lift:0.5},lowerBounds},0);
+for(const upper of [true,false]){
+  const points=Float32Array.of(10.5,1.5,upper?2:-0.5,10,1,upper?1:-1,10.5,1.5,upper?1.5:0,18,4,0);
+  const original=points.slice();
+  const measure=indexOpposition({points,triangles,xyz,upper});
+  const base=measure(zero,0);
+  const raised=measure(lift,1);
+  [0.25,0,-0.25].forEach((value,i)=>{
+    close(base.values[i],value);
+    close(raised.values[i],value-0.5);
+  });
+  assert(Number.isNaN(base.values[3]));
+  close(base.minimum,-0.25);
+  assert.deepEqual(original,points);
+  const envelope=base.values.slice();
+  mergeMinimum(envelope,raised.values);
+  assert.deepEqual(envelope,raised.values);
+  const map=occlusionMap(base.values,0.2,false,2.2);
+  assert.equal(map.near,2);
+  assert.equal(map.valid,3);
+  assert.equal(map.limit,2.2);
+}
+console.log('PASS signed gap, overlap, no hit, full path minimum, fixed colour range and immutable inputs');

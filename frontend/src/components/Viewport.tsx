@@ -1,0 +1,1719 @@
+import { useEffect, useRef } from 'react';
+import * as THREE from 'three';
+import { MarginProbe, type MarginScene } from '../viewer/MarginProbe';
+import { DentalCameraControls } from '../viewer/DentalCameraControls';
+import { TransformControls } from 'three/examples/jsm/controls/TransformControls.js';
+import type { CrownPlacementData, MeshBuffers, OpenStlResult } from '../workers/worker';
+import type { CrownTransform, TransformMode } from '../lib/transform';
+
+import type { SectionPlane } from './Inspection';
+
+interface ViewportProps {
+  directionRef: { current: (() => number[] | undefined) | null };
+  readings?: {values: Float32Array; prep:boolean; checkFront:boolean} | null;
+  sinkLine?: {points:Float32Array;applied:boolean} | null;
+  onSection?: (p:SectionPlane) => void;
+  sourceCounts: number[];
+  patchFaces?: Uint32Array;
+  colorArch: boolean;
+  opposingSource: number;
+  axisVector: number[] | null;
+  channelPreview: { x: number; y: number; bottom: number; top: number; radius: number } | null;
+  selectedPart?: number;
+  workingSide: number;
+  tooth: number;
+  crownPlacement?: CrownPlacementData;
+  alpha: Record<string, number>;
+  view: { id: number };
+  mesh: OpenStlResult | null;
+  inner: MeshBuffers | null;
+  crown: MeshBuffers | null;
+  showInner: boolean;
+  showCrown: boolean;
+  /** 是否显示导入的主网格（牙冠直接编辑模式下只显示牙冠对象，主网格仅用于取景） */
+  showModel: boolean;
+  crownXray: boolean;
+  seed: [number, number, number] | null;
+  marginPoints: Float32Array | null;
+  marginHandles: number[];
+  marginAxis: number[] | null;
+  marginView: boolean;
+  marginTool: 'point' | 'line';
+  marginSnap: boolean;
+  marginPending: boolean;
+  sampleArch: boolean;
+  onMarginEnd: (cancelled: boolean) => void;
+  /** 任务 6：边缘线编辑模式——即使牙冠不透明也强制显示边缘线与控制点 */
+  marginEditMode: boolean;
+  /** 牙冠当前算法就位原点（模型坐标，毫米），作为变换手柄的旋转/缩放枢轴 */
+  crownPivot: [number, number, number] | null;
+  /** 未确认的增量变换（预览） */
+  crownTransform: CrownTransform;
+  transformMode: TransformMode;
+  transformEnabled: boolean;
+  /** 任务 6：牙冠局部雕刻笔刷——开启时在牙冠表面按住左键拖动即形变表面 */
+  brushStamp: boolean;
+  sculptMode: boolean;
+  sculptRadius: number;
+  /** 任务 9：选中目标牙的叠加网格（数据修整对象，贴合主模型显示编辑结果） */
+  focus?: MeshBuffers | null;
+  /** 任务 9：选中牙网格顶点色（就位道倒凹热力图） */
+  focusColors?: Float32Array | null;
+  /** 任务 9：牙冠顶点色（厚度 / 咬合热力图） */
+  crownColors?: Float32Array | null;
+  /** 任务 9：剖面图解线段（扁平 x1,y1,z1,x2,y2,z2 ...） */
+  sectionSegments?: Float32Array | null;
+  /** 任务 9：模型编辑笔刷模式（点击目标牙表面触发 onReconBrush） */
+  reconBrushMode?: boolean;
+  onReconBrush?: (point: [number, number, number]) => void;
+  onChannelPick?: (p: [number, number]) => void;
+  onPickSeed: (point: [number, number, number]) => void;
+  onMoveHandle: (pointIndex: number, point: [number, number, number]) => void;
+  onTransformChange: (t: CrownTransform) => void;
+  onSculpt: (hit: [number, number, number], delta: [number, number, number]) => void;
+  /** 一笔雕刻开始（按下）/结束（抬起），用于把多次形变合并为一条撤销记录 */
+  onSculptStart: () => void;
+  onSculptEnd: () => void;
+}
+
+interface Live extends MarginScene {
+  marginPending: boolean;
+  camera: THREE.PerspectiveCamera | null;
+  renderer: THREE.WebGLRenderer | null;
+  controls: DentalCameraControls | null;
+  transformControls: TransformControls | null;
+  content: THREE.Group | null;
+  meshObj: THREE.Mesh | null;
+  innerObj: THREE.Mesh | null;
+  crownObj: THREE.Mesh | null;
+  /** 牙冠变换外层组（TransformControls 挂载对象；位于当前就位枢轴） */
+  crownOuter: THREE.Group | null;
+  crownPivot: THREE.Vector3 | null;
+  /** 任务 9：选中目标牙的叠加网格对象 */
+  focusObj: THREE.Mesh | null;
+  /** 雕刻笔刷光标 */
+  brush: THREE.Mesh | null;
+  modelRadius: number;
+  onMarginEnd: (cancelled: boolean) => void;
+  brushStamp: boolean;
+  sculptMode: boolean;
+  sculptRadius: number;
+  showModel: boolean;
+  onChannelPick?: (p: [number, number]) => void;
+  onPickSeed: (point: [number, number, number]) => void;
+  onMoveHandle: (pointIndex: number, point: [number, number, number]) => void;
+  onTransformChange: (t: CrownTransform) => void;
+  onSculpt: (hit: [number, number, number], delta: [number, number, number]) => void;
+  onSculptStart: () => void;
+  onSculptEnd: () => void;
+  reconBrushMode: boolean;
+  onReconBrush: (point: [number, number, number]) => void;
+}
+
+function disposeObject(root: THREE.Object3D) {
+  root.traverse((child) => {
+    const node = child as THREE.Mesh;
+    if (node.geometry) node.geometry.dispose();
+    const mat = node.material as THREE.Material | THREE.Material[] | undefined;
+    if (Array.isArray(mat)) mat.forEach((m) => m.dispose());
+    else mat?.dispose();
+  });
+}
+
+function toNdc(e: MouseEvent, renderer: THREE.WebGLRenderer): THREE.Vector2 {
+  const rect = renderer.domElement.getBoundingClientRect();
+  return new THREE.Vector2(
+    ((e.clientX - rect.left) / rect.width) * 2 - 1,
+    -((e.clientY - rect.top) / rect.height) * 2 + 1,
+  );
+}
+
+function makeMeshObject(data: MeshBuffers, material: THREE.Material): THREE.Mesh {
+  const geometry = new THREE.BufferGeometry();
+  geometry.setAttribute('position', new THREE.BufferAttribute(data.positions, 3));
+  geometry.setAttribute('normal', new THREE.BufferAttribute(data.normals, 3));
+  geometry.setIndex(new THREE.BufferAttribute(data.indices, 1));
+  geometry.computeBoundingSphere();
+  return new THREE.Mesh(geometry, material);
+}
+
+export default function Viewport({
+  directionRef, readings, sinkLine, onSection,
+  mesh,
+  sourceCounts,
+  patchFaces,
+  colorArch,
+  opposingSource,
+  axisVector,
+  channelPreview,
+  onChannelPick,
+  selectedPart,
+  workingSide,
+  tooth,
+  crownPlacement,
+  alpha,
+  view,
+  inner,
+  crown,
+  showInner,
+  showCrown,
+  showModel,
+  crownXray,
+  seed,
+  marginPoints,
+  marginHandles,
+  marginAxis,
+  marginView,
+  marginTool,
+  marginSnap,
+  marginPending,
+  sampleArch,
+  onMarginEnd,
+  marginEditMode,
+  crownPivot,
+  crownTransform,
+  transformMode,
+  transformEnabled,
+  brushStamp,
+  sculptMode,
+  sculptRadius,
+  focus = null,
+  focusColors = null,
+  crownColors = null,
+  sectionSegments = null,
+  reconBrushMode = false,
+  onReconBrush,
+  onPickSeed,
+  onMoveHandle,
+  onTransformChange,
+  onSculpt,
+  onSculptStart,
+  onSculptEnd,
+}: ViewportProps) {
+  const hostRef = useRef<HTMLDivElement>(null);
+  const liveRef = useRef<Live>({
+    camera: null,
+    renderer: null,
+    controls: null,
+    transformControls: null,
+    content: null,
+    meshObj: null,
+    innerObj: null,
+    crownObj: null,
+    crownOuter: null,
+    crownPivot: null,
+    focusObj: null,
+    brush: null,
+    modelRadius: 1,
+    handles: [],
+    marginPoints: null,
+    marginAxis: null,
+    marginHandles: [],
+    marginEditMode: false,
+    marginTool: 'point',
+    marginSnap: true,
+    marginPending: false,
+    onMarginEnd: () => {},
+    brushStamp: false,
+    sculptMode: false,
+    sculptRadius: 1.5,
+    showModel: true,
+    onPickSeed: () => {},
+    onMoveHandle: () => {},
+    onTransformChange: () => {},
+    onSculpt: () => {},
+    onSculptStart: () => {},
+    onSculptEnd: () => {},
+    reconBrushMode: false,
+    onReconBrush: () => {},
+  });
+  const lineRef = useRef<THREE.Mesh | null>(null);
+  const focusRef = useRef<THREE.Mesh | null>(null);
+  const sectionRef = useRef<THREE.LineSegments | null>(null);
+  const probeRef = useRef<MarginProbe | null>(null);
+  const handleGroupRef = useRef<THREE.Group | null>(null);
+  const seedRef = useRef<THREE.Sprite | null>(null);
+  const innerRef = useRef<THREE.Mesh | null>(null);
+  const crownRef = useRef<THREE.Mesh | null>(null);
+  const savedMarginView = useRef<{
+    target: THREE.Vector3; orientation: THREE.Quaternion; distance: number;
+  } | null>(null);
+  const lastViewWasMargin = useRef(false);
+  /** 牙冠变换外层组（用于清理与调试） */
+  const crownRootRef = useRef<THREE.Group | null>(null);
+
+  // 原生指针事件读取最新回调
+  useEffect(() => {
+    const live = liveRef.current;
+    live.marginPoints = marginPoints;
+    live.marginAxis = marginAxis;
+    live.marginHandles = marginHandles;
+    live.marginEditMode = marginEditMode;
+    live.marginTool = marginTool;
+    live.marginSnap = marginSnap;
+    live.marginPending = marginPending;
+    if (live.controls) live.controls.marginOrbit = marginView;
+    if (!marginEditMode || !marginPoints) probeRef.current?.hide();
+    live.onMarginEnd = onMarginEnd;
+    live.onPickSeed = onPickSeed;
+    live.onChannelPick = onChannelPick;
+    live.onMoveHandle = onMoveHandle;
+    live.onTransformChange = onTransformChange;
+    live.onSculpt = onSculpt;
+    live.onSculptStart = onSculptStart;
+    live.onSculptEnd = onSculptEnd;
+    live.brushStamp = brushStamp;
+    live.sculptMode = sculptMode;
+    live.sculptRadius = sculptRadius;
+    live.showModel = showModel;
+    live.reconBrushMode = reconBrushMode;
+    live.onReconBrush = onReconBrush ?? (() => {});
+  });
+
+  // 初始化场景（只做一次）
+  useEffect(() => {
+    const host = hostRef.current!;
+    const live = liveRef.current;
+    const scene = new THREE.Scene();
+    scene.background = new THREE.Color(0xf5f7fa);
+
+    const camera = new THREE.PerspectiveCamera(38, 1, 0.1, 10000);
+    camera.up.set(0, 0, 1);
+    camera.position.set(0, -120, 90);
+
+    const renderer = new THREE.WebGLRenderer({ antialias: true });
+    renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
+    renderer.outputColorSpace = THREE.SRGBColorSpace;
+    host.appendChild(renderer.domElement);
+
+    const controls = new DentalCameraControls(camera, renderer.domElement);
+    controls.marginOrbit = marginView;
+
+    scene.add(new THREE.HemisphereLight(0xffffff, 0xc3c9d2, 1.23));
+    const key = new THREE.DirectionalLight(0xffffff, 2.0);
+    key.position.set(120, -150, 180);
+    scene.add(key);
+    const fill = new THREE.DirectionalLight(0xf4f8ff, 1.24);
+    fill.position.set(-140, 120, -80);
+    scene.add(fill);
+    const rim = new THREE.DirectionalLight(0xffffff, 0.8);
+    rim.position.set(0, 200, -150);
+    scene.add(rim);
+    // Keep detail on the working wall while rotating under either arch.
+    const inspectionLight = new THREE.DirectionalLight(0xfffaf3, 0.94);
+    inspectionLight.position.set(-0.4, 0.48, 1);
+    camera.add(inspectionLight, inspectionLight.target);
+    scene.add(camera);
+
+    const content = new THREE.Group();
+    scene.add(content);
+
+    // 任务 6：雕刻笔刷光标（贴合牙冠表面的圆环）
+    const brush = new THREE.Mesh(
+      new THREE.TorusGeometry(1, 0.055, 8, 56),
+      new THREE.MeshBasicMaterial({
+        color: 0x7dd3fc,
+        transparent: true,
+        opacity: 0.95,
+        depthTest: false,
+      }),
+    );
+    brush.visible = false;
+    brush.renderOrder = 30;
+    content.add(brush);
+
+    // 任务 5：牙冠变换手柄（移动 / 旋转 / 缩放），挂到当前就位枢轴组上
+    const transformControls = new TransformControls(camera, renderer.domElement);
+    transformControls.setSize(0.82);
+    transformControls.setSpace('world');
+    transformControls.setMode('translate');
+    transformControls.addEventListener('dragging-changed', (event) => {
+      const dragging = (event as unknown as { value: boolean }).value;
+      controls.enabled = !dragging;
+    });
+    transformControls.addEventListener('objectChange', () => {
+      const st = liveRef.current;
+      const outer = st.crownOuter;
+      const pivot = st.crownPivot;
+      const tc = st.transformControls;
+      if (!outer || !pivot || !tc) return;
+      const axisName = tc.axis ?? 'XYZ';
+      let scale = outer.scale.x;
+      if (tc.mode === 'scale') {
+        // 缩放模式统一为等比缩放：按拖动轴读取比例，并把预览对象归一到等比
+        if (axisName === 'X') scale = outer.scale.x;
+        else if (axisName === 'Y') scale = outer.scale.y;
+        else if (axisName === 'Z') scale = outer.scale.z;
+        else {
+          const comps: number[] = [];
+          if (axisName.includes('X')) comps.push(outer.scale.x);
+          if (axisName.includes('Y')) comps.push(outer.scale.y);
+          if (axisName.includes('Z')) comps.push(outer.scale.z);
+          scale = comps.length > 0 ? comps.reduce((s, v) => s + v, 0) / comps.length : outer.scale.x;
+        }
+        scale = Math.min(2.0, Math.max(0.5, scale));
+        outer.scale.setScalar(scale);
+      }
+      const euler = new THREE.Euler().setFromQuaternion(outer.quaternion, 'XYZ');
+      st.onTransformChange({
+        tx: outer.position.x - pivot.x,
+        ty: outer.position.y - pivot.y,
+        tz: outer.position.z - pivot.z,
+        rx: THREE.MathUtils.radToDeg(euler.x),
+        ry: THREE.MathUtils.radToDeg(euler.y),
+        rz: THREE.MathUtils.radToDeg(euler.z),
+        scale,
+      });
+    });
+    scene.add(transformControls.getHelper());
+
+    const resize = () => {
+      const w = host.clientWidth || 1;
+      const h = host.clientHeight || 1;
+      probeRef.current?.hide();
+      renderer.setSize(w, h, false);
+      camera.aspect = w / h;
+      camera.updateProjectionMatrix();
+    };
+    resize();
+    const ro = new ResizeObserver(resize);
+    ro.observe(host);
+
+    const probe = new MarginProbe(live, content, camera, renderer.domElement);
+    probeRef.current = probe;
+    let pendingHover: THREE.Vector2 | null = null;
+    let pendingDrag: THREE.Vector2 | null = null;
+    const flushDrag = () => {
+      const drag = dragRef.current;
+      if (!drag || !pendingDrag) return;
+      const p = probe.inspect(pendingDrag, drag);
+      pendingDrag = null;
+      if (p) live.onMoveHandle(drag.sample, [p.x, p.y, p.z]);
+    };
+    renderer.setAnimationLoop(() => {
+      flushDrag();
+      if (pendingHover) {
+        probe.inspect(pendingHover);
+        pendingHover = null;
+      }
+      inspectionLight.visible = controls.marginOrbit;
+      renderer.render(scene, camera);
+    });
+
+    live.camera = camera;
+    live.renderer = renderer;
+    live.controls = controls;
+    live.transformControls = transformControls;
+    live.content = content;
+    live.meshObj = null;
+    live.innerObj = null;
+    live.crownObj = null;
+    live.crownOuter = null;
+    live.crownPivot = null;
+    live.focusObj = null;
+    live.brush = brush;
+    live.handles = [];
+
+    // 原生指针事件：控制点拖动 + 种子点选择 + 牙冠雕刻笔刷
+    const raycaster = new THREE.Raycaster();
+    const dragRef: {
+      current: { sample: number; start: THREE.Vector3; origin: THREE.Vector2;
+        pointerId: number; loop: Float32Array;
+        offset: THREE.Vector2; moved: boolean } | null;
+    } = { current: null };
+    const clickRef: { current: { x: number; y: number } | null } = { current: null };
+    const sculptRef: {
+      current: { last: [number, number, number]; plane: THREE.Plane } | null;
+    } = { current: null };
+    const camDir = new THREE.Vector3();
+
+    /** 把笔刷光环放到牙冠表面命中点，并按表面法线取向；无命中时隐藏。 */
+    const updateBrush = (hit: THREE.Intersection | null) => {
+      const st = liveRef.current;
+      const b = st.brush;
+      if (!b) return;
+      if (!st.sculptMode || !hit || !st.content) {
+        b.visible = false;
+        return;
+      }
+      const p = hit.point.clone().sub(st.content.position);
+      b.position.copy(p);
+      b.scale.setScalar(Math.max(st.sculptRadius, 0.05));
+      const n = hit.face
+        ? hit.face.normal.clone().transformDirection(hit.object.matrixWorld).normalize()
+        : new THREE.Vector3(0, 0, 1);
+      if (n.lengthSq() < 1e-8) n.set(0, 0, 1);
+      b.quaternion.setFromUnitVectors(new THREE.Vector3(0, 0, 1), n);
+      b.visible = true;
+    };
+
+    const onPointerDown = (e: PointerEvent) => {
+      if (e.target !== renderer.domElement) return;
+      const st = liveRef.current;
+      if (!st.meshObj || !st.camera || !st.renderer || !st.controls) return;
+      clickRef.current = null;
+      // Alt + 左键允许在牙冠、边缘线控制点或变换手柄上直接翻转视图。
+      if (!e.isPrimary || e.button !== 0 || e.altKey || e.ctrlKey || e.metaKey || e.shiftKey) return;
+      // 任务 9：模型编辑笔刷——只记录点击，抬起时命中选择牙表面施加笔刷
+      if (st.reconBrushMode) {
+        clickRef.current = { x: e.clientX, y: e.clientY };
+        return;
+      }
+      // 任务 6：雕刻模式——按住牙冠表面开始一笔雕刻
+      if (st.sculptMode) {
+        if (!st.crownObj || !st.crownObj.visible || !st.content) return;
+        raycaster.setFromCamera(toNdc(e, st.renderer), st.camera);
+        const hits = raycaster.intersectObject(st.crownObj, false);
+        if (hits.length === 0) return;
+        const p = hits[0].point.clone().sub(st.content.position);
+        const normal = st.camera.getWorldDirection(camDir).clone().negate();
+        const plane = new THREE.Plane().setFromNormalAndCoplanarPoint(normal, hits[0].point.clone());
+        sculptRef.current = { last: [p.x, p.y, p.z], plane };
+        e.preventDefault();
+        e.stopPropagation();
+        st.controls.enabled = false;
+        st.onSculptStart();
+        if (st.brushStamp) st.onSculpt([p.x, p.y, p.z], [0, 0, 0]);
+        updateBrush(hits[0]);
+        return;
+      }
+      // 变换手柄正在交互（悬停命中坐标轴或拖动中）时不触发控制点拖动/种子点选择
+      const tc = st.transformControls;
+      if (tc && tc.object !== undefined && (tc.axis !== null || tc.dragging)) return;
+      if (probe.enabled) {
+        if (st.marginPending || e.target !== st.renderer.domElement) return;
+        const cursor = toNdc(e, st.renderer);
+        const touch = e.pointerType === 'touch';
+        const pick = probe.pick(cursor, touch);
+        if (pick) {
+          pendingHover = null;
+          dragRef.current = { sample: pick.sample, start: pick.point, offset: pick.offset,
+            pointerId: e.pointerId, loop: st.marginPoints!,
+            origin: new THREE.Vector2(e.clientX, e.clientY), moved: false };
+          probe.inspect(cursor, undefined, touch);
+          e.preventDefault();
+          e.stopPropagation();
+          st.renderer.domElement.setPointerCapture(e.pointerId);
+          st.controls.enabled = false;
+          return;
+        }
+      }
+      clickRef.current = { x: e.clientX, y: e.clientY };
+    };
+
+    const onPointerMove = (e: PointerEvent) => {
+      const st = liveRef.current;
+      if (!e.isPrimary) return;
+      const click = clickRef.current;
+      if (click && Math.hypot(e.clientX - click.x, e.clientY - click.y) > 4) clickRef.current = null;
+      if (!st.meshObj || !st.camera || !st.renderer || !st.content) return;
+      const sculpt = sculptRef.current;
+      if (sculpt) {
+        raycaster.setFromCamera(toNdc(e, st.renderer), st.camera);
+        let next: THREE.Vector3 | null = null;
+        let hit: THREE.Intersection | null = null;
+        if (st.crownObj && st.crownObj.visible) {
+          const hits = raycaster.intersectObject(st.crownObj, false);
+          if (hits.length > 0) {
+            hit = hits[0];
+            next = hits[0].point.clone().sub(st.content.position);
+          }
+        }
+        if (!next) {
+          // 拖出牙冠轮廓时在过起始点的相机朝向平面上继续移动
+          const p = raycaster.ray.intersectPlane(sculpt.plane, new THREE.Vector3());
+          if (!p) return;
+          next = p.sub(st.content.position);
+        }
+        const delta: [number, number, number] = [
+          next.x - sculpt.last[0],
+          next.y - sculpt.last[1],
+          next.z - sculpt.last[2],
+        ];
+        if (
+          Math.hypot(delta[0], delta[1], delta[2]) >
+          (st.brushStamp ? Math.max(st.sculptRadius * 0.13, 0.08) : 0.02)
+        ) {
+          if (hit || !st.brushStamp)
+            st.onSculpt(
+              st.brushStamp
+                ? [next.x, next.y, next.z]
+                : [sculpt.last[0], sculpt.last[1], sculpt.last[2]],
+              delta,
+            );
+          sculpt.last = [next.x, next.y, next.z];
+        }
+        if (hit) updateBrush(hit);
+        e.preventDefault();
+        return;
+      }
+      if (st.sculptMode) {
+        // 悬停：笔刷光标跟随牙冠表面
+        raycaster.setFromCamera(toNdc(e, st.renderer), st.camera);
+        if (st.crownObj && st.crownObj.visible) {
+          const hits = raycaster.intersectObject(st.crownObj, false);
+          updateBrush(hits.length > 0 ? hits[0] : null);
+        } else {
+          updateBrush(null);
+        }
+        return;
+      }
+      const drag = dragRef.current;
+      if (!drag) {
+        if (probe.enabled && e.target === st.renderer.domElement) {
+          pendingHover = toNdc(e, st.renderer);
+        } else {
+          pendingHover = null;
+          probe.hide();
+        }
+        return;
+      }
+      if (drag.pointerId !== e.pointerId) return;
+      if (!drag.moved && Math.hypot(e.clientX - drag.origin.x, e.clientY - drag.origin.y) < 2) return;
+      drag.moved = true;
+      pendingDrag = toNdc(e, st.renderer).add(drag.offset);
+    };
+
+    const onPointerUp = (e: PointerEvent) => {
+      if (!e.isPrimary) return;
+      const st = liveRef.current;
+      if (e.type === 'pointercancel') clickRef.current = null;
+      if (sculptRef.current) {
+        sculptRef.current = null;
+        if (st.controls) st.controls.enabled = true;
+        st.onSculptEnd();
+        return;
+      }
+      const drag = dragRef.current;
+      if (drag) {
+        if (drag.pointerId !== e.pointerId) return;
+        const end = toNdc(e, renderer);
+        const cancel = e.type === 'pointercancel' || Math.abs(end.x) > 1 || Math.abs(end.y) > 1;
+        if (!cancel) flushDrag();
+        pendingDrag = null;
+        dragRef.current = null;
+        st.onMarginEnd(cancel);
+        if (cancel || e.pointerType === 'touch') probe.hide();
+        else pendingHover = end;
+        if (st.controls) st.controls.enabled = true;
+        return;
+      }
+      if (st.sculptMode) return;
+      const click = clickRef.current;
+      clickRef.current = null;
+      if (!click || !st.meshObj || !st.camera || !st.renderer || !st.content) return;
+      if (Math.hypot(e.clientX - click.x, e.clientY - click.y) > 4) return;
+      raycaster.setFromCamera(toNdc(e, st.renderer), st.camera);
+      if (st.onChannelPick && st.crownObj?.visible) {
+        const hit = raycaster.intersectObject(st.crownObj, false)[0];
+        if (hit) {
+          const p = hit.point.clone().sub(st.content.position);
+          st.onChannelPick([p.x, p.y]);
+        }
+        return;
+      }
+      // 任务 9：模型编辑笔刷命中选中牙（叠加网格优先）后回调笔刷中心点
+      if (st.reconBrushMode) {
+        if (!st.focusObj?.visible) return;
+        const targetObj = st.focusObj;
+        const fhits = raycaster.intersectObject(targetObj, false);
+        if (fhits.length === 0) return;
+        const fp = fhits[0].point.clone().sub(st.content.position);
+        st.onReconBrush([fp.x, fp.y, fp.z]);
+        return;
+      }
+      const hits = raycaster.intersectObject(st.meshObj, false).filter((h) => {
+        const materials = st.meshObj!.material;
+        return (
+          st.meshObj!.visible &&
+          (!Array.isArray(materials) || materials[h.face?.materialIndex ?? 0]?.visible)
+        );
+      });
+      if (st.focusObj) {
+        hits.length = 0;
+        if (st.focusObj.visible) hits.push(...raycaster.intersectObject(st.focusObj, false));
+      }
+      if (hits.length === 0) return;
+      const p = hits[0].point.clone().sub(st.content.position);
+      st.onPickSeed([p.x, p.y, p.z]);
+    };
+
+    const cancelMarginDrag = (event: Event) => {
+      const drag = dragRef.current;
+      if (!drag || (event instanceof PointerEvent && event.pointerId !== drag.pointerId)) return;
+      if (event instanceof KeyboardEvent && event.key !== 'Escape') return;
+      dragRef.current = null;
+      pendingHover = pendingDrag = null;
+      probe.hide();
+      controls.enabled = true;
+      if (renderer.domElement.hasPointerCapture(drag.pointerId)) {
+        renderer.domElement.releasePointerCapture(drag.pointerId);
+      }
+      liveRef.current.onMarginEnd(true);
+    };
+
+    const onPointerLeave = () => {
+      pendingHover = null;
+      probe.hide();
+      if (!sculptRef.current) updateBrush(null);
+    };
+
+    const onWheel = (event: WheelEvent) => {
+      if (!probe.enabled || dragRef.current) return;
+      pendingHover = toNdc(event, renderer);
+    };
+
+    host.addEventListener('pointerdown', onPointerDown, true);
+    renderer.domElement.addEventListener('wheel', onWheel, { passive: true });
+    host.addEventListener('pointerleave', onPointerLeave);
+    window.addEventListener('pointermove', onPointerMove);
+    window.addEventListener('pointerup', onPointerUp);
+    window.addEventListener('pointercancel', onPointerUp);
+    window.addEventListener('blur', cancelMarginDrag);
+    window.addEventListener('keydown', cancelMarginDrag);
+    renderer.domElement.addEventListener('lostpointercapture', cancelMarginDrag);
+
+    (window as unknown as Record<string, unknown>).__aierViewport = {
+      visibility: () => {
+        const st = liveRef.current;
+        return {
+          model: st.meshObj?.visible ?? false,
+          inner: st.innerObj?.visible ?? false,
+          crown: st.crownObj?.visible ?? false,
+          hasInner: !!st.innerObj,
+          hasCrown: !!st.crownObj,
+        };
+      },
+      handleScreenPositions: () => {
+        const st = liveRef.current;
+        if (!st.camera || !st.renderer) return [];
+        const rect = st.renderer.domElement.getBoundingClientRect();
+        const v = new THREE.Vector3();
+        return st.handles.map((h) => {
+          h.getWorldPosition(v);
+          v.project(st.camera!);
+          return [
+            rect.left + (v.x * 0.5 + 0.5) * rect.width,
+            rect.top + (-v.y * 0.5 + 0.5) * rect.height,
+          ];
+        });
+      },
+      /** 任务 5：当前变换手柄状态（供界面调试与自动化验收读取） */
+      transformInfo: () => {
+        const st = liveRef.current;
+        const tc = st.transformControls;
+        const outer = st.crownOuter;
+        const pivot = st.crownPivot;
+        if (!tc || !outer || !pivot) return null;
+        const e = new THREE.Euler().setFromQuaternion(outer.quaternion, 'XYZ');
+        return {
+          attached: tc.object === outer,
+          helperVisible: tc.getHelper().visible,
+          mode: tc.mode,
+          axis: tc.axis,
+          dragging: tc.dragging,
+          pivot: [pivot.x, pivot.y, pivot.z],
+          position: [outer.position.x - pivot.x, outer.position.y - pivot.y, outer.position.z - pivot.z],
+          eulerDeg: [
+            THREE.MathUtils.radToDeg(e.x),
+            THREE.MathUtils.radToDeg(e.y),
+            THREE.MathUtils.radToDeg(e.z),
+          ],
+          scale: outer.scale.x,
+        };
+      },
+      /** 变换手柄某轴（X/Y/Z/XYZ 等）当前可点击位置（屏幕坐标），用于自动化拖动验证 */
+      gizmoScreenPoint: (axis: string) => {
+        const st = liveRef.current;
+        const tc = st.transformControls;
+        if (!tc || tc.object === undefined || !st.camera || !st.renderer) return null;
+        const helper = tc.getHelper();
+        const gizmo = helper.children[0] as unknown as {
+          picker?: Record<string, THREE.Group>;
+        };
+        const picker = gizmo.picker?.[tc.mode];
+        if (!picker) return null;
+        scene.updateMatrixWorld(true);
+        const handle = picker.children.find((c) => c.name === axis && c.visible && c.scale.x > 1e-6);
+        if (!handle) return null;
+        const geo = (handle as THREE.Mesh).geometry as THREE.BufferGeometry;
+        // geometry 的偏移已在 setupGizmo 中烘焙进顶点，取可点击区域的中心（旋转模式取圆环上的顶点）
+        const local = new THREE.Vector3();
+        if (tc.mode === 'rotate') {
+          const pos = geo.getAttribute('position') as THREE.BufferAttribute;
+          local.fromBufferAttribute(pos, 0);
+        } else {
+          if (!geo.boundingBox) geo.computeBoundingBox();
+          geo.boundingBox!.getCenter(local);
+        }
+        const v = handle.localToWorld(local.clone());
+        v.project(st.camera);
+        const rect = st.renderer.domElement.getBoundingClientRect();
+        return [rect.left + (v.x * 0.5 + 0.5) * rect.width, rect.top + (-v.y * 0.5 + 0.5) * rect.height];
+      },
+      /** 任务 6：雕刻笔刷状态（供界面调试与自动化验收读取） */
+      sculptInfo: () => {
+        const st = liveRef.current;
+        const b = st.brush;
+        return {
+          enabled: st.sculptMode,
+          cursorVisible: b?.visible ?? false,
+          cursorPosition: b && b.visible ? [b.position.x, b.position.y, b.position.z] : null,
+          radius: st.sculptRadius,
+        };
+      },
+      /** 当前可见（未被模型遮挡）的控制点屏幕坐标：供大牙列模型下定位可拖动的控制点 */
+      visibleHandleScreenPositions: () => {
+        const st = liveRef.current;
+        if (!st.camera || !st.renderer || !st.meshObj) return [];
+        const rect = st.renderer.domElement.getBoundingClientRect();
+        const rc = new THREE.Raycaster();
+        const world = new THREE.Vector3();
+        const out: number[][] = [];
+        // 选中牙存在时只以选中牙网格做遮挡测试：整口网格含对颌牙，会从相机方向把选中牙的控制点全挡住
+        const targetObj = st.focusObj && st.focusObj.visible ? st.focusObj : st.meshObj;
+        for (const h of st.handles) {
+          h.getWorldPosition(world);
+          const p = world.clone().project(st.camera);
+          const sx = rect.left + (p.x * 0.5 + 0.5) * rect.width;
+          const sy = rect.top + (-p.y * 0.5 + 0.5) * rect.height;
+          rc.setFromCamera(
+            new THREE.Vector2(
+              ((sx - rect.left) / rect.width) * 2 - 1,
+              -(((sy - rect.top) / rect.height) * 2 - 1),
+            ),
+            st.camera,
+          );
+          const hits = rc.intersectObject(targetObj, false);
+          if (hits.length === 0 || hits[0].point.distanceTo(world) < 1.5) out.push([sx, sy]);
+        }
+        return out;
+      },
+      /** 任务 9：热力图 / 剖面 / 叠加网格渲染状态（供界面调试与自动化验收读取） */
+      heatInfo: () => {
+        const st = liveRef.current;
+        const crown = st.crownObj;
+        const focus = st.focusObj;
+        const crownGeo = crown?.geometry as THREE.BufferGeometry | undefined;
+        const crownMat = crown?.material as THREE.MeshStandardMaterial | undefined;
+        const focusGeo = focus?.geometry as THREE.BufferGeometry | undefined;
+        const focusMat = focus?.material as THREE.MeshStandardMaterial | undefined;
+        let sectionCount = 0;
+        if (sectionRef.current) {
+          const attr = sectionRef.current.geometry.getAttribute('position');
+          sectionCount = attr ? Math.floor(attr.count / 2) : 0;
+        }
+        return {
+          crownColored: !!crownMat?.vertexColors,
+          crownColorCount: crownGeo?.getAttribute('color')?.count ?? 0,
+          focusColored: !!focusMat?.vertexColors,
+          focusColorCount: focusGeo?.getAttribute('color')?.count ?? 0,
+          hasFocus: !!focus,
+          sectionCount,
+          reconBrushMode: st.reconBrushMode,
+        };
+      },
+      /** 模型坐标 → 屏幕坐标（供自动化点击全牙列模型上的目标牙） */
+      modelScreenPoint: (p: number[]) => {
+        const st = liveRef.current;
+        if (!st.camera || !st.renderer || !st.content) return null;
+        scene.updateMatrixWorld(true);
+        const world = st.content.localToWorld(new THREE.Vector3(p[0], p[1], p[2]));
+        const projected = world.clone().project(st.camera);
+        const rect = st.renderer.domElement.getBoundingClientRect();
+        return [
+          rect.left + (projected.x * 0.5 + 0.5) * rect.width,
+          rect.top + (-projected.y * 0.5 + 0.5) * rect.height,
+        ];
+      },
+      /** 牙冠外表面沿给定方向最靠外顶点的屏幕坐标（供自动化定位雕刻目标） */
+      crownExtremeScreenPoint: (axis: number[]) => {
+        const st = liveRef.current;
+        const obj = st.crownObj;
+        if (!obj || !st.camera || !st.renderer || !st.content) return null;
+        const pos = obj.geometry.getAttribute('position') as THREE.BufferAttribute;
+        const ax = axis[0];
+        const ay = axis[1];
+        const az = axis[2];
+        let best = -Infinity;
+        let bestIdx = 0;
+        for (let i = 0; i < pos.count; i++) {
+          const d = pos.getX(i) * ax + pos.getY(i) * ay + pos.getZ(i) * az;
+          if (d > best) {
+            best = d;
+            bestIdx = i;
+          }
+        }
+        scene.updateMatrixWorld(true);
+        const world = obj.localToWorld(
+          new THREE.Vector3(pos.getX(bestIdx), pos.getY(bestIdx), pos.getZ(bestIdx)),
+        );
+        const projected = world.clone().project(st.camera);
+        const rect = st.renderer.domElement.getBoundingClientRect();
+        return [
+          rect.left + (projected.x * 0.5 + 0.5) * rect.width,
+          rect.top + (-projected.y * 0.5 + 0.5) * rect.height,
+        ];
+      },
+      /** 牙冠外表面沿给定方向最靠外顶点的模型坐标（毫米） */
+      crownExtremePoint: (axis: number[]) => {
+        const st = liveRef.current;
+        const obj = st.crownObj;
+        if (!obj) return null;
+        const pos = obj.geometry.getAttribute('position') as THREE.BufferAttribute;
+        let best = -Infinity;
+        let bestIdx = 0;
+        for (let i = 0; i < pos.count; i++) {
+          const d = pos.getX(i) * axis[0] + pos.getY(i) * axis[1] + pos.getZ(i) * axis[2];
+          if (d > best) {
+            best = d;
+            bestIdx = i;
+          }
+        }
+        return [pos.getX(bestIdx), pos.getY(bestIdx), pos.getZ(bestIdx)];
+      },
+    };
+
+    return () => {
+      host.removeEventListener('pointerdown', onPointerDown, true);
+      renderer.domElement.removeEventListener('wheel', onWheel);
+      host.removeEventListener('pointerleave', onPointerLeave);
+      window.removeEventListener('pointermove', onPointerMove);
+      window.removeEventListener('pointerup', onPointerUp);
+      window.removeEventListener('pointercancel', onPointerUp);
+      window.removeEventListener('blur', cancelMarginDrag);
+      window.removeEventListener('keydown', cancelMarginDrag);
+      renderer.domElement.removeEventListener('lostpointercapture', cancelMarginDrag);
+      delete (window as unknown as Record<string, unknown>).__aierViewport;
+      renderer.setAnimationLoop(null);
+      probe.dispose();
+      probeRef.current = null;
+      ro.disconnect();
+      transformControls.detach();
+      transformControls.dispose();
+      scene.remove(transformControls.getHelper());
+      disposeObject(content);
+      controls.dispose();
+      renderer.dispose();
+      if (renderer.domElement.parentElement === host) {
+        host.removeChild(renderer.domElement);
+      }
+      live.camera = null;
+      live.renderer = null;
+      live.controls = null;
+      live.transformControls = null;
+      live.content = null;
+      live.meshObj = null;
+      live.innerObj = null;
+      live.crownObj = null;
+      live.crownOuter = null;
+      live.crownPivot = null;
+      live.focusObj = null;
+      live.brush = null;
+      live.handles = [];
+      lineRef.current = null;
+      focusRef.current = null;
+      sectionRef.current = null;
+      handleGroupRef.current = null;
+      seedRef.current = null;
+      innerRef.current = null;
+      crownRef.current = null;
+      crownRootRef.current = null;
+    };
+  }, []);
+
+  // 网格数据变化时重建对象并对准相机
+  useEffect(() => {
+    const live = liveRef.current;
+    const content = live.content;
+    const camera = live.camera;
+    const controls = live.controls;
+    if (!content || !camera || !controls) return;
+
+    if (live.meshObj) {
+      content.remove(live.meshObj);
+      disposeObject(live.meshObj);
+      live.meshObj = null;
+    }
+    content.position.set(0, 0, 0);
+    (content.userData as Record<string, unknown>).focusFramed = false;
+    live.modelRadius = 1;
+    if (!mesh) return;
+
+    const [minX, minY, minZ, maxX, maxY, maxZ] = mesh.bounds;
+    const center = new THREE.Vector3((minX + maxX) / 2, (minY + maxY) / 2, (minZ + maxZ) / 2);
+    content.position.copy(center).negate();
+
+    const geometry = new THREE.BufferGeometry();
+    geometry.setAttribute('position', new THREE.BufferAttribute(mesh.positions, 3));
+    geometry.setAttribute('normal', new THREE.BufferAttribute(mesh.normals, 3));
+    geometry.setIndex(new THREE.BufferAttribute(mesh.indices, 1));
+    geometry.computeBoundingSphere();
+
+    const material = new THREE.MeshStandardMaterial({
+      color: 0xc4c4c8,
+      roughness: 0.62,
+      metalness: 0.04,
+    });
+    const counts =
+      sourceCounts.length && sourceCounts.reduce((a, b) => a + b, 0) === mesh.triangleCount
+        ? sourceCounts
+        : [mesh.triangleCount];
+    let start = 0;
+    const materials = counts.map((count, i) => {
+      geometry.addGroup(start, count * 3, i);
+      start += count * 3;
+      return i ? material.clone() : material;
+    });
+    const object = new THREE.Mesh(geometry, materials);
+    object.visible = live.showModel;
+    content.add(object);
+    live.meshObj = object;
+
+    const radius = Math.max(geometry.boundingSphere?.radius ?? 10, 1e-3);
+    live.modelRadius = radius;
+    const fov = THREE.MathUtils.degToRad(camera.fov);
+    const distance = (radius / Math.sin(fov / 2)) * 1.15;
+    camera.up.set(0, 0, 1);
+    camera.position.set(0, -0.62, 0.78).normalize().multiplyScalar(distance);
+    camera.near = Math.max(distance / 300, 0.01);
+    camera.far = distance * 40;
+    camera.updateProjectionMatrix();
+    controls.target.set(0, 0, 0);
+    controls.minDistance = radius * 0.05;
+    controls.maxDistance = distance * 6;
+    controls.aim();
+  }, [mesh]);
+
+  // 边缘线曲线 + 可拖动控制点
+  useEffect(() => {
+    const live = liveRef.current;
+    const content = live.content;
+    if (!content) return;
+
+    if (lineRef.current) {
+      content.remove(lineRef.current);
+      lineRef.current.geometry.dispose();
+      (lineRef.current.material as THREE.Material).dispose();
+      lineRef.current = null;
+    }
+    if (handleGroupRef.current && (!marginPoints || live.handles.length !== marginHandles.length)) {
+      content.remove(handleGroupRef.current);
+      disposeObject(handleGroupRef.current);
+      handleGroupRef.current = null;
+      live.handles = [];
+    }
+    if (!marginPoints || marginPoints.length < 9) return;
+
+    const n = Math.floor(marginPoints.length / 3);
+    const loop: THREE.Vector3[] = [];
+    for (let i = 0; i < n; i++) {
+      loop.push(
+        new THREE.Vector3(marginPoints[i * 3], marginPoints[i * 3 + 1], marginPoints[i * 3 + 2]),
+      );
+    }
+    const curve = new THREE.CatmullRomCurve3(loop, true, 'centripetal');
+    const perimeter = loop.reduce((sum, p, i) => sum + p.distanceTo(loop[(i + 1) % n]), 0);
+    const radius = THREE.MathUtils.clamp(perimeter * 0.0050, 0.065, 0.16);
+    const tubeGeo = new THREE.TubeGeometry(curve, Math.max(n * 2, 128), radius * 0.29, 8, true);
+    const tubeMat = new THREE.MeshBasicMaterial({
+      color: 0x2218c9, transparent: true, depthWrite: false,
+    });
+    const tube = new THREE.Mesh(tubeGeo, tubeMat);
+    content.add(tube);
+    lineRef.current = tube;
+
+    // Reuse the sphere buffers during a drag. Only the closed tube has to be rebuilt.
+    if (!handleGroupRef.current) {
+      const group = new THREE.Group();
+      const geo = new THREE.SphereGeometry(1, 20, 14);
+      for (let i = 0; i < marginHandles.length; i++) {
+        const handle = new THREE.Mesh(geo, new THREE.MeshPhongMaterial({
+          specular: 0x8888aa, shininess: 36, transparent: true, depthTest: true, depthWrite: false,
+        }));
+        handle.userData.handleIndex = i;
+        live.handles.push(handle);
+        group.add(handle);
+      }
+      content.add(group);
+      handleGroupRef.current = group;
+    }
+    for (const [index, i] of marginHandles.entries()) {
+      const m = live.handles[index];
+      m.position.copy(loop[i]);
+      m.userData.radius = radius;
+    }
+    probeRef.current?.syncHandles();
+  }, [marginPoints, marginHandles]);
+
+  // 内表面（真实算法：倒凹填补 + 粘接间隙 + 边缘封闭）
+  useEffect(() => {
+    const live = liveRef.current;
+    const content = live.content;
+    if (!content) return;
+    if (innerRef.current) {
+      content.remove(innerRef.current);
+      disposeObject(innerRef.current);
+      innerRef.current = null;
+    }
+    live.innerObj = null;
+    if (!inner) return;
+    const material = new THREE.MeshStandardMaterial({
+      color: 0xf2a33c,
+      roughness: 0.55,
+      metalness: 0.02,
+      side: THREE.DoubleSide,
+      transparent: true,
+      opacity: 0.88,
+      depthWrite: false,
+    });
+    const object = makeMeshObject(inner, material);
+    object.renderOrder = 2;
+    object.visible = showInner;
+    content.add(object);
+    innerRef.current = object;
+    live.innerObj = object;
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [inner]);
+
+  // 牙冠（真实算法：参数化模板 + 自动放置 + 厚度矫正 + 颈缘缝合）
+  // 外层组 crownOuter 位于当前算法就位枢轴（placement.origin），变换预览/手柄都作用在它上面；
+  // 子组 offset 反向平移枢轴，使几何体仍保持模型坐标系。
+  useEffect(() => {
+    const live = liveRef.current;
+    const content = live.content;
+    if (!content) return;
+    if (crownRootRef.current) {
+      content.remove(crownRootRef.current);
+      disposeObject(crownRootRef.current);
+      crownRootRef.current = null;
+    }
+    crownRef.current = null;
+    live.crownObj = null;
+    live.crownOuter = null;
+    live.crownPivot = null;
+    if (!crown) return;
+    const material = new THREE.MeshStandardMaterial({
+      color: 0xfff8e7,
+      roughness: 0.42,
+      metalness: 0.02,
+      transparent: crownXray,
+      opacity: crownXray ? 0.42 : 1,
+      depthWrite: !crownXray,
+    });
+    const object = makeMeshObject(crown, material);
+    object.renderOrder = crownXray ? 3 : 1;
+    object.visible = showCrown;
+
+    const p = crownPivot ?? [0, 0, 0];
+    const pivotVec = new THREE.Vector3(p[0], p[1], p[2]);
+    const outer = new THREE.Group();
+    outer.position.copy(pivotVec);
+    const offset = new THREE.Group();
+    offset.position.copy(pivotVec).negate();
+    offset.add(object);
+    outer.add(offset);
+    content.add(outer);
+
+    crownRootRef.current = outer;
+    crownRef.current = object;
+    live.crownOuter = outer;
+    live.crownPivot = pivotVec;
+    live.crownObj = object;
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [crown, crownPivot]);
+
+  // 任务 5：把未确认的增量变换应用到预览外层组（与算法端 CrownPlacement 变换完全一致的语义：
+  // 以枢轴为基准：先等比缩放、再旋转、最后平移；绕模型坐标轴）
+  useEffect(() => {
+    const outer = liveRef.current.crownOuter;
+    const pivot = liveRef.current.crownPivot;
+    if (!outer || !pivot) return;
+    outer.position.set(
+      pivot.x + crownTransform.tx,
+      pivot.y + crownTransform.ty,
+      pivot.z + crownTransform.tz,
+    );
+    outer.quaternion.setFromEuler(
+      new THREE.Euler(
+        THREE.MathUtils.degToRad(crownTransform.rx),
+        THREE.MathUtils.degToRad(crownTransform.ry),
+        THREE.MathUtils.degToRad(crownTransform.rz),
+        'XYZ',
+      ),
+    );
+    outer.scale.setScalar(crownTransform.scale);
+    outer.updateMatrixWorld(true);
+  }, [crownTransform, crown, crownPivot]);
+
+  // 变换手柄挂载 / 模式 / 可用状态
+  useEffect(() => {
+    const live = liveRef.current;
+    const tc = live.transformControls;
+    const outer = live.crownOuter;
+    if (!tc) return;
+    tc.setMode(transformMode);
+    if (transformEnabled && outer) {
+      if (tc.object !== outer) tc.attach(outer);
+      tc.getHelper().visible = true;
+    } else {
+      if (tc.object !== undefined) tc.detach();
+      tc.getHelper().visible = false;
+    }
+  }, [transformEnabled, transformMode, crown, crownPivot]);
+
+  // 显隐与半透明切换
+  useEffect(() => {
+    if (innerRef.current) innerRef.current.visible = showInner;
+    if (crownRef.current) crownRef.current.visible = showCrown;
+    if (liveRef.current.meshObj) liveRef.current.meshObj.visible = showModel;
+  }, [showInner, showCrown, showModel, mesh]);
+
+  useEffect(() => {
+    const object = crownRef.current;
+    if (!object) return;
+    const material = object.material as THREE.MeshStandardMaterial;
+    material.transparent = crownXray;
+    material.opacity = crownXray ? 0.42 : 1;
+    material.depthWrite = !crownXray;
+    material.needsUpdate = true;
+    object.renderOrder = crownXray ? 3 : 1;
+  }, [crownXray]);
+
+  // 编辑时同样遵守三维深度，背面的轮廓和控制点由牙面自然遮挡。
+  useEffect(() => {
+    const hide = (marginView && alpha.focus === 0) || (showCrown && !!crown && !crownXray && !marginEditMode);
+    if (hide) probeRef.current?.hide();
+    if (lineRef.current) {
+      lineRef.current.renderOrder = marginView ? 25 : 5;
+      lineRef.current.visible = !hide;
+    }
+    if (handleGroupRef.current) handleGroupRef.current.visible = !hide && marginEditMode;
+    if (seedRef.current) seedRef.current.visible = !hide && !!seed;
+  }, [showCrown, crown, crownXray, marginPoints, marginHandles, seed, marginEditMode, marginView, alpha.focus]);
+
+  // 种子点标记
+  useEffect(() => {
+    const live = liveRef.current;
+    const content = live.content;
+    if (!content) return;
+    if (!seed) return;
+    const canvas = document.createElement('canvas');
+    canvas.width = canvas.height = 128;
+    const ctx = canvas.getContext('2d')!;
+    ctx.beginPath();
+    ctx.lineWidth = 3;
+    ctx.arc(64, 64, 10, 0, Math.PI * 2);
+    ctx.fillStyle = '#f92532';
+    ctx.fill();
+    ctx.strokeStyle = 'white';
+    ctx.stroke();
+    const texture = new THREE.CanvasTexture(canvas);
+    texture.colorSpace = THREE.SRGBColorSpace;
+    const marker = new THREE.Sprite(new THREE.SpriteMaterial({
+      map: texture, depthTest: false, depthWrite: false, transparent: true,
+    }));
+    marker.position.set(...seed);
+    marker.scale.setScalar(1.05);
+    marker.renderOrder = 26;
+    content.add(marker);
+    seedRef.current = marker;
+    return () => {
+      content.remove(marker);
+      marker.material.dispose();
+      texture.dispose();
+      seedRef.current = null;
+    };
+  }, [seed]);
+
+  // 任务 6：雕刻笔刷半径与可见性同步（关闭雕刻、隐藏牙冠或没有牙冠时隐藏光标）
+  useEffect(() => {
+    const live = liveRef.current;
+    const brush = live.brush;
+    if (!brush) return;
+    brush.scale.setScalar(Math.max(sculptRadius, 0.05));
+    if (!sculptMode || !crown || !showCrown) brush.visible = false;
+  }, [sculptMode, sculptRadius, crown, showCrown]);
+
+  // 任务 9：选中目标牙叠加网格（数据修整对象；稍微偏移深度避免与原网格 z-fighting）
+  useEffect(() => {
+    const live = liveRef.current;
+    const content = live.content;
+    const camera = live.camera;
+    const controls = live.controls;
+    if (!content) return;
+    if (focusRef.current) {
+      content.remove(focusRef.current);
+      disposeObject(focusRef.current);
+      focusRef.current = null;
+      live.focusObj = null;
+    }
+    if (!focus) return;
+    const geometry = new THREE.BufferGeometry();
+    geometry.setAttribute('position', new THREE.BufferAttribute(focus.positions, 3));
+    geometry.setAttribute('normal', new THREE.BufferAttribute(focus.normals, 3));
+    geometry.setIndex(new THREE.BufferAttribute(focus.indices, 1));
+    geometry.computeBoundingSphere();
+    const colored = !!focusColors && focusColors.length === focus.positions.length;
+    const material = new THREE.MeshStandardMaterial({
+      color: colored ? 0xffffff : 0xc4c4c8,
+      roughness: 0.55,
+      metalness: 0.04,
+      polygonOffset: true,
+      polygonOffsetFactor: -2,
+      polygonOffsetUnits: -2,
+      vertexColors: colored,
+    });
+    if (colored && focusColors) {
+      geometry.setAttribute('color', new THREE.BufferAttribute(focusColors, 3));
+    }
+    const object = new THREE.Mesh(geometry, material);
+    object.renderOrder = 4;
+    content.add(object);
+    focusRef.current = object;
+    live.focusObj = object;
+
+    // 首次载入选中牙时，把相机对准该牙（仅在已上传主模型后做一次）
+    const bs = geometry.boundingSphere;
+    if (
+      camera &&
+      controls &&
+      bs &&
+      view.id !== 8 &&
+      !(content.userData as Record<string, unknown>).focusFramed
+    ) {
+      (content.userData as Record<string, unknown>).focusFramed = true;
+      const r = Math.max(bs.radius, 2);
+      const fov = THREE.MathUtils.degToRad(camera.fov);
+      const dist = (r / Math.sin(fov / 2)) * 2.2;
+      const target = bs.center.clone().add(content.position);
+      controls.target.copy(target);
+      camera.position
+        .copy(target)
+        .add(new THREE.Vector3(0, -0.72, 0.55).normalize().multiplyScalar(dist));
+      camera.near = Math.max(dist / 400, 0.01);
+      camera.far = dist * 60;
+      camera.updateProjectionMatrix();
+      controls.aim();
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [focus]);
+
+  // 任务 9：选中牙顶点色（就位道倒凹热力图）与清除
+  useEffect(() => {
+    const obj = focusRef.current;
+    if (!obj) return;
+    const geo = obj.geometry as THREE.BufferGeometry;
+    const mat = obj.material as THREE.MeshStandardMaterial;
+    const posAttr = geo.getAttribute('position') as THREE.BufferAttribute | undefined;
+    const count = posAttr?.count ?? 0;
+    // The scan's selected triangles are already removed. Pulling the prep
+    // forward by a slope-dependent bias buries the tube on steep side walls.
+    mat.polygonOffset = !marginView;
+    if (marginView && count && focusColors?.length !== count * 3) {
+      // Warm enamel on the occlusal face and amber on the side walls.
+      const normals = geo.getAttribute('normal');
+      const colors = new Float32Array(count * 3);
+      const side = new THREE.Color(0xf6a727), top = new THREE.Color(0xffe2a2);
+      const shade = new THREE.Color();
+      const axis = marginAxis ? new THREE.Vector3().fromArray(marginAxis).normalize()
+        : new THREE.Vector3(0,0,workingSide);
+      const normal = new THREE.Vector3();
+      for (let i = 0; i < count; i++) {
+        const t = THREE.MathUtils.smoothstep(normal.fromBufferAttribute(normals,i).dot(axis), 0.22, 1);
+        shade.lerpColors(side, top, t).toArray(colors, 3 * i);
+      }
+      geo.setAttribute('color', new THREE.BufferAttribute(colors, 3));
+      mat.vertexColors = true;
+      mat.color.set(0xffffff);
+    } else if (focusColors && focusColors.length === count * 3) {
+      geo.setAttribute('color', new THREE.BufferAttribute(focusColors, 3));
+      mat.vertexColors = true;
+      mat.color.set(0xffffff);
+    } else {
+      geo.deleteAttribute('color');
+      mat.vertexColors = false;
+      mat.color.set(colorArch ? 0xd0a478 : 0xccccce);
+    }
+    mat.needsUpdate = true;
+  }, [focusColors, focus, colorArch, marginView, marginAxis, workingSide]);
+
+  // 任务 9：牙冠顶点色（壁厚 / 咬合热力图）
+  useEffect(() => {
+    const obj = crownRef.current;
+    if (!obj) return;
+    const geo = obj.geometry as THREE.BufferGeometry;
+    const mat = obj.material as THREE.MeshStandardMaterial;
+    const posAttr = geo.getAttribute('position') as THREE.BufferAttribute | undefined;
+    const count = posAttr?.count ?? 0;
+    if (crownColors && crownColors.length === count * 3) {
+      geo.setAttribute('color', new THREE.BufferAttribute(crownColors, 3));
+      mat.vertexColors = true;
+      mat.color.set(0xffffff);
+    } else {
+      geo.deleteAttribute('color');
+      mat.vertexColors = false;
+      mat.color.set(0xfff8e7);
+    }
+    mat.needsUpdate = true;
+  }, [crownColors, crown]);
+
+  // 任务 9：剖面图解（平面与牙冠相交线段）
+  useEffect(() => {
+    const live = liveRef.current;
+    const content = live.content;
+    if (!content) return;
+    if (sectionRef.current) {
+      content.remove(sectionRef.current);
+      sectionRef.current.geometry.dispose();
+      (sectionRef.current.material as THREE.Material).dispose();
+      sectionRef.current = null;
+    }
+    if (!sectionSegments || sectionSegments.length < 6) return;
+    const geo = new THREE.BufferGeometry();
+    geo.setAttribute('position', new THREE.BufferAttribute(sectionSegments, 3));
+    geo.computeBoundingSphere();
+    const mat = new THREE.LineBasicMaterial({
+      color: 0x00e5ff,
+      depthTest: false,
+      transparent: true,
+      opacity: 0.95,
+    });
+    const lines = new THREE.LineSegments(geo, mat);
+    lines.renderOrder = 40;
+    content.add(lines);
+    sectionRef.current = lines;
+  }, [sectionSegments]);
+
+  useEffect(() => {
+    const live = liveRef.current;
+    const opacity = (m: THREE.Material, n: number) => {
+      m.visible = n > 0;
+      m.opacity = n / 100;
+      m.transparent = n < 100;
+      m.depthWrite = n === 100;
+    };
+    const surface = live.meshObj?.material;
+    if (Array.isArray(surface)) surface.forEach((m, i) => opacity(m, alpha['source' + i] ?? 100));
+    if (focusRef.current) {
+      const n = alpha.focus ?? 100;
+      focusRef.current.visible = n > 0;
+      opacity(focusRef.current.material as THREE.Material, n);
+    }
+    if (innerRef.current) opacity(innerRef.current.material as THREE.Material, alpha.inner ?? 100);
+    if (crownRef.current) opacity(crownRef.current.material as THREE.Material, alpha.crown ?? 100);
+  }, [alpha, mesh, focus, inner, crown, crownXray, showCrown, showInner]);
+
+  useEffect(() => {
+    const obj = liveRef.current.meshObj;
+    if (!obj || !mesh || !Array.isArray(obj.material)) return;
+    const { labels, indices } = mesh;
+    const draw = indices.slice();
+    if (patchFaces) {
+      for (const f of patchFaces) draw[3 * f + 2] = draw[3 * f + 1] = draw[3 * f];
+    } else if (selectedPart !== undefined && labels) {
+      for (let i = 0; i < draw.length; i += 3) {
+        if (labels[draw[i]] === selectedPart) draw[i + 2] = draw[i + 1] = draw[i];
+      }
+    }
+    obj.geometry.setIndex(new THREE.BufferAttribute(draw, 1));
+  }, [mesh, selectedPart, patchFaces]);
+
+  useEffect(() => {
+    const obj = liveRef.current.meshObj;
+    if (!obj || !mesh || !Array.isArray(obj.material)) return;
+    const shadeDemo = (marginView || colorArch) && sampleArch && mesh.labels;
+    if (mesh.scanColors) {
+      obj.geometry.setAttribute('color', new THREE.BufferAttribute(mesh.scanColors, 3));
+    } else if (shadeDemo) {
+      // Only demo_jaw has known soft-tissue components (first part in each arch).
+      const colors = new Float32Array(shadeDemo.length * 3);
+      const tissue = new THREE.Color(0xe98e7f), enamel = new THREE.Color(0xf5dfbe);
+      for (let i = 0; i < shadeDemo.length; i++) {
+        (shadeDemo[i] % 17 === 0 ? tissue : enamel).toArray(colors, i * 3);
+      }
+      obj.geometry.setAttribute('color', new THREE.BufferAttribute(colors, 3));
+    } else {
+      obj.geometry.deleteAttribute('color');
+    }
+    obj.material.forEach((material, i) => {
+      const mat = material as THREE.MeshStandardMaterial;
+      mat.vertexColors = !!(mesh.scanColors || shadeDemo);
+      mat.color.set(mat.vertexColors ? 0xffffff : marginView ? 0xead6b9 :
+        colorArch && (obj.geometry.groups.length === 1 || opposingSource !== i) ? 0xd6a879 : 0xcacacd);
+      mat.needsUpdate = true;
+    });
+  }, [mesh, opposingSource, colorArch, marginView, sampleArch]);
+
+  useEffect(() => {
+    const content = liveRef.current.content;
+    if (!content || !showCrown || !channelPreview) return;
+    const { x, y, bottom, top, radius } = channelPreview;
+    const channel = new THREE.Mesh(
+      new THREE.CylinderGeometry(radius, radius, top - bottom, 48),
+      new THREE.MeshStandardMaterial({ color: 0xffc520, roughness: 0.44 }),
+    );
+    channel.rotation.x = Math.PI / 2;
+    channel.position.set(x, y, (top + bottom) / 2);
+    content.add(channel);
+    return () => {
+      content.remove(channel);
+      disposeObject(channel);
+    };
+  }, [channelPreview, showCrown]);
+
+  useEffect(() => {
+    const content = liveRef.current.content;
+    if (!axisVector || !focus || !content) return;
+    const dir = new THREE.Vector3(...axisVector).normalize();
+    const base = new THREE.Box3().setFromArray(focus.positions).getCenter(new THREE.Vector3());
+    const glyph = new THREE.ArrowHelper(dir, base, 13, 0x3565ed, 1.5, 0.7);
+    const disc = new THREE.Mesh(new THREE.CircleGeometry(1.35, 64),
+      new THREE.MeshBasicMaterial({color:0x366cff,side:THREE.DoubleSide,depthTest:false,
+        depthWrite:false,transparent:true,opacity:0.36}));
+    disc.quaternion.setFromUnitVectors(new THREE.Vector3(0,0,1),dir);
+    disc.position.copy(base).addScaledVector(dir, 5);
+    disc.renderOrder=42;
+    content.add(glyph,disc);
+    return () => {
+      content.remove(glyph,disc);
+      disposeObject(disc);
+      glyph.dispose();
+    };
+  }, [axisVector, focus]);
+
+  // A sunk rim can be hidden behind the shoulder from the axial view. Restore
+  // the working pose on return from the crown, scoped to this preparation.
+  useEffect(() => {
+    savedMarginView.current = null;
+    lastViewWasMargin.current = false;
+  }, [mesh, tooth, selectedPart, focus]);
+
+  useEffect(() => {
+    const { camera, controls } = liveRef.current;
+    if (!camera || !controls) return;
+    if (lastViewWasMargin.current && !marginView && showCrown && crown) {
+      savedMarginView.current = {
+        target: controls.target.clone(),
+        orientation: camera.quaternion.clone(),
+        distance: camera.position.distanceTo(controls.target),
+      };
+    }
+    lastViewWasMargin.current = marginView;
+  }, [marginView, showCrown, crown, mesh, tooth, selectedPart, focus]);
+
+  useEffect(() => {
+    const { camera, controls, content, meshObj } = liveRef.current;
+    if (!camera || !controls || !content || !meshObj) return;
+    // The full-canvas editor and the case overview have different viewport
+    // widths. ResizeObserver can run after this effect on a tool transition.
+    const host = hostRef.current;
+    if (host?.clientWidth && host.clientHeight) {
+      camera.aspect = host.clientWidth / host.clientHeight;
+      camera.updateProjectionMatrix();
+    }
+    const id = view.id;
+    // 仅在进入/重新请求编辑视图时取景，笔刷更新网格时保持用户的相机姿态。
+    if (id === 9 && marginView && marginPoints && marginAxis) {
+      const saved = savedMarginView.current;
+      if (saved) {
+        savedMarginView.current = null;
+        controls.target.copy(saved.target);
+        camera.quaternion.copy(saved.orientation);
+        controls.place(saved.distance);
+        return;
+      }
+      controls.frameMargin(marginPoints, content.position, marginAxis);
+      return;
+    }
+    if (id === 9 && crownRef.current?.visible) {
+      controls.frameCrown(crownRef.current, tooth, workingSide, crownPlacement);
+      return;
+    }
+    const dirs = [
+      [0, -1, 0],
+      [0, 1, 0],
+      [0, 0, 1],
+      [0, 0, -1],
+      [-1, 0, 0],
+      [1, 0, 0],
+    ];
+    let dir = camera.position.clone().sub(controls.target).normalize();
+    let distance = camera.position.distanceTo(controls.target);
+    if (id === 9 && focusRef.current) {
+      const box = marginPoints && marginPoints.length > 6
+        ? new THREE.Box3().setFromArray(marginPoints).translate(content.position)
+        : new THREE.Box3().setFromObject(focusRef.current);
+      const span = box.getSize(new THREE.Vector3());
+      box.getCenter(controls.target);
+      const width = Math.max(span.x, span.y, 5);
+      const height = width * (marginPoints && marginPoints.length > 6 ? 2.2 : 1.85);
+      distance =
+        (height * 0.5) /
+          Math.tan(THREE.MathUtils.degToRad(camera.fov / 2)) /
+          Math.min(1.12, camera.aspect) +
+        span.z * 0.37;
+      dir = new THREE.Vector3(-0.07, -0.012, workingSide).normalize();
+    } else if (id === 10 && mesh) {
+      controls.target.set(0, 0, 0);
+      dir = new THREE.Vector3(0, -1, 0.08).normalize();
+      distance =
+        ((mesh.bounds[3] - mesh.bounds[0]) * 0.69) /
+          Math.tan(THREE.MathUtils.degToRad(camera.fov / 2)) /
+          Math.min(1.55, camera.aspect) +
+        (mesh.bounds[4] - mesh.bounds[1]) * 0.45;
+    } else if (id === 8 && mesh) {
+      const [x, y, z, X, Y, Z] = mesh.bounds;
+      controls.target.set(0, 0, 0);
+      const extent = Math.max((X - x) / camera.aspect, Y - y, 1);
+      const multi = mesh.componentCount > 1;
+      distance = multi
+        ? (extent * 0.57) / Math.tan(THREE.MathUtils.degToRad(camera.fov / 2)) + (Z - z) * 0.42
+        : Math.max(extent, Z - z) * 2.1;
+      dir = multi
+        ? new THREE.Vector3(0, -0.08, workingSide).normalize()
+        : new THREE.Vector3(0, -0.78, 0.68).normalize();
+    } else if (id < 6) dir = new THREE.Vector3(...dirs[id]).normalize();
+    else {
+      const target =
+        (id === 6 && ((crownRef.current?.visible ? crownRef.current : null) ?? focusRef.current)) ||
+        meshObj;
+      const bound = new THREE.Box3().setFromObject(target).getBoundingSphere(new THREE.Sphere());
+      controls.target.copy(bound.center);
+      distance =
+        (Math.max(1, bound.radius) * 1.18) /
+        Math.sin(THREE.MathUtils.degToRad(camera.fov / 2)) /
+        Math.min(1, camera.aspect);
+      if (id === 7) dir = new THREE.Vector3(0, -0.62, 0.78).normalize();
+    }
+    if (id === 6) controls.place(distance);
+    else {
+      camera.position.copy(controls.target).addScaledVector(dir, distance);
+      controls.aim();
+    }
+  }, [view, mesh, workingSide]);
+
+  const readingRef = useRef<HTMLOutputElement>(null);
+  const strokeRef = useRef<SVGLineElement>(null);
+  const startRef = useRef<{x:number;y:number;id:number}|null>(null);
+  useEffect(() => {
+    directionRef.current = () => liveRef.current.camera?.getWorldDirection(new THREE.Vector3()).negate().toArray();
+    return () => { directionRef.current = null; };
+  }, [directionRef]);
+
+  useEffect(() => {
+    const host = hostRef.current;
+    const label = readingRef.current;
+    if (!host || !label || !readings) return;
+    const ray = new THREE.Raycaster();
+    const hide = () => { label.hidden = true; };
+    let frame = 0;
+    const inspect = (event:PointerEvent) => {
+      cancelAnimationFrame(frame);
+      if (event.buttons) return hide();
+      frame = requestAnimationFrame(() => {
+        const {camera, renderer, focusObj, crownObj, meshObj} = liveRef.current;
+        const obj = readings.prep ? focusObj : crownObj;
+        if (!camera || !renderer || !obj?.visible) return hide();
+        ray.setFromCamera(toNdc(event,renderer),camera);
+        const hit = ray.intersectObject(obj, false)[0];
+        if (!hit?.face) return hide();
+        if (meshObj?.visible && readings.checkFront) {
+          const front = ray.intersectObject(meshObj,false).find(h => !Array.isArray(meshObj.material) ||
+            meshObj.material[h.face?.materialIndex ?? 0]?.visible);
+          if (front && front.distance < hit.distance - 0.02) return hide();
+        }
+        const {a,b,c} = hit.face;
+        const positions = obj.geometry.getAttribute('position');
+        const vec = (i:number) => new THREE.Vector3().fromBufferAttribute(positions,i);
+        const weights = THREE.Triangle.getBarycoord(obj.worldToLocal(hit.point.clone()),vec(a),vec(b),vec(c),new THREE.Vector3());
+        if (!weights) return hide();
+        const v=readings.values;
+        const mm = weights.x*v[a] + weights.y*v[b] + weights.z*v[c];
+        if (!Number.isFinite(mm)) return hide();
+        const box = host.getBoundingClientRect();
+        label.textContent = mm.toFixed(2) + ' mm';
+        label.style.left = Math.min(box.width - 90, event.clientX - box.left + 18)+'px';
+        label.style.top = Math.max(4,event.clientY - box.top - 39)+'px';
+        label.hidden = false;
+      });
+    };
+    const leave=()=>{ cancelAnimationFrame(frame); hide(); };
+    host.addEventListener('pointermove',inspect);
+    host.addEventListener('pointerleave',leave);
+    host.addEventListener('pointerdown',leave);
+    return () => {
+      leave();
+      host.removeEventListener('pointermove',inspect);
+      host.removeEventListener('pointerleave',leave);
+      host.removeEventListener('pointerdown',leave);
+    };
+  },[readings]);
+
+  useEffect(() => {
+    const {content} = liveRef.current;
+    if (!sinkLine || !content) return;
+    const points = new Float32Array(sinkLine.points.length+3);
+    points.set(sinkLine.points); points.set(sinkLine.points.subarray(0,3),sinkLine.points.length);
+    const geometry = new THREE.BufferGeometry().setAttribute('position',new THREE.BufferAttribute(points,3));
+    const material = sinkLine.applied
+      ? new THREE.LineBasicMaterial({color:0x00ad74,depthTest:false})
+      : new THREE.LineDashedMaterial({color:0x1464ef,dashSize:0.20,gapSize:0.12,depthTest:false});
+    material.transparent = true;
+    material.depthWrite = false;
+    const line = new THREE.Line(geometry,material);
+    line.computeLineDistances();
+    line.renderOrder = 45;
+    content.add(line);
+    return () => {content.remove(line); geometry.dispose(); material.dispose()};
+  }, [sinkLine]);
+
+  const finishSection = (event:React.PointerEvent<SVGSVGElement>) => {
+    const start = startRef.current;
+    if (!start || start.id !== event.pointerId) return;
+    startRef.current=null;
+    strokeRef.current?.setAttribute('visibility','hidden');
+    const {camera,renderer,content} = liveRef.current;
+    if (!camera || !renderer || !content || Math.hypot(start.x-event.clientX,start.y-event.clientY)<6) return;
+    const rect=renderer.domElement.getBoundingClientRect();
+    const direction=(x:number,y:number) => new THREE.Vector3((x-rect.left)*2/rect.width-1,1-(y-rect.top)*2/rect.height,0.5)
+      .unproject(camera).sub(camera.position).normalize();
+    const a=direction(start.x,start.y), b=direction(event.clientX,event.clientY);
+    const n=new THREE.Vector3().crossVectors(a,b).normalize();
+    const along=new THREE.Vector3().subVectors(b,a).normalize();
+    // The section passes through the camera and both pointer rays in mesh coordinates.
+    onSection?.({normal:n.toArray(), origin:content.worldToLocal(camera.position.clone()).toArray(), along:along.toArray()});
+  };
+
+  return (
+    <div className="viewport" ref={hostRef}>
+      <output hidden ref={readingRef} className="probe-reading"/>
+      {onSection && <svg className="draw-section" aria-label="拖动绘制剖面线"
+        onPointerDown={e=>{
+          if (e.button !== 0) return;
+          e.currentTarget.setPointerCapture(e.pointerId);
+          startRef.current={x:e.clientX,y:e.clientY,id:e.pointerId};
+          const line=strokeRef.current!;
+          for(const suffix of ['1','2']){
+            line.setAttribute('x'+suffix,String(e.nativeEvent.offsetX));
+            line.setAttribute('y'+suffix,String(e.nativeEvent.offsetY));
+          }
+          line.setAttribute('visibility','visible');
+        }}
+        onPointerMove={e=>{
+          if(e.pointerId !== startRef.current?.id) return;
+          strokeRef.current?.setAttribute('x2',String(e.nativeEvent.offsetX));
+          strokeRef.current?.setAttribute('y2',String(e.nativeEvent.offsetY));
+        }}
+        onPointerUp={finishSection}
+        onPointerCancel={()=>{startRef.current=null;strokeRef.current?.setAttribute('visibility','hidden')}}>
+        <line ref={strokeRef} visibility="hidden" stroke="#1b5bff" strokeWidth="2" pointerEvents="none" />
+      </svg>}
+      <div className="viewport-hint">
+        {marginEditMode ? '悬停看剖面 · 拖动牙面翻转' : sculptMode || transformEnabled ? 'Alt + 左键自由翻转' : '左键自由翻转'}
+        {'　·　滚轮缩放　·　右键平移'}
+      </div>
+      {!mesh ? <div className="viewport-empty">上传 STL / PLY / OBJ 文件后在此显示三维模型</div> : null}
+    </div>
+  );
+}

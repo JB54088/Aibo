@@ -1,0 +1,42 @@
+// The colour range is a display choice. It never changes the contact threshold,
+// direction of measurement, solver inputs or the crown itself.
+export function occlusionMap(values: Float32Array, threshold: number, nearOnly: boolean, fixedLimit?:number) {
+  let min = Infinity;
+  let valid = 0;
+  let near = 0;
+  const cutoff = Math.fround(threshold);
+  for (const v of values) {
+    if (!Number.isFinite(v) || v >= 99) continue;
+    valid++;
+    min = Math.min(min, v);
+    if (v <= cutoff) near++;
+  }
+  // Keep the 0 and threshold colour boundaries fixed. Show the closest region
+  // even when the entire surface is farther away than the chosen threshold.
+  const limit = nearOnly ? threshold : fixedLimit ?? Math.ceil(Math.max(
+    1, threshold + 0.5, (valid ? min : 0) + 1.5
+  ) * 10) / 10;
+  const colors = new Float32Array(values.length * 3);
+  for (let i=0; i<values.length; i++) {
+    const v = values[i];
+    let r = 1, g = 0.95, b = 0.8;
+    if (Number.isFinite(v) && v < 99) {
+      if (v < 0) {
+        r = 0.015; g = Math.max(0.12, 1 + 8*v); b = 1;
+      } else if (v <= cutoff) {
+        const t = v / cutoff;
+        r = Math.min(1, (1-t)*2); g = Math.min(1, t*2); b = 0.01;
+      } else if (!nearOnly && v <= limit) {
+        const t = (v-threshold)/(limit-threshold);
+        // Keep blue exclusive to negative gaps, including under viewport lighting.
+        r = 0.015 + 0.35*t;
+        g = 0.90 - 0.20*t;
+        b = 0.045 + 0.53*t;
+      }
+    }
+    colors[3*i] = r;
+    colors[3*i+1] = g;
+    colors[3*i+2] = b;
+  }
+  return {colors, limit, valid, near, min:valid ? min : null};
+}

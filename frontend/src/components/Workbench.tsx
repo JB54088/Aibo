@@ -1,0 +1,322 @@
+import { useEffect, useRef, useState, type ReactNode } from 'react';
+import { Icon, type IconName } from './Icon';
+
+export const tools = {
+  model: '模型编辑',
+  margin: '边缘线编辑',
+  axis: '就位道编辑',
+  sink: '边缘线下沉',
+  thickness: '厚度检测',
+  occlusion: '咬合检测',
+  slice: '剖面图解',
+  sculpt: '雕刻',
+  deform: '变形',
+  channel: '螺丝通道',
+  shape: '牙冠形态',
+  transform: '位置调整',
+  result: '设计结果',
+  export: '数据下载',
+};
+export type Tool = keyof typeof tools;
+export const groups: { name: string; icon: IconName; hint: string; sections: [string, Tool[]][] }[] = [
+  {
+    name: '数据修整',
+    icon: 'edit',
+    hint: '模型编辑 · 边缘线 · 就位道 · 下沉',
+    sections: [['数据修整', ['model', 'margin', 'axis', 'sink']]],
+  },
+  {
+    name: '冠编辑',
+    icon: 'tooth',
+    hint: '雕刻 · 变形 · 螺丝通道',
+    sections: [
+      ['检测工具', ['thickness', 'occlusion', 'slice']],
+      ['冠编辑', ['sculpt', 'deform', 'channel', 'shape', 'transform']],
+    ],
+  },
+];
+const icons: Record<Tool, IconName> = {
+  model: 'edit',
+  margin: 'margin',
+  axis: 'axis',
+  sink: 'layers',
+  thickness: 'layers',
+  occlusion: 'inspect',
+  slice: 'cut',
+  sculpt: 'edit',
+  deform: 'tooth',
+  channel: 'target',
+  shape: 'sliders',
+  transform: 'axis',
+  result: 'file',
+  export: 'download',
+};
+export type Detector = 'thickness' | 'occlusion' | 'slice';
+export function ToolPanel({
+  group, tool, select, open, children, direct, hasCrown, actions, collapse,
+  overview, detection, detect, detectionBody, undercut, groove, pendingTransform,
+}: {
+  group: number;
+  tool: Tool | null;
+  select: (g: number) => void;
+  open: (t: Tool | null) => void;
+  children: ReactNode;
+  direct: boolean;
+  hasCrown: boolean;
+  pendingTransform: boolean;
+  actions: ReactNode;
+  collapse: () => void;
+  overview: boolean;
+  detection: Detector | null;
+  detect: (t: Detector | null) => void;
+  detectionBody: ReactNode;
+  undercut: ReactNode;
+  groove: ReactNode;
+}) {
+  const [grooveOpen, setGrooveOpen] = useState(false);
+  const [folded, setFolded] = useState('');
+  const checksRef = useRef<HTMLElement>(null);
+  useEffect(() => {
+    if (detection !== 'occlusion') return;
+    setFolded(previous => previous === '检测工具' ? '' : previous);
+    setGrooveOpen(false);
+    const frame = requestAnimationFrame(() => checksRef.current?.scrollIntoView({block:'nearest'}));
+    return () => cancelAnimationFrame(frame);
+  }, [detection]);
+  const trim = !overview && group === 0;
+  const detail = tool === 'export' || tool === 'result';
+  const heading = (name: string, buttons?: ReactNode) => (
+    <div className="trim-heading">
+      <strong>{name}</strong>
+      {buttons}
+      <button type="button" aria-expanded={folded !== name} title="收起或展开" aria-label={'切换' + name}
+        onClick={() => setFolded(folded === name ? '' : name)}>
+        <Icon name="next" size={16} />
+      </button>
+    </div>
+  );
+  const row = (t: Tool, active: boolean, click: () => void, body: ReactNode, reason = '') => (
+    <div key={t} className={active ? 'trim-item expanded' : 'trim-item'} title={reason || undefined}>
+      <button type="button" className="trim-row" aria-expanded={active} disabled={!!reason}
+        aria-label={tools[t]} onClick={click}>
+        <Icon name={icons[t]} size={20} />
+        {tools[t]}
+        {t === 'sink' && <small>Beta</small>}
+        <Icon name="next" size={13} />
+      </button>
+      {active && <div className="trim-content">{body}</div>}
+    </div>
+  );
+  const detectors: Detector[] = trim ? ['occlusion'] : ['thickness', 'occlusion', 'slice'];
+  const checks = (
+    <section ref={checksRef} className="float-card tool-body check-card" aria-label="检测工具">
+      {heading('检测工具')}
+      {folded !== '检测工具' && detectors.map(t => row(t, detection === t, () => {
+        setGrooveOpen(false);
+        detect(detection === t ? null : t);
+      }, detectionBody, !trim && !hasCrown && t !== 'occlusion' ? '请先生成牙冠'
+        : pendingTransform ? '请先应用或放弃修改'
+        : tool === 'channel' && t !== 'slice' ? '请先退出螺丝通道预览' : ''))}
+    </section>
+  );
+  const editRow = (t: Tool) => row(t, tool === t, () => open(tool === t ? null : t), children);
+  return (
+    <aside className="right-dock trim-dock" aria-label={overview ? '工作台工具' : groups[group].name + '工具'}>
+      {detail ? (
+        <div className="float-card tool-body">
+          <button className="tool-heading" onClick={() => open(null)}>
+            <Icon name="back" size={16} />{tools[tool]}<span>返回</span>
+          </button>
+          {children}
+        </div>
+      ) : overview ? <>
+        <div className={'float-card categories launchers' + (detection ? ' compact' : '')}>
+          {groups.map(({name,icon,hint}, i) =>
+            <button key={name} onClick={() => {setGrooveOpen(false); select(i)}} aria-label={name}
+              disabled={i === 0 ? direct : !hasCrown}>
+              <i><Icon name={icon} size={22} /></i>
+              <span><strong>{name}</strong><small>{hint}</small></span><Icon name="next" size={14} />
+            </button>
+          )}
+          <button disabled={direct} aria-label="模型开沟" aria-expanded={grooveOpen}
+            onClick={() => {setGrooveOpen(!grooveOpen); detect(null)}}>
+            <i><Icon name="cut" size={22} /></i><span><strong>模型开沟</strong></span><Icon name="next" size={14} />
+          </button>
+          {grooveOpen && <div className="groove-options">{groove}</div>}
+        </div>
+        {checks}
+      </> : <>
+        {!trim && checks}
+        <section className="float-card tool-body edit-card">
+          {heading(groups[group].name, actions)}
+          {folded !== groups[group].name && <>
+            {(trim ? groups[0].sections[0][1] : groups[1].sections[1][1].slice(0, 3)).map(editRow)}
+            {!trim && <details className="extra-edit" open={tool === 'shape' || tool === 'transform' || undefined}>
+              <summary>高级调整</summary>
+              {!direct && editRow('shape')}{editRow('transform')}
+            </details>}
+          </>}
+        </section>
+        {trim && (tool === 'model' || tool === 'margin') && checks}
+        {trim && tool === 'axis' && <section className="float-card tool-body">
+          {heading('检测工具')}{folded !== '检测工具' && undercut}
+        </section>}
+      </>}
+      <button className="dock-hide" aria-label="折叠工具" onClick={collapse}><Icon name="next" size={14}/></button>
+    </aside>
+  );
+}
+
+export function Stepper({label,value,min,max,step = 0.01,change,test}: {
+  label: string; value: number; min: number; max: number; step?: number;
+  change: (n: number) => void; test?: string;
+}) {
+  const [text, setText] = useState<string | null>(null);
+  const update = (n: number) => {
+    if (Number.isFinite(n)) change(Number(Math.min(max, Math.max(min, n)).toFixed(2)));
+  };
+  return <div className="step-field">
+    <span>{label}</span>
+    <div>
+      <button aria-label={'减少' + label} disabled={value <= min} onClick={() => update(value - step)}>−</button>
+      <input type="number" step={step} min={min} max={max} value={text ?? value.toFixed(2)} aria-label={label} data-testid={test}
+        onChange={e => {setText(e.target.value); if (e.target.value) update(e.target.valueAsNumber)}}
+        onBlur={() => setText(null)} onKeyDown={e => {if (e.key === 'Enter') e.currentTarget.blur()}} />
+      <small>mm</small>
+      <button aria-label={'增加' + label} disabled={value >= max} onClick={() => update(value + step)}>+</button>
+    </div>
+  </div>;
+}
+
+export function BrushControls({radius, strength, setRadius, setStrength, model = false}: {
+  radius:number; strength:number; setRadius:(n:number)=>void; setStrength:(n:number)=>void; model?:boolean;
+}) {
+  const prefix = model ? 'recon-' : 'sculpt-';
+  return <>
+    <label className="brush-field">半径<input type="range" min="0.3" max={model ? 8 : 6} step="0.1"
+      aria-label="笔刷半径" data-testid={prefix+'radius'} value={radius} onChange={e=>setRadius(+e.target.value)}/>
+      <output>{radius.toFixed(1)} mm</output></label>
+    <label className="brush-field">强度<input type="range" min="0.05" max="1" step="0.05"
+      aria-label="笔刷强度" data-testid={prefix+'strength'} value={strength} onChange={e=>setStrength(+e.target.value)}/>
+      <output>{Math.round(strength*100)}%</output></label>
+  </>;
+}
+
+export function BrushIcon({index}: {index:number}) {
+  return <svg width="26" height="17" viewBox="0 0 32 19" fill="none" stroke="currentColor" strokeWidth="1.7" aria-hidden="true">
+    <path d={['M3 16Q16 1 29 16M11 9C10 -1 22 -1 21 9','M3 13Q16 -1 29 13M11 7C10 17 22 17 21 7','M3 16Q16 -5 29 16M9 10Q16 8 23 10','M3 16L12 6H20L29 16'][index]}/>
+  </svg>;
+}
+
+export function MarginHelp() {
+  const [open, setOpen] = useState(false);
+  const container = useRef<HTMLDivElement>(null);
+  const trigger = useRef<HTMLButtonElement>(null);
+  useEffect(() => {
+    if (!open) return;
+    const closeOutside = (event: PointerEvent) => {
+      if (!container.current?.contains(event.target as Node)) setOpen(false);
+    };
+    const escape = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') {
+        setOpen(false);
+        trigger.current?.focus();
+      }
+    };
+    document.addEventListener('pointerdown', closeOutside);
+    document.addEventListener('keydown', escape);
+    return () => {
+      document.removeEventListener('pointerdown', closeOutside);
+      document.removeEventListener('keydown', escape);
+    };
+  }, [open]);
+  return (
+    <div className="margin-help" ref={container}>
+      <button ref={trigger} aria-label="快捷操作说明" aria-expanded={open}
+        onClick={() => setOpen(!open)} title="快捷操作说明">
+        <span aria-hidden="true">?</span>
+      </button>
+      {open && <section className="float-card" aria-label="边缘线快捷操作">
+        <strong>快捷操作说明</strong>
+        <button aria-label="关闭说明" onClick={() => { setOpen(false); trigger.current?.focus(); }}>
+          <Icon name="close" size={16} />
+        </button>
+        <dl>
+          <dt>查看剖面</dt><dd>悬停在牙面，黄箭头指示光标，红点标记边缘线</dd>
+          <dt>点模式</dt><dd>拖动蓝点，精调一个控制点</dd>
+          <dt>线模式</dt><dd>拖动蓝线，带动两侧弧段</dd>
+          <dt>自动吸附</dt><dd>靠近折角时吸附，取消勾选可沿牙面微调</dd>
+          <dt>翻转视图</dt><dd>左键拖动牙面，按住 Alt 可从蓝点开始翻转</dd>
+          <dt>平移和缩放</dt><dd>右键拖动平移，滚轮缩放</dd>
+          <dt>取消拖动</dt><dd>松手前按 Esc</dd>
+          <dt>撤销和重做</dt><dd>Ctrl + Z 和 Ctrl + Y</dd>
+        </dl>
+      </section>}
+    </div>
+  );
+}
+
+export function Layer({
+  label,
+  value,
+  onChange,
+  icon = 'arch',
+}: {
+  label: string;
+  value: number;
+  onChange: (v: number) => void;
+  icon?: IconName;
+}) {
+  return (
+    <div className={'layer ' + (value === 0 ? 'dim' : '')}>
+      <button
+        aria-label={(value ? '隐藏' : '显示') + label}
+        title={(value ? '隐藏' : '显示') + label}
+        onClick={() => onChange(value ? 0 : 100)}
+      >
+        <Icon name={value ? 'eye' : 'hide'} size={16} />
+      </button>
+      <Icon name={icon} size={18} />
+      <span title={label}>{label}</span>
+      <input
+        type="range"
+        aria-label={label + '不透明度'}
+        min={0}
+        max={100}
+        value={value}
+        style={{ background: 'linear-gradient(to right,#5379ff ' + value + '%,#dbe3fa ' + value + '%)' }}
+        onChange={(e) => onChange(+e.target.value)}
+      />
+    </div>
+  );
+}
+export const views = ['正面', '背面', '上方', '下方', '左侧', '右侧', '聚焦', '复位'];
+export function Views({ onView }: { onView: (n: number) => void }) {
+  return (
+    <div className="views">
+      {views.map((v, i) => (
+        <button key={v} title={v} aria-label={v} onClick={() => onView(i)}>
+          {i < 6 ? (
+            <svg
+              width="21"
+              height="19"
+              viewBox="0 0 26 22"
+              aria-hidden="true"
+              style={{ transform: 'rotate(' + [0, 180, 0, 180, 90, -90][i] + 'deg)' }}
+            >
+              <path
+                fill="none"
+                stroke="currentColor"
+                strokeWidth="3.4"
+                strokeLinecap="round"
+                d={i === 2 || i === 3 ? 'M4 5C4 22 22 22 22 5' : 'M3 12Q13 18 23 12M4 7Q13 12 22 7'}
+              />
+            </svg>
+          ) : (
+            <Icon name={i === 6 ? 'target' : 'reset'} size={17} />
+          )}
+        </button>
+      ))}
+    </div>
+  );
+}

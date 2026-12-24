@@ -1,0 +1,5072 @@
+import { patchColors, readReference, scanColors, type CaseReference } from './lib/scanCase';
+import { useEffect, useMemo, useRef, useState } from 'react';
+import { MarginStroke, marginHandles, moveMarginAt, rememberMargin, restoreMargin, type MarginHistory } from './lib/margin';
+import { CoreClient } from './services/coreClient';
+import type {
+  AppendResult,
+  AxisAnalyzeResult,
+  DesignGenResult,
+  EditOpenResult,
+  EditResult,
+  HeatmapPack,
+  MarginDetectResult,
+  MeshBuffers,
+  OpenStlResult,
+  OptimizeAxisResult,
+  SculptResult,
+  SourceInfo,
+  ToothRegionResult,
+} from './workers/worker';
+import {
+  IDENTITY_TRANSFORM,
+  isIdentityTransform,
+  transformQuaternion,
+  type CrownTransform,
+  type TransformMode,
+} from './lib/transform';
+import Viewport from './components/Viewport';
+import JawSimulator from './components/JawSimulator';
+import Requirements from './components/Requirements';
+import { Icon } from './components/Icon';
+import { occlusionMap } from './lib/occlusion';
+import { displayMap, Profile, type SectionPlane } from './components/Inspection';
+import { Layer, Views, ToolPanel, MarginHelp, Stepper, BrushControls, BrushIcon, type Detector, type Tool } from './components/Workbench';
+import { defaults, type Plan, exportPlan, calculationKey } from './lib/prescription';
+
+/** 牙冠解剖形态参数（DentCraft anatomy 模板倍率）。 */
+interface CrownShape {
+  mesiodistal: number;
+  buccolingual: number;
+  height: number;
+  wear: number;
+  cuspHeight: number;
+}
+
+const DEFAULT_SHAPE: CrownShape = {
+  mesiodistal: 1,
+  buccolingual: 1,
+  height: 1,
+  wear: 0,
+  cuspHeight: 1,
+};
+
+function sameShape(a: CrownShape, b: CrownShape): boolean {
+  return (
+    Math.abs(a.mesiodistal - b.mesiodistal) < 1e-9 &&
+    Math.abs(a.buccolingual - b.buccolingual) < 1e-9 &&
+    Math.abs(a.height - b.height) < 1e-9 &&
+    Math.abs(a.wear - b.wear) < 1e-9 &&
+    Math.abs(a.cuspHeight - b.cuspHeight) < 1e-9
+  );
+}
+
+function boundsOf(flat: Float32Array): number[] {
+  const min = [Infinity, Infinity, Infinity];
+  const max = [-Infinity, -Infinity, -Infinity];
+  for (let i = 0; i + 2 < flat.length; i += 3) {
+    for (let k = 0; k < 3; k++) {
+      const v = flat[i + k];
+      if (v < min[k]) min[k] = v;
+      if (v > max[k]) max[k] = v;
+    }
+  }
+  return [...min, ...max];
+}
+
+interface FileInfo {
+  name: string;
+  size: number;
+  /** 文件格式：stl / ply / obj */
+  format: string;
+  elapsedMs: number;
+}
+
+/** 导入用途：预备体扫描（设计牙冠）或已有牙冠模型（直接编辑）。 */
+type ImportMode = 'prep' | 'crown';
+/** 导入牙冠编辑笔刷：拖动形变 / 平滑。 */
+type BrushKind = 'drag' | 'smooth';
+
+/** 正在直接编辑的导入牙冠网格（坐标保持导入时的模型坐标系，毫米）。 */
+interface EditCrown {
+  positions: Float32Array;
+  indices: Uint32Array;
+  normals: Float32Array;
+  bounds: number[];
+  vertexCount: number;
+  triangleCount: number;
+  closed: boolean;
+}
+
+/** 顶点坐标签名（对顺序敏感，用于判断网格是否真的发生了形变）。 */
+function checksumOf(flat: Float32Array): number {
+  let sum = 0;
+  for (let i = 0; i < flat.length; i++) sum += flat[i] * ((i % 97) + 1);
+  return sum;
+}
+
+/** 任务 9：叠加建模后的 FDI 牙位划分结果（analyze_dentition JSON）。 */
+interface DentitionTooth {
+  fdi: number;
+  component: number;
+  isPrep: boolean;
+  prepScore: number;
+  triangles: number;
+  centroid: number[];
+  top: number[];
+  bounds: number[];
+}
+
+interface DentitionInfo {
+  components: number;
+  teeth: DentitionTooth[];
+  arches: { upper: boolean; teeth: number; midlineX: number }[];
+}
+
+/** 任务 9：数据修整中的模型编辑笔刷种类。 */
+type ReconBrushKind = 'add' | 'remove' | 'smooth' | 'flatten';
+/** 任务 9：边缘线编辑模式（点模式 / 线模式）。 */
+type MarginTool = 'point' | 'line';
+/** 任务 9：冠编辑变形类型。 */
+type DeformKind = 'bulge' | 'taper' | 'stretch';
+/** 任务 9：检测热力图状态（逐顶点颜色 + 统计）。 */
+interface HeatState {
+  mode: string;
+  threshold: number;
+  vertexCount: number;
+  count: number;
+  belowRatio: number;
+  mean: number;
+  min: number;
+  max: number;
+  colors: Float32Array;
+  values: Float32Array;
+  positions:Float32Array;
+  limit:number;
+  prep:boolean;
+}
+/** 任务 9：冠编辑（变形 / 螺丝通道）后的牙冠覆盖网格。 */
+interface CrownOverride {
+  outerOffset: number;
+  brushSteps: number[];
+  positions: Float32Array;
+  indices: Uint32Array;
+  normals: Float32Array;
+  bounds: number[];
+  closed: boolean;
+  triangleCount: number;
+  vertexCount: number;
+  canUndo: boolean;
+  undoSteps: number;
+}
+
+function isUpperFdi(code: number): boolean {
+  const tens = Math.floor(code / 10);
+  return tens === 1 || tens === 2;
+}
+
+/** 扁平顶点坐标中沿 dir 投影最大的顶点（咬合方向最靠外的牙冠顶点）。 */
+function extremeAlong(flat: Float32Array, dir: number[]): [number, number, number] {
+  let best = -Infinity;
+  let bi = 0;
+  for (let i = 0; i + 2 < flat.length; i += 3) {
+    const d = flat[i] * dir[0] + flat[i + 1] * dir[1] + flat[i + 2] * dir[2];
+    if (d > best) {
+      best = d;
+      bi = i;
+    }
+  }
+  return [flat[bi] ?? 0, flat[bi + 1] ?? 0, flat[bi + 2] ?? 0];
+}
+
+/** 就位道倒凹深度使用与图例一致的 0 至 0.50 mm 绿黄红色标。 */
+function undercutColors(depths: Float32Array): Float32Array {
+  const n = depths.length;
+  const colors = new Float32Array(n * 3);
+  for(let i=0;i<n;i++) {
+    const t=Math.max(0,Math.min(1,depths[i]/0.5));
+    colors[i*3]=Math.min(1,2*t);
+    colors[i*3+1]=Math.min(1,2*(1-t));
+    colors[i*3+2]=0.04;
+  }
+  return colors;
+}
+
+interface MarginMeta {
+  pointCount: number;
+  lengthMm: number;
+  axis: number[];
+}
+
+type SculptQueueItem =
+  | { kind: 'begin' }
+  | {
+      kind: 'stroke';
+      mode: number;
+      hit: [number, number, number];
+      delta: [number, number, number];
+      radius: number;
+      strength: number;
+    }
+  | { kind: 'end' };
+
+export default function App() {
+  const clientRef = useRef<CoreClient | null>(null);
+  const inputRef = useRef<HTMLInputElement>(null);
+  const appendInputRef = useRef<HTMLInputElement>(null);
+  const detectTokenRef = useRef(0);
+  const designTokenRef = useRef(0);
+  const marginVersionRef = useRef(0);
+
+  const [coreVersion, setCoreVersion] = useState<string | null>(null);
+  const [corePing, setCorePing] = useState<string | null>(null);
+  const [coreStack, setCoreStack] = useState('');
+  const [mesh, setMesh] = useState<OpenStlResult | null>(null);
+  const [fileInfo, setFileInfo] = useState<FileInfo | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  const [busy, setBusy] = useState(false);
+  const [dragging, setDragging] = useState(false);
+
+  const [tooth, setTooth] = useState(0);
+  const [page, setPage] = useState<'setup' | 'editor'>('setup');
+  const [plan, setPlan] = useState<Plan>({ ...defaults });
+  const [draft, setDraft] = useState<Plan>({ ...defaults });
+  // The explicitly linked demo uses only the built-in synthetic arches.
+  // Normal cases still require selecting a tooth and confirming the margin.
+  const [demoName]=useState(()=>new URLSearchParams(window.location.search).get('demo'));
+  const exampleTooth=demoName==='motion' ? 46 : 16;
+  const [demoStage,setDemoStage] = useState<'load'|'generate'|'running'|null>(
+    demoName==='occlusion' || demoName==='motion' ? 'load' : null);
+  const [draftTooth, setDraftTooth] = useState(demoStage ? exampleTooth : 0);
+  const [sampleActive, setSampleActive] = useState(false);
+  const [patchFaces, setPatchFaces] = useState<Uint32Array>();
+  const [inspectBoth, setInspectBoth] = useState(false);
+  const beforeChannel = useRef<Record<string, number> | null>(null);
+  const beforeInspect = useRef<Record<string, number>>({});
+  const [example, setExample] = useState(!!demoStage);
+  const [draftMode, setDraftMode] = useState<ImportMode>('prep');
+  const [files, setFiles] = useState<File[]>([]);
+  const [pendingCase, setPendingCase] = useState<{reference?:CaseReference; images:File[]; crown?:File}>({images:[]});
+  const [caseRef,setCaseRef] = useState<CaseReference>();
+  const [textureWarning,setTextureWarning] = useState('');
+  const [pairedCrown,setPairedCrown] = useState(false);
+  const choiceId = useRef(0);
+  const demoCrownFile = useRef<File | null>(null);
+  const [loadingExample, setLoadingExample] = useState(false);
+  const [savedVersion,setSavedVersion] = useState<Float32Array|null>(null);
+  const [overview,setOverview] = useState(false);
+  const [caseQuery,setCaseQuery] = useState('');
+  const [nearOnly,setNearOnly] = useState(false);
+  const [detection,setDetection] = useState<Detector|null>(null);
+  const [drawing,setDrawing] = useState(false);
+  const [drawnPlane,setDrawnPlane] = useState<SectionPlane|null>(null);
+  const [sectionPlane,setSectionPlane] = useState<SectionPlane|null>(null);
+  const [prepSegments,setPrepSegments] = useState<Float32Array|null>(null);
+  const [inspectionRevision,recheck] = useState(0);
+  const [localDeform,setLocalDeform] = useState(true);
+  const [channelHeight,setChannelHeight] = useState(10);
+  const [sinkLocal,setSinkLocal] = useState(false);
+  const [sinkCenter,setSinkCenter] = useState(50);
+  const [sinkExpansion,setSinkExpansion] = useState(0.10);
+  const [sinkLayers,setSinkLayers] = useState([true,true,true]);
+  const [sinkApplied,setSinkApplied] = useState<{before:Float32Array;after:Float32Array}|null>(null);
+  const [sinkPreview,setSinkPreview] = useState<{request: object;res: MarginDetectResult}|null>(null);
+  const directionRef=useRef<(() => number[] | undefined) | null>(null);
+  const [tool, setTool] = useState<Tool | null>(null);
+  const [group, setGroup] = useState(0);
+  const [view, setView] = useState({ id: 8 });
+  const [workingSide, setWorkingSide] = useState(-1);
+  const [alpha, setAlpha] = useState<Record<string, number>>({});
+  const [layerOpen, setLayerOpen] = useState(window.innerWidth > 760);
+  const [toolsOpen, setToolsOpen] = useState(window.innerWidth > 760);
+  const [wide, setWide] = useState(false);
+  const [sourceNames, setSourceNames] = useState<string[]>([]);
+  const [occlusionThreshold, setOcclusionThreshold] = useState(0.34);
+  useEffect(() => {
+    const compact = window.matchMedia('(max-width:760px)');
+    const sync = () => {
+      setLayerOpen(!compact.matches);
+      setToolsOpen(!compact.matches);
+    };
+    compact.addEventListener('change', sync);
+    return () => compact.removeEventListener('change', sync);
+  }, []);
+
+  // 全牙列 / 多壳体模型：先点选目标牙，之后只对该牙识别边缘线与生成牙冠
+  const [toothRegion, setToothRegion] = useState<
+    (ToothRegionResult & { pick: [number, number, number] }) | null
+  >(null);
+  const [awaitingPick, setAwaitingPick] = useState(false);
+  const [pickBusy, setPickBusy] = useState(false);
+
+  // 任务 8：导入用途（预备体扫描 → 设计牙冠；已有牙冠模型 → 直接编辑）与导入牙冠编辑状态
+  const [importMode, setImportMode] = useState<ImportMode>('prep');
+  const [editCrown, setEditCrown] = useState<EditCrown | null>(null);
+  const [editPivot, setEditPivot] = useState<[number, number, number] | null>(null);
+  const [editBusy, setEditBusy] = useState(false);
+  const [editStatus, setEditStatus] = useState<string | null>(null);
+  const [editCanUndo, setEditCanUndo] = useState(false);
+  const [editMultiSource, setEditMultiSource] = useState(false);
+  const [brushKind, setBrushKind] = useState<BrushKind>('drag');
+  const [exportStatus, setExportStatus] = useState<string | null>(null);
+  const [exportBusy, setExportBusy] = useState(false);
+
+  const [seed, setSeed] = useState<[number, number, number] | null>(null);
+  const [axis, setAxis] = useState<number[] | null>(null);
+  const [marginPoints, setMarginPoints] = useState<Float32Array | null>(null);
+  const [marginHistory, setMarginHistory] = useState<MarginHistory>({ past: [], future: [] });
+  const marginStroke = useRef<MarginStroke | null>(null);
+  const generatedForSelection = useRef(false);
+  const [projectingMargin, setProjectingMargin] = useState(false);
+  const [marginMeta, setMarginMeta] = useState<MarginMeta | null>(null);
+  const [marginStatus, setMarginStatus] = useState<string | null>(null);
+  const [marginBusy, setMarginBusy] = useState(false);
+  const [marginEditMode, setMarginEditMode] = useState(false);
+
+  // 步骤 3/4/5：内表面与牙冠
+  const [design, setDesign] = useState<DesignGenResult | null>(null);
+  const [designTooth, setDesignTooth] = useState<number | null>(null);
+  const [designBusy, setDesignBusy] = useState(false);
+  const [designStatus, setDesignStatus] = useState<string | null>(null);
+  const [showInner, setShowInner] = useState(false);
+  const [showCrown, setShowCrown] = useState(true);
+  const [crownXray, setCrownXray] = useState(false);
+  const cementGap = Math.min(0.5, +plan.cement + +plan.extra);
+  const sealWidth = +plan.height;
+  const minOcclusal = +plan.minimum;
+  const minWall = +plan.minimum;
+  const [gridStep, setGridStep] = useState(0.08);
+
+  // 牙冠变换（未确认的预览变换 → 确认后交给算法重算）
+  const [transform, setTransform] = useState<CrownTransform>(IDENTITY_TRANSFORM);
+  const [transformMode, setTransformMode] = useState<TransformMode>('translate');
+  const [placementJob, setPlacementJob] = useState<{label:string;step:number;count:number}|null>(null);
+  const [transformBusy, setTransformBusy] = useState(false);
+  const [transformStatus, setTransformStatus] = useState<string | null>(null);
+  const [appliedCount, setAppliedCount] = useState(0);
+
+  // 牙冠形态（解剖模板参数）
+  const [shapeDraft, setShapeDraft] = useState<CrownShape>(DEFAULT_SHAPE);
+  const [shape, setShape] = useState<CrownShape>(DEFAULT_SHAPE);
+  const [shapeBusy, setShapeBusy] = useState(false);
+  const [shapeStatus, setShapeStatus] = useState<string | null>(null);
+
+  // 局部雕刻（笔刷形变）
+  const [crownBrush, setCrownBrush] = useState(1);
+  const [sculptMode, setSculptMode] = useState(false);
+  const [sculptRadius, setSculptRadius] = useState(1.6);
+  const [sculptStrength, setSculptStrength] = useState(0.6);
+  const [sculptStatus, setSculptStatus] = useState<string | null>(null);
+  const [sculptSteps, setSculptSteps] = useState(0);
+  const [sculptBusy, setSculptBusy] = useState(false);
+
+  // -------------------------------------------------------------------------
+  // 任务 9：多文件叠加建模 / FDI 牙位划分 / 数据修整 / 冠编辑
+  // -------------------------------------------------------------------------
+  const [sources, setSources] = useState<SourceInfo[]>([]);
+  const [dentition, setDentition] = useState<DentitionInfo | null>(null);
+
+  const [dentBusy, setDentBusy] = useState(false);
+  const [dentStatus, setDentStatus] = useState<string | null>(null);
+  const [selected, setSelected] = useState<
+    (DentitionTooth & { bounds: number[]; vertexCount: number; triangleCount: number }) | null
+  >(null);
+  /** 选中目标牙的叠加网格（数据修整对象；编辑后实时更新坐标） */
+  const [focus, setFocus] = useState<MeshBuffers | null>(null);
+  const [focusColors, setFocusColors] = useState<Float32Array | null>(null);
+  // 数据修整：模型编辑笔刷
+  const [reconKind, setReconKind] = useState<ReconBrushKind>('smooth');
+  const [reconRadius, setReconRadius] = useState(1.2);
+  const [reconStrength, setReconStrength] = useState(0.6);
+  const [reconBrushMode, setReconBrushMode] = useState(false);
+  const [reconBusy, setReconBusy] = useState(false);
+  const [reconStatus, setReconStatus] = useState<string | null>(null);
+  const [reconSteps, setReconSteps] = useState(0);
+  const [reconCanUndo, setReconCanUndo] = useState(false);
+  // 数据修整：边缘线编辑模式
+  const [marginTool, setMarginTool] = useState<MarginTool>('point');
+  const [marginSnap, setMarginSnap] = useState(true);
+  const [marginExtras, setMarginExtras] = useState(false);
+  const initialMargin = useRef<Float32Array | null>(null);
+  // 数据修整：就位道
+  const [axisDraft, setAxisDraft] = useState<[number, number, number]>([0, 0, -1]);
+  const [axisInfo, setAxisInfo] = useState<{
+    ratio: number;
+    undercutArea: number;
+    totalArea: number;
+    vertexCount: number;
+    axis: number[];
+    depthCount: number;
+  } | null>(null);
+  const [axisBusy, setAxisBusy] = useState(false);
+  const [axisStatus, setAxisStatus] = useState<string | null>(null);
+  // 数据修整：边缘线下沉
+  const [sinkDepth, setSinkDepth] = useState(0.10);
+  const [sinkBusy, setSinkBusy] = useState(false);
+  const [sinkStatus, setSinkStatus] = useState<string | null>(null);
+  // 冠编辑：检测工具
+  const [heatThreshold, setHeatThreshold] = useState(0.6);
+  const [heat, setHeat] = useState<HeatState | null>(null);
+  const [heatBusy, setHeatBusy] = useState(false);
+  const [heatStatus, setHeatStatus] = useState<string | null>(null);
+  const [sliceAxis, setSliceAxis] = useState<'x' | 'y' | 'z'>('y');
+  const [sliceOffset, setSliceOffset] = useState(0);
+  const [sliceSegments, setSliceSegments] = useState<Float32Array | null>(null);
+  const [sliceBusy, setSliceBusy] = useState(false);
+  const [sliceStatus, setSliceStatus] = useState<string | null>(null);
+  // 冠编辑：变形 / 螺丝通道
+  const [deformKind, setDeformKind] = useState<DeformKind>('bulge');
+  const [deformRadius, setDeformRadius] = useState(4.0);
+  const [deformAmount, setDeformAmount] = useState(0.2);
+  const [channelCenter, setChannelCenter] = useState<[number, number] | null>(null);
+  const [channelRadius, setChannelRadius] = useState(1.0);
+  const [crownOverride, setCrownOverride] = useState<CrownOverride | null>(null);
+  const [crownEditBusy, setCrownEditBusy] = useState(false);
+  const [crownEditStatus, setCrownEditStatus] = useState<string | null>(null);
+
+  // 供异步流程读取的最新值
+  const marginPointsRef = useRef<Float32Array | null>(null);
+  marginPointsRef.current = marginPoints;
+  /** 任务 9：供 __aierState 调试读取的选中牙叠加网格 */
+  const focusRefForDebug = useRef<MeshBuffers | null>(null);
+  focusRefForDebug.current = focus;
+  const focusColorsRef = useRef<Float32Array | null>(null);
+  focusColorsRef.current = focusColors;
+  const toothRef = useRef(tooth);
+  toothRef.current = tooth;
+  const params = { cementGap, sealWidth, minOcclusal, minWall, gridStep, plan };
+  const paramsRef = useRef(params);
+  paramsRef.current = params;
+  const sculptRadiusRef = useRef(sculptRadius);
+  sculptRadiusRef.current = sculptRadius;
+  const sculptStrengthRef = useRef(sculptStrength);
+  sculptStrengthRef.current = sculptStrength;
+  const sculptQueueRef = useRef<SculptQueueItem[]>([]);
+  const sculptRunningRef = useRef(false);
+  const sculptEpochRef = useRef(0);
+  /** 当前这一笔是否已有成功的形变（用于按「笔」计撤销步数） */
+  const strokeDirtyRef = useRef(false);
+  /** 是否正在等待用户在模型上点选目标牙（全牙列模型） */
+  const awaitingPickRef = useRef(false);
+  awaitingPickRef.current = awaitingPick;
+  /** 最近一次点选目标牙的请求令牌（防止连续点击竞态） */
+  const pickTokenRef = useRef(0);
+  const importModeRef = useRef(importMode);
+  importModeRef.current = importMode;
+  const brushKindRef = useRef(brushKind);
+  brushKindRef.current = brushKind;
+  /** 任务 8：上传的完整源网格（多壳体牙冠编辑时用于重新选择目标牙冠） */
+  const sourceMeshRef = useRef<OpenStlResult | null>(null);
+  /** 牙冠模型编辑面板（载入牙冠后自动滚动到该面板，让编辑控件像工具面板一样直接可见） */
+  // 任务 9：供异步回调读取的最新笔刷 / 模式参数
+  const reconKindRef = useRef<ReconBrushKind>('smooth');
+  reconKindRef.current = reconKind;
+  const reconRadiusRef = useRef(1.2);
+  reconRadiusRef.current = reconRadius;
+  const reconStrengthRef = useRef(0.6);
+  reconStrengthRef.current = reconStrength;
+  const reconBusyRef = useRef(false);
+  const marginToolRef = useRef<MarginTool>('point');
+  marginToolRef.current = marginTool;
+
+  // 就位方向变化时同步编辑草稿
+  useEffect(() => {
+    if (axis) setAxisDraft([axis[0], axis[1], axis[2]]);
+  }, [axis]);
+
+  useEffect(() => {
+    const client = new CoreClient();
+    clientRef.current = client;
+    (async () => {
+      try {
+        const [version, ping, stack] = await Promise.all([
+          client.call<string>('version'),
+          client.call<string>('ping', { ms: 42 }),
+          client.call<string>('algorithm_stack'),
+        ]);
+        setCoreVersion(version);
+        setCorePing(ping);
+        setCoreStack(stack);
+      } catch (err) {
+        setError(err instanceof Error ? err.message : String(err));
+      }
+    })();
+    return () => {
+      client.dispose();
+      clientRef.current = null;
+    };
+  }, []);
+
+  const pointCount = marginPoints ? Math.floor(marginPoints.length / 3) : 0;
+  const handles = useMemo(() => marginHandles(pointCount), [pointCount]);
+  const handleCount = handles.length;
+  useEffect(() => {
+    marginStroke.current?.cancel();
+    marginStroke.current = null;
+    generatedForSelection.current = false;
+    initialMargin.current = null;
+    setMarginExtras(false);
+    setMarginHistory({ past: [], future: [] });
+    setSinkStatus(null);
+  }, [selected]);
+  useEffect(() => {
+    if (selected && marginPoints && !initialMargin.current) initialMargin.current = marginPoints;
+  }, [selected, marginPoints]);
+
+  // 牙冠当前算法就位原点（模型坐标）——变换手柄枢轴
+  const crownPivot = useMemo<[number, number, number] | null>(() => {
+    if (!design) return null;
+    const o = design.placement.origin;
+    return [o[0], o[1], o[2]];
+  }, [design]);
+
+  const transformPending = !isIdentityTransform(transform);
+  const canApplyTransform = !!design && transformPending && !designBusy && !transformBusy;
+  const canRestorePivot = !!design && appliedCount > 0 && !designBusy && !transformBusy;
+  const numValue = (v: number, digits: number) => Number(v.toFixed(digits));
+  const shapeDirty = !sameShape(shapeDraft, shape);
+  const [contactDraft,setContactDraft] = useState({proximal:plan.proximal,occlusal:plan.occlusal});
+  const contactDirty = +contactDraft.proximal !== +plan.proximal || +contactDraft.occlusal !== +plan.occlusal;
+  const pendingEdit = transformPending ? '位置调整' : !!design && shapeDirty ? '牙冠形态' : !!design && contactDirty ? '间距' : '';
+  const discardDraft = () => {
+    setShapeDraft(shape);
+    setContactDraft({proximal:plan.proximal,occlusal:plan.occlusal});
+    setTransform(IDENTITY_TRANSFORM);
+    setTransformStatus(null);
+    setShapeStatus(null);
+  };
+
+  const shapeIsDefault = sameShape(shape, DEFAULT_SHAPE);
+  const sculptEnabled =
+    !!design && showCrown && sculptMode && !designBusy && !transformBusy && !shapeBusy && !crownEditBusy;
+  // 任务 9：牙冠最终显示网格（冠编辑后为覆盖网格）与包围盒
+  const crownBuffers: MeshBuffers | null =
+    importMode === 'crown'
+      ? editCrown
+        ? editCrown
+        : null
+      : design
+        ? (crownOverride ?? design.crown)
+        : null;
+  const editSculptEnabled =
+    importMode === 'crown' && !!editCrown && sculptMode && !editBusy && !transformBusy;
+
+  // 导入牙冠编辑模式下的变换枢轴（打开 / 重置时按原始包围盒中心固定）
+  const activeCrownPivot = importMode === 'crown' ? editPivot : crownPivot;
+
+  // 多壳体模型（全牙列）：需要先在模型上点选要设计的那颗牙
+  const archSize = (b: number[]) => Math.max(b[3] - b[0], b[4] - b[1], b[5] - b[2]) > 22;
+  const multiTooth = !!mesh && (mesh.componentCount > 1 || archSize(mesh.bounds));
+
+  // 步骤条当前步骤
+  const activeStep =
+    importMode === 'crown'
+      ? !mesh
+        ? 0
+        : editCrown
+          ? 4
+          : 1
+      : !mesh
+        ? 0
+        : multiTooth && !toothRegion
+          ? 0
+          : design
+            ? 4
+            : designBusy || marginBusy || pickBusy || (!marginPoints && !marginStatus)
+              ? 2
+              : marginPoints
+                ? 3
+                : 2;
+
+  // 周长（实时，随控制点拖动更新）
+  const currentLength = useMemo(() => {
+    if (!marginPoints || pointCount < 3) return 0;
+    let sum = 0;
+    for (let i = 0; i < pointCount; i++) {
+      const j = (i + 1) % pointCount;
+      const dx = marginPoints[j * 3] - marginPoints[i * 3];
+      const dy = marginPoints[j * 3 + 1] - marginPoints[i * 3 + 1];
+      const dz = marginPoints[j * 3 + 2] - marginPoints[i * 3 + 2];
+      sum += Math.hypot(dx, dy, dz);
+    }
+    return sum;
+  }, [marginPoints, pointCount]);
+
+  // 供自动化验收读取的状态（只读）+ 真实 BVH 表面距离查询
+  const debugStateRef = useRef<{
+    tooth: number;
+    designTooth: number | null;
+    seed: [number, number, number] | null;
+    axis: number[] | null;
+    marginPoints: Float32Array | null;
+    currentLength: number;
+    design: DesignGenResult | null;
+    designBusy: boolean;
+    transform: CrownTransform;
+    transformMode: TransformMode;
+    transformBusy: boolean;
+    transformStatus: string | null;
+    appliedCount: number;
+    shape: CrownShape;
+    shapeDraft: CrownShape;
+    shapeBusy: boolean;
+    shapeStatus: string | null;
+    sculptMode: boolean;
+    sculptSteps: number;
+    sculptBusy: boolean;
+    sculptStatus: string | null;
+    activeStep: number;
+    marginEditMode: boolean;
+    componentCount: number;
+    meshStats: { vertexCount: number; triangleCount: number } | null;
+    multiTooth: boolean;
+    awaitingPick: boolean;
+    pickBusy: boolean;
+    toothRegion: (ToothRegionResult & { pick: [number, number, number] }) | null;
+    importMode: ImportMode;
+    fileFormat: string | null;
+    editCrown: EditCrown | null;
+    editPivot: [number, number, number] | null;
+    editBusy: boolean;
+    editStatus: string | null;
+    editCanUndo: boolean;
+    editMultiSource: boolean;
+    brushKind: BrushKind;
+    exportStatus: string | null;
+    exportBusy: boolean;
+    sources: SourceInfo[];
+    dentition: DentitionInfo | null;
+    dentBusy: boolean;
+    dentStatus: string | null;
+    selected: (DentitionTooth & { bounds: number[]; vertexCount: number; triangleCount: number }) | null;
+    reconKind: ReconBrushKind;
+    reconRadius: number;
+    reconStrength: number;
+    reconBrushMode: boolean;
+    reconBusy: boolean;
+    reconStatus: string | null;
+    reconSteps: number;
+    reconCanUndo: boolean;
+    marginTool: MarginTool;
+    axisInfo: {
+      ratio: number;
+      undercutArea: number;
+      totalArea: number;
+      vertexCount: number;
+      axis: number[];
+      depthCount: number;
+    } | null;
+    axisBusy: boolean;
+    axisStatus: string | null;
+    sinkDepth: number;
+    sinkBusy: boolean;
+    sinkStatus: string | null;
+    heatThreshold: number;
+    heat: HeatState | null;
+    heatBusy: boolean;
+    heatStatus: string | null;
+    sliceAxis: 'x' | 'y' | 'z';
+    sliceOffset: number;
+    sliceSegments: Float32Array | null;
+    sliceBusy: boolean;
+    sliceStatus: string | null;
+    deformKind: DeformKind;
+    deformRadius: number;
+    deformAmount: number;
+    channelRadius: number;
+    crownOverride: CrownOverride | null;
+    crownEditBusy: boolean;
+    crownEditStatus: string | null;
+  }>({
+    tooth: 16,
+    designTooth: null,
+    seed: null,
+    axis: null,
+    marginPoints: null,
+    currentLength: 0,
+    design: null,
+    designBusy: false,
+    transform: IDENTITY_TRANSFORM,
+    transformMode: 'translate',
+    transformBusy: false,
+    transformStatus: null,
+    appliedCount: 0,
+    shape: DEFAULT_SHAPE,
+    shapeDraft: DEFAULT_SHAPE,
+    shapeBusy: false,
+    shapeStatus: null,
+    sculptMode: false,
+    sculptSteps: 0,
+    sculptBusy: false,
+    sculptStatus: null,
+    activeStep: 0,
+    marginEditMode: false,
+    componentCount: 0,
+    meshStats: null,
+    multiTooth: false,
+    awaitingPick: false,
+    pickBusy: false,
+    toothRegion: null,
+    importMode: 'prep',
+    fileFormat: null,
+    editCrown: null,
+    editPivot: null,
+    editBusy: false,
+    editStatus: null,
+    editCanUndo: false,
+    editMultiSource: false,
+    brushKind: 'drag',
+    exportStatus: null,
+    exportBusy: false,
+    sources: [],
+    dentition: null,
+    dentBusy: false,
+    dentStatus: null,
+    selected: null,
+    reconKind: 'smooth',
+    reconRadius: 1.2,
+    reconStrength: 0.6,
+    reconBrushMode: false,
+    reconBusy: false,
+    reconStatus: null,
+    reconSteps: 0,
+    reconCanUndo: false,
+    marginTool: 'point',
+    axisInfo: null,
+    axisBusy: false,
+    axisStatus: null,
+    sinkDepth: 0.3,
+    sinkBusy: false,
+    sinkStatus: null,
+    heatThreshold: 0.6,
+    heat: null,
+    heatBusy: false,
+    heatStatus: null,
+    sliceAxis: 'y',
+    sliceOffset: 0,
+    sliceSegments: null,
+    sliceBusy: false,
+    sliceStatus: null,
+    deformKind: 'bulge',
+    deformRadius: 4.0,
+    deformAmount: 0.2,
+    channelRadius: 1.0,
+    crownOverride: null,
+    crownEditBusy: false,
+    crownEditStatus: null,
+  });
+  debugStateRef.current = {
+    tooth,
+    designTooth,
+    seed,
+    axis,
+    marginPoints,
+    currentLength,
+    design,
+    designBusy,
+    transform,
+    transformMode,
+    transformBusy,
+    transformStatus,
+    appliedCount,
+    shape,
+    shapeDraft,
+    shapeBusy,
+    shapeStatus,
+    sculptMode,
+    sculptSteps,
+    sculptBusy,
+    sculptStatus,
+    activeStep,
+    marginEditMode,
+    componentCount: mesh?.componentCount ?? 0,
+    meshStats: mesh ? { vertexCount: mesh.vertexCount, triangleCount: mesh.triangleCount } : null,
+    multiTooth,
+    awaitingPick,
+    pickBusy,
+    toothRegion,
+    importMode,
+    fileFormat: fileInfo?.format ?? null,
+    editCrown,
+    editPivot,
+    editBusy,
+    editStatus,
+    editCanUndo,
+    editMultiSource,
+    brushKind,
+    exportStatus,
+    exportBusy,
+    sources,
+    dentition,
+    dentBusy,
+    dentStatus,
+    selected,
+    reconKind,
+    reconRadius,
+    reconStrength,
+    reconBrushMode,
+    reconBusy,
+    reconStatus,
+    reconSteps,
+    reconCanUndo,
+    marginTool,
+    axisInfo,
+    axisBusy,
+    axisStatus,
+    sinkDepth,
+    sinkBusy,
+    sinkStatus,
+    heatThreshold,
+    heat,
+    heatBusy,
+    heatStatus,
+    sliceAxis,
+    sliceOffset,
+    sliceSegments,
+    sliceBusy,
+    sliceStatus,
+    deformKind,
+    deformRadius,
+    deformAmount,
+    channelRadius,
+    crownOverride,
+    crownEditBusy,
+    crownEditStatus,
+  };
+
+  useEffect(() => {
+    (window as unknown as Record<string, unknown>).__aierState = () => {
+      const s = debugStateRef.current;
+      return {
+        tooth: s.tooth,
+        designTooth: s.designTooth,
+        activeStep: s.activeStep,
+        marginEditMode: s.marginEditMode,
+        componentCount: s.componentCount,
+        meshStats: s.meshStats,
+        multiTooth: s.multiTooth,
+        awaitingPick: s.awaitingPick,
+        pickBusy: s.pickBusy,
+        toothRegion: s.toothRegion,
+        importMode: s.importMode,
+        fileFormat: s.fileFormat,
+        editCrown: s.editCrown
+          ? {
+              triangleCount: s.editCrown.triangleCount,
+              vertexCount: s.editCrown.vertexCount,
+              closed: s.editCrown.closed,
+              bounds: s.editCrown.bounds,
+              checksum: checksumOf(s.editCrown.positions),
+            }
+          : null,
+        editPivot: s.editPivot,
+        editBusy: s.editBusy,
+        editStatus: s.editStatus,
+        editCanUndo: s.editCanUndo,
+        editMultiSource: s.editMultiSource,
+        brushKind: s.brushKind,
+        exportStatus: s.exportStatus,
+        exportBusy: s.exportBusy,
+        seed: s.seed,
+        axis: s.axis,
+        pointCount: s.marginPoints ? Math.floor(s.marginPoints.length / 3) : 0,
+        lengthMm: s.currentLength,
+        marginPoints: s.marginPoints ? Array.from(s.marginPoints) : [],
+        designBusy: s.designBusy,
+        transform: s.transform,
+        transformMode: s.transformMode,
+        transformBusy: s.transformBusy,
+        transformStatus: s.transformStatus,
+        appliedCount: s.appliedCount,
+        shape: s.shape,
+        shapeDraft: s.shapeDraft,
+        shapeBusy: s.shapeBusy,
+        shapeStatus: s.shapeStatus,
+        sculptMode: s.sculptMode,
+        sculptSteps: s.sculptSteps,
+        sculptBusy: s.sculptBusy,
+        sculptStatus: s.sculptStatus,
+        design: s.design
+          ? {
+              innerTriangleCount: s.design.innerTriangleCount,
+              innerVertexCount: s.design.innerVertexCount,
+              crownTriangleCount: s.design.crownTriangleCount,
+              crownVertexCount: s.design.crownVertexCount,
+              minThicknessMm: s.design.minThicknessMm,
+              thickenedAreaMm2: s.design.thickenedAreaMm2,
+              maxThickeningMm: s.design.maxThickeningMm,
+              crownClosed: s.design.crownClosed,
+              elapsedMs: s.design.elapsedMs,
+              axis: s.design.axis,
+              placement: s.design.placement,
+              innerBounds: boundsOf(s.design.inner.positions),
+              crownBounds: boundsOf(s.design.crown.positions),
+            }
+          : null,
+        // 任务 9：叠加建模 / FDI / 数据修整 / 冠编辑调试状态
+        sources: s.sources,
+        dentition: s.dentition
+          ? {
+              components: s.dentition.components,
+              teeth: s.dentition.teeth.map((t) => ({
+                fdi: t.fdi,
+                component: t.component,
+                isPrep: t.isPrep,
+                prepScore: t.prepScore,
+                triangles: t.triangles,
+              })),
+              arches: s.dentition.arches,
+            }
+          : null,
+        dentBusy: s.dentBusy,
+        dentStatus: s.dentStatus,
+        selected: s.selected
+          ? {
+              fdi: s.selected.fdi,
+              component: s.selected.component,
+              isPrep: s.selected.isPrep,
+              prepScore: s.selected.prepScore,
+              triangleCount: s.selected.triangleCount,
+              vertexCount: s.selected.vertexCount,
+              bounds: s.selected.bounds,
+            }
+          : null,
+        focus:
+          s.selected && focusRefForDebug.current
+            ? {
+                checksum: checksumOf(focusRefForDebug.current.positions),
+                vertexCount: focusRefForDebug.current.positions.length / 3,
+                hasColors: !!focusColorsRef.current,
+              }
+            : null,
+        reconKind: s.reconKind,
+        reconRadius: s.reconRadius,
+        reconStrength: s.reconStrength,
+        reconBrushMode: s.reconBrushMode,
+        reconBusy: s.reconBusy,
+        reconStatus: s.reconStatus,
+        reconSteps: s.reconSteps,
+        reconCanUndo: s.reconCanUndo,
+        marginTool: s.marginTool,
+        axisInfo: s.axisInfo,
+        axisBusy: s.axisBusy,
+        axisStatus: s.axisStatus,
+        sinkDepth: s.sinkDepth,
+        sinkBusy: s.sinkBusy,
+        sinkStatus: s.sinkStatus,
+        heatThreshold: s.heatThreshold,
+        heat: s.heat
+          ? {
+              mode: s.heat.mode,
+              threshold: s.heat.threshold,
+              vertexCount: s.heat.vertexCount,
+              count: s.heat.count,
+              belowRatio: s.heat.belowRatio,
+              mean: s.heat.mean,
+              min: s.heat.min,
+              max: s.heat.max,
+              colorCount: s.heat.colors.length,
+            }
+          : null,
+        heatBusy: s.heatBusy,
+        heatStatus: s.heatStatus,
+        sliceAxis: s.sliceAxis,
+        sliceOffset: s.sliceOffset,
+        slice: s.sliceSegments
+          ? { floats: s.sliceSegments.length, segments: Math.floor(s.sliceSegments.length / 6) }
+          : null,
+        sliceBusy: s.sliceBusy,
+        sliceStatus: s.sliceStatus,
+        deformKind: s.deformKind,
+        deformRadius: s.deformRadius,
+        deformAmount: s.deformAmount,
+        channelRadius: s.channelRadius,
+        crownOverride: s.crownOverride
+          ? {
+              triangleCount: s.crownOverride.triangleCount,
+              vertexCount: s.crownOverride.vertexCount,
+              bounds: s.crownOverride.bounds,
+              closed: s.crownOverride.closed,
+              canUndo: s.crownOverride.canUndo,
+              undoSteps: s.crownOverride.undoSteps,
+              checksum: checksumOf(s.crownOverride.positions),
+            }
+          : null,
+        crownEditBusy: s.crownEditBusy,
+        crownEditStatus: s.crownEditStatus,
+        surfaceDistance: (p: number[]) =>
+          clientRef.current?.call<number>('surface_distance', { point: p }),
+      };
+    };
+    return () => {
+      delete (window as unknown as Record<string, unknown>).__aierState;
+    };
+  }, []);
+
+  const resetTransformState = () => {
+    setTransform(IDENTITY_TRANSFORM);
+    setTransformStatus(null);
+    setAppliedCount(0);
+  };
+
+  /** 丢弃在途雕刻与撤销历史（设计被重新生成 / 变换 / 形态调整 / 边缘线编辑时调用）。 */
+  const invalidateSculpt = () => {
+    sculptEpochRef.current++;
+    sculptQueueRef.current = [];
+    strokeDirtyRef.current = false;
+    setSculptSteps(0);
+    setSculptStatus(null);
+    setEditCanUndo(false);
+  };
+
+  /** 任务 9：清空叠加建模 / 牙位选择 / 数据修整 / 冠编辑相关状态。 */
+  const resetTask9State = () => {
+    setSources([]);
+    setPatchFaces(undefined);
+    setDentition(null);
+    setDentBusy(false);
+    setDentStatus(null);
+    setSelected(null);
+    setFocus(null);
+    setFocusColors(null);
+    setReconKind('smooth');
+    setReconRadius(1.2);
+    setReconStrength(0.6);
+    setReconBrushMode(false);
+    setReconBusy(false);
+    setReconStatus(null);
+    setReconSteps(0);
+    setReconCanUndo(false);
+    setMarginTool('point');
+    setAxisDraft([0, 0, -1]);
+    setAxisInfo(null);
+    setAxisBusy(false);
+    setAxisStatus(null);
+    setSinkDepth(0.10);
+    setSinkExpansion(0.10);
+    setSinkApplied(null);
+    setSinkLayers([true,true,true]);
+    setSinkLocal(false);
+    setSinkCenter(50);
+    setChannelHeight(10);
+    setDetection(null);
+    setDrawing(false);
+    setOverview(false);
+    setCaseQuery('');
+    setSavedVersion(null);
+    setSinkBusy(false);
+    setSinkStatus(null);
+    setHeatThreshold(0.6);
+    setHeat(null);
+    setHeatBusy(false);
+    setHeatStatus(null);
+    setSliceAxis('y');
+    setSliceOffset(0);
+    setSliceSegments(null);
+    setSliceBusy(false);
+    setSliceStatus(null);
+    setDeformKind('bulge');
+    setDeformRadius(4.0);
+    setDeformAmount(0.2);
+    setChannelRadius(1.0);
+    setChannelCenter(null);
+    setCrownOverride(null);
+    setCrownEditBusy(false);
+    setCrownEditStatus(null);
+  };
+
+  /** 切换导入用途（预备体扫描 / 牙冠模型直接编辑）：清空当前会话，回到未上传状态。 */
+  const switchImportMode = (next: ImportMode) => {
+    if (next === importModeRef.current) return;
+    if (busy || designBusy || marginBusy || pickBusy || editBusy || shapeBusy || transformBusy) return;
+    pickTokenRef.current++;
+    detectTokenRef.current++;
+    designTokenRef.current++;
+    marginVersionRef.current++;
+    sculptEpochRef.current++;
+    sculptQueueRef.current = [];
+    strokeDirtyRef.current = false;
+    setImportMode(next);
+    importModeRef.current = next;
+    setBusy(false);
+    setDesignBusy(false);
+    setMarginBusy(false);
+    setPickBusy(false);
+    setSculptBusy(false);
+    setEditBusy(false);
+    setExportBusy(false);
+    setMarginEditMode(false);
+    setSculptMode(false);
+    setShowCrown(true);
+    setShowInner(false);
+    setCrownXray(false);
+    setToothRegion(null);
+    setAwaitingPick(false);
+    awaitingPickRef.current = false;
+    setMesh(null);
+    sourceMeshRef.current = null;
+    setFileInfo(null);
+    setError(null);
+    setMarginPoints(null);
+    setMarginMeta(null);
+    setMarginStatus(null);
+    setSeed(null);
+    setAxis(null);
+    setDesign(null);
+    setDesignTooth(null);
+    setDesignStatus(null);
+    setShape(DEFAULT_SHAPE);
+    setShapeDraft(DEFAULT_SHAPE);
+    setShapeStatus(null);
+    resetTransformState();
+    setTransformBusy(false);
+    setSculptSteps(0);
+    setSculptStatus(null);
+    setEditCrown(null);
+    setEditPivot(null);
+    setEditStatus(null);
+    setEditCanUndo(false);
+    setEditMultiSource(false);
+    setBrushKind('drag');
+    setExportStatus(null);
+    resetTask9State();
+  };
+
+  const handleTransformChange = (t: CrownTransform) => {
+    setTransform(t);
+    setTransformStatus(null);
+  };
+
+  const patchTransform = (key: keyof CrownTransform, raw: string) => {
+    let value = raw === '' ? 0 : Number(raw);
+    if (!Number.isFinite(value)) return;
+    if (key === 'scale') value = Math.min(2.0, Math.max(0.5, value));
+    setTransformStatus(null);
+    setTransform((prev) => ({ ...prev, [key]: value }));
+  };
+
+  // -------------------------------------------------------------------------
+  // 生成（步骤 3）：内表面 + 牙冠，自动生成 / 换牙位 / 手动重新生成共用
+  // -------------------------------------------------------------------------
+  const runDesign = async (revised?:Plan, inspectAfter=false) => {
+    const client = clientRef.current;
+    const pts = marginPointsRef.current;
+    const code = toothRef.current;
+    if (locked || !client || !pts || !selected || selected.fdi !== code || !code) return;
+    if (
+      design &&
+      (sculptSteps || crownOverride || appliedCount) &&
+      !window.confirm('重新生成将替换当前牙冠的编辑，继续吗？')
+    )
+      return;
+    const token = ++designTokenRef.current;
+    const marginVersion = marginVersionRef.current;
+    setExportStatus(null);
+    setDesignBusy(true);
+    setDesignStatus(null);
+    setShapeStatus(null);
+    setTransformStatus(null);
+    try {
+      const params = revised ? {...paramsRef.current,plan:revised} : paramsRef.current;
+      const res = await client.call<DesignGenResult>('design_crown', {
+        marginPoints: Array.from(pts),
+        tooth: code,
+        profile: [
+          +params.plan.cement,
+          +params.plan.smooth,
+          +params.plan.edge,
+          +params.plan.angle,
+          +params.plan.proximal,
+          +params.plan.occlusal,
+        ],
+        cementGap: params.cementGap,
+        sealWidth: params.sealWidth,
+        minOcclusal: params.minOcclusal,
+        minWall: params.minWall,
+        gridStep: params.gridStep,
+      });
+      if (token !== designTokenRef.current) return;
+      if (marginVersion !== marginVersionRef.current) return;
+      invalidateSculpt();
+      setDesign(res);
+      setMarginEditMode(false);
+      setReconBrushMode(false);
+      setAlpha((prev) => ({ ...prev, crown: 100 }));
+      setCrownXray(false);
+      if (revised) setPlan(revised);
+      setOcclusionThreshold(Math.max(0.01, +params.plan.occlusal));
+      setHeatThreshold(+params.plan.minimum);
+      setGroup(1);
+      setTool(inspectAfter ? null : 'sculpt');
+      setOverview(false);
+      const motionDemo=inspectAfter && demoName==='motion';
+      setDetection(inspectAfter && !motionDemo ? 'occlusion' : null);
+      if (motionDemo) {
+        beforeInspect.current=alpha;
+        setInspectBoth(true);
+      }
+      setNearOnly(false);
+      setDrawing(false);
+      setError(null);
+      if (crownBrush === 0) setCrownBrush(1);
+      setSculptMode(!inspectAfter);
+      setFocusColors(null);
+      setLayerOpen(window.innerWidth > 760);
+      setToolsOpen(window.innerWidth > 760);
+      setWorkingSide(res.axis[2] < 0 ? -1 : 1);
+      enterCrownView();
+      generatedForSelection.current = true;
+      setDesignTooth(code);
+      setTransform(IDENTITY_TRANSFORM);
+      setTransformStatus(null);
+      setAppliedCount(0);
+      setSculptSteps(0);
+      // 新牙冠生成：清除冠编辑覆盖网格与检测结果
+      setCrownOverride(null);
+      setCrownEditStatus(null);
+      setHeat(null);
+      setHeatStatus(null);
+      setSliceSegments(null);
+      setSliceStatus(null);
+      if (res.marginPoints && res.marginPoints.length >= 9) {
+        if (pts.length !== res.marginPoints.length || pts.some((v, i) => v !== res.marginPoints![i])) {
+          setMarginHistory(h => rememberMargin(h, pts));
+        }
+        setMarginPoints(res.marginPoints);
+        setMarginMeta((prev) => (prev ? { ...prev, axis: res.axis } : prev));
+      }
+    } catch (err) {
+      if (token !== designTokenRef.current) return;
+      setDesignStatus(err instanceof Error ? err.message : String(err));
+    } finally {
+      if (token === designTokenRef.current) setDesignBusy(false);
+    }
+  };
+
+  // The committed curve owns the derived crown. Hovering, dragging and failed
+  // worker operations leave the last usable crown and its edit stack untouched.
+  const confirmMarginChange = () =>
+    !design || !(sculptSteps || crownOverride || appliedCount) ||
+    window.confirm('修改预备体、边缘线或就位道后需要重新生成牙冠，当前冠编辑将被清除。继续吗？');
+
+  const changeMargin = (next: Float32Array, previous: Float32Array | null) => {
+    if (previous) setMarginHistory(h => rememberMargin(h, previous));
+    marginVersionRef.current++;
+    designTokenRef.current++;
+    marginPointsRef.current = next;
+    setMarginPoints(next);
+    setMarginStatus(null);
+    setSinkStatus(null);
+    setDesign(null);
+    setDesignTooth(null);
+    setDesignStatus(null);
+    setCrownEditStatus(null);
+    setHeatStatus(null);
+    setSliceStatus(null);
+    invalidateSculpt();
+    setSculptMode(false);
+    resetTransformState();
+  };
+
+  const useRecordedMargin = async () => {
+    const client=clientRef.current;
+    if (!client || locked || !caseRef || caseRef.tooth!==tooth || !focus || !marginPoints || !confirmMarginChange()) return;
+    setMarginBusy(true);
+    try {
+      // A similarly named case or a manually reselected patch may not be registered.
+      for (let i=0;i<caseRef.margin.length;i+=Math.max(1,Math.floor(caseRef.margin.length/48))*3) {
+        const d=await client.call<number>('surface_distance',{point:caseRef.margin.slice(i,i+3)});
+        if (!Number.isFinite(d) || d>0.35) throw Error('病例边缘线与当前预备体不匹配，已保留原线');
+      }
+      const m=await client.call<MarginDetectResult>('follow_margin',{points:caseRef.margin});
+      changeMargin(m.points,marginPoints);
+      setMarginMeta({pointCount:m.pointCount,lengthMm:m.lengthMm,axis:m.axis});
+      setMarginStatus('已载入病例原线，请检查倒凹。可撤销边缘线修改。');
+    } catch (e) {setMarginStatus(e instanceof Error ? e.message : String(e));}
+    finally {setMarginBusy(false);}
+  };
+  const runDetect = async (seedPoint: number[], axisVec: number[]) => {
+    const client = clientRef.current;
+    if (!client || !confirmMarginChange()) return;
+    const token = ++detectTokenRef.current;
+    setMarginBusy(true);
+    setMarginStatus(null);
+    try {
+      const res = await client.call<MarginDetectResult>('detect_margin', {
+        seed: seedPoint,
+        axis: axisVec,
+      });
+      if (token !== detectTokenRef.current) return;
+      changeMargin(res.points, marginPointsRef.current);
+      setMarginMeta({ pointCount: res.pointCount, lengthMm: res.lengthMm, axis: res.axis });
+      setAxis(res.axis);
+    } catch (err) {
+      if (token !== detectTokenRef.current) return;
+      setMarginStatus(err instanceof Error ? err.message : String(err));
+    } finally {
+      if (token === detectTokenRef.current) setMarginBusy(false);
+    }
+  };
+
+  // -------------------------------------------------------------------------
+  // 任务 8：导入牙冠模型（STL / PLY / OBJ）的直接编辑
+  // -------------------------------------------------------------------------
+  /** 把编辑结果写入牙冠状态（拓扑不变，仅坐标 / 法线 / 包围盒与撤销步骤变化）。 */
+  const applyEditResult = (res: EditResult) => {
+    setHeat(null);
+    setSliceSegments(null);
+    setEditCrown((prev) =>
+      prev
+        ? {
+            ...prev,
+            indices: res.indices ?? prev.indices,
+            triangleCount: res.triangleCount,
+            vertexCount: res.vertexCount,
+            closed: res.closed,
+            positions: res.positions,
+            normals: res.normals,
+            bounds: res.bounds,
+          }
+        : prev,
+    );
+    setSculptSteps(res.undoSteps);
+    setEditCanUndo(res.canUndo);
+  };
+
+  /** 打开牙冠编辑器后的初始化：显示牙冠、以选中牙冠取景、确定变换枢轴。 */
+  const applyEditOpen = (res: EditOpenResult, keepArch=false) => {
+    const b = res.bounds;
+    setEditCrown({
+      positions: res.positions,
+      indices: res.indices,
+      normals: res.normals,
+      bounds: b,
+      vertexCount: res.vertexCount,
+      triangleCount: res.triangleCount,
+      closed: res.closed,
+    });
+    setEditPivot([(b[0] + b[3]) / 2, (b[1] + b[4]) / 2, (b[2] + b[5]) / 2]);
+    setEditCanUndo(res.canUndo);
+    setSculptSteps(res.undoSteps);
+    setEditStatus(null);
+    setSculptStatus(null);
+    setExportStatus(null);
+    setView({ id: 9 });
+    resetTransformState();
+    if (keepArch) return;
+    // 主网格替换为选中的单颗牙冠（用于相机取景）；视口隐藏主网格，只显示可编辑的牙冠对象
+    setMesh({
+      vertexCount: res.vertexCount,
+      triangleCount: res.triangleCount,
+      componentCount: 1,
+      bounds: b,
+      positions: res.positions,
+      indices: res.indices,
+      normals: res.normals,
+    });
+  };
+
+  /** 为当前激活的网格（整文件单壳体 / 点选出的牙冠分片）打开牙冠编辑器。 */
+  const loadCrownEditor = async (): Promise<boolean> => {
+    const client = clientRef.current;
+    if (!client) return false;
+    setEditBusy(true);
+    setEditStatus(null);
+    try {
+      const res = await client.call<EditOpenResult>('crown_editor_open');
+      applyEditOpen(res);
+      return true;
+    } catch (err) {
+      setEditStatus(err instanceof Error ? err.message : String(err));
+      return false;
+    } finally {
+      setEditBusy(false);
+    }
+  };
+
+  /** 多壳体模型（如全牙列）：点击模型上的某颗牙冠，只提取该壳体进入直接编辑。 */
+  const selectCrownShell = async (point: [number, number, number]) => {
+    const client = clientRef.current;
+    if (!client) return;
+    const token = ++pickTokenRef.current;
+    setPickBusy(true);
+    setEditBusy(true);
+    setEditStatus(null);
+    setAwaitingPick(false);
+    awaitingPickRef.current = false;
+    try {
+      await client.call<ToothRegionResult>('select_shell', { point });
+      if (token !== pickTokenRef.current) return;
+      const res = await client.call<EditOpenResult>('crown_editor_open');
+      if (token !== pickTokenRef.current) return;
+      applyEditOpen(res);
+    } catch (err) {
+      if (token !== pickTokenRef.current) return;
+      setEditStatus(
+        `${err instanceof Error ? err.message : String(err)}（请在模型上点击要编辑的那颗牙冠）`,
+      );
+      setAwaitingPick(true);
+      awaitingPickRef.current = true;
+      if (sourceMeshRef.current) setMesh(sourceMeshRef.current);
+    } finally {
+      if (token === pickTokenRef.current) {
+        setPickBusy(false);
+        setEditBusy(false);
+      }
+    }
+  };
+
+  /** 多壳体模型：重新在完整模型上选择要编辑的牙冠。 */
+  const repickCrownShell = () => {
+    if (!editMultiSource) return;
+    pickTokenRef.current++;
+    setAwaitingPick(true);
+    awaitingPickRef.current = true;
+    setEditCrown(null);
+    setEditPivot(null);
+    setEditStatus(null);
+    setEditCanUndo(false);
+    setSculptSteps(0);
+    setSculptMode(false);
+    setSculptStatus(null);
+    setToothRegion(null);
+    resetTransformState();
+    if (sourceMeshRef.current) setMesh(sourceMeshRef.current);
+  };
+
+  // -------------------------------------------------------------------------
+  // 任务 9：多文件叠加建模 → FDI 牙位划分 → 选牙 → 数据修整 / 冠编辑
+  // -------------------------------------------------------------------------
+  // FDI is the case key. Scan analysis may propose its location, never change the key.
+  const locateTarget = async (scan: OpenStlResult, parts: SourceInfo[], sample: boolean, reference?:CaseReference) => {
+    const client = clientRef.current;
+    if (!client) return;
+    const code = toothRef.current;
+    setWorkingSide(isUpperFdi(code) ? -1 : 1);
+    setGroup(0);
+    setTool(null);
+    setView({ id: 8 });
+    setDentStatus(null);
+    setDentBusy(true);
+    setAwaitingPick(false);
+    awaitingPickRef.current = false;
+    setLayerOpen(window.innerWidth > 760);
+    setToolsOpen(window.innerWidth > 760);
+    if (parts.length === 2) {
+      const z = parts.map((p) => (p.bounds[2] + p.bounds[5]) / 2);
+      if (Math.abs(z[0] - z[1]) > 3) {
+        const first = z[0] > z[1] === isUpperFdi(code);
+        setAlpha({ source0: first ? 100 : 0, source1: first ? 0 : 100 });
+      }
+    }
+    try {
+      if (reference && reference.tooth===code && parts.length===2) {
+        const {center,axis} = reference;
+        // Start on the occlusal side of the recorded center. Confirm proximity
+        // before selecting a local patch on continuous scans.
+        const seed = center.map((v,k)=>v+2.5*axis[k]) as [number,number,number];
+        let distance = Infinity;
+        for (let k=0;k<scan.positions.length;k+=3) {
+          const x=scan.positions[k]-seed[0], y=scan.positions[k+1]-seed[1], z=scan.positions[k+2]-seed[2];
+          distance=Math.min(distance,x*x+y*y+z*z);
+        }
+        distance=Math.sqrt(distance);
+        if (distance <= 2 && reference.margin.every((v,i)=>v>=scan.bounds[i%3]-0.1 && v<=scan.bounds[i%3+3]+0.1)) {
+          const index=await client.call<number>('pick_component',{point:seed});
+          await selectDentitionTooth(index,undefined,seed,false,scan,reference);
+          return;
+        }
+      }
+      if (scan.componentCount === 1 && !archSize(scan.bounds)) {
+        await selectDentitionTooth(0, undefined, undefined, false);
+        return;
+      }
+      const info = JSON.parse(
+        await client.call<string>('analyze_dentition', { tooth: code }),
+      ) as DentitionInfo;
+      setDentition(info);
+      const matches = info.teeth.filter((t) => t.fdi === code);
+      const arch = info.arches.find((a) => a.upper === isUpperFdi(code));
+      const target = matches.length === 1 ? matches[0] : undefined;
+      const confident = arch && arch.teeth >= 14 && target?.isPrep;
+      if (sample) {
+        // Synthetic layout has deterministic source order even for asymmetric teeth.
+        const index =
+          (code >= 30 ? 17 : 0) + ([2, 3].includes(Math.floor(code / 10)) ? 8 : 0) + (code % 10);
+        await selectDentitionTooth(
+          index,
+          info.teeth.find((t) => t.component === index),
+          undefined,
+          true,
+        );
+      } else if (target && confident) {
+        await selectDentitionTooth(target.component, target, undefined, false, scan);
+      } else {
+        setAwaitingPick(true);
+        awaitingPickRef.current = true;
+        setDentStatus('无法可靠匹配 ' + code + ' 号预备体，请在三维模型上点选这颗牙的中心。');
+      }
+    } catch (err) {
+      setAwaitingPick(true);
+      awaitingPickRef.current = true;
+      setDentStatus(err instanceof Error ? err.message : String(err));
+    } finally {
+      setDentBusy(false);
+    }
+  };
+
+  /** 追加导入同一患者的另一个模型文件（STL / PLY / OBJ），合并为整口模型。 */
+  const handleAppendFile = async (file: File) => {
+    setError(null);
+    const ext = /\.([A-Za-z0-9]+)$/.exec(file.name)?.[1]?.toLowerCase() ?? '';
+    if (ext !== 'stl' && ext !== 'ply' && ext !== 'obj') {
+      setError('不支持的文件类型：请选择 .stl、.ply 或 .obj 文件');
+      return;
+    }
+    const client = clientRef.current;
+    if (!client) {
+      setError('算法核心尚未就绪，请稍候重试');
+      return;
+    }
+    if (!mesh) {
+      setError('请先导入第一个模型文件，再追加同患者的上下颌 / 多段扫描');
+      return;
+    }
+    setBusy(true);
+    const token = ++detectTokenRef.current;
+    designTokenRef.current++;
+    marginVersionRef.current++;
+    pickTokenRef.current++;
+    setDesignBusy(false);
+    invalidateSculpt();
+    setSculptMode(false);
+    setMarginEditMode(false);
+    setReconBrushMode(false);
+    setAwaitingPick(false);
+    awaitingPickRef.current = false;
+    setPickBusy(false);
+    setSelected(null);
+    setFocus(null);
+    setFocusColors(null);
+    setReconSteps(0);
+    setReconCanUndo(false);
+    setReconStatus(null);
+    setAxisInfo(null);
+    setAxisStatus(null);
+    setSinkStatus(null);
+    setHeat(null);
+    setHeatStatus(null);
+    setSliceSegments(null);
+    setSliceStatus(null);
+    setCrownOverride(null);
+    setCrownEditStatus(null);
+    setMarginPoints(null);
+    setMarginMeta(null);
+    setMarginStatus(null);
+    setSeed(null);
+    setAxis(null);
+    setToothRegion(null);
+    setDesign(null);
+    setDesignTooth(null);
+    setDesignStatus(null);
+    resetTransformState();
+    try {
+      const buffer = await file.arrayBuffer();
+      const started = performance.now();
+      const result = await client.call<AppendResult>('append_mesh', { bytes: buffer, format: ext }, [
+        buffer,
+      ]);
+      if (token !== detectTokenRef.current) return;
+      const elapsedMs = performance.now() - started;
+      setMesh(result);
+      setSources(result.sources);
+      setSourceNames((prev) => [...prev, file.name]);
+      setAwaitingPick(true);
+      awaitingPickRef.current = true;
+      setLayerOpen(true);
+      if (window.innerWidth <= 760) setToolsOpen(false);
+      setFileInfo((prev) =>
+        prev
+          ? {
+              name: `${prev.name.split(' + ').slice(0, 1).join('')} + ${file.name}`,
+              size: prev.size + file.size,
+              format: ext,
+              elapsedMs,
+            }
+          : { name: file.name, size: file.size, format: ext, elapsedMs },
+      );
+      setSampleActive(false);
+      setPatchFaces(undefined);
+      await locateTarget(result, result.sources, false);
+    } catch (err) {
+      if (token === detectTokenRef.current) {
+        setError(err instanceof Error ? err.message : String(err));
+      }
+    } finally {
+      if (token === detectTokenRef.current) setBusy(false);
+    }
+  };
+
+  // Only install one local mesh in the worker. Large continuous scans use the click as the seed.
+  const selectDentitionTooth = async (
+    component: number,
+    item?: DentitionTooth,
+    point?: [number, number, number],
+    sample = false,
+    original = mesh,
+    reference?:CaseReference,
+  ) => {
+    const client = clientRef.current;
+    if (!client) return;
+    const code = toothRef.current;
+    const token = ++detectTokenRef.current;
+    setPickBusy(true);
+    setAwaitingPick(false);
+    awaitingPickRef.current = false;
+    setMarginStatus(null);
+    setDesignStatus(null);
+    setError(null);
+    setPatchFaces(undefined);
+    try {
+      const expectedZ = isUpperFdi(code) ? -1 : 1;
+      const local = point && !item;
+      const res = await client.call<OpenStlResult>('extract_component', {
+        component,
+        point: local ? point : undefined,
+        radius: code % 10 >= 6 ? 9 : 7.5,
+      });
+      if (token !== detectTokenRef.current) return;
+      setPatchFaces(res.patchFaces);
+      setFocus({ positions: res.positions, indices: res.indices, normals: res.normals,
+        scanColors: original ? patchColors(original,res) : undefined });
+      setSelected({
+        fdi: code,
+        component,
+        isPrep: sample || (item?.isPrep ?? true),
+        prepScore: item?.prepScore ?? 0,
+        triangles: res.triangleCount,
+        centroid: item?.centroid ?? [],
+        top: item?.top ?? [],
+        bounds: res.bounds,
+        vertexCount: res.vertexCount,
+        triangleCount: res.triangleCount,
+      });
+      setToothRegion({
+        bounds: res.bounds,
+        vertexCount: res.vertexCount,
+        triangleCount: res.triangleCount,
+        pick: point ?? [item?.centroid[0] ?? 0, item?.centroid[1] ?? 0, item?.centroid[2] ?? 0],
+      });
+      setAlpha((a) => ({ ...a, focus: 100 }));
+      setView({ id: 9 });
+      setGroup(0);
+      setTool('margin');
+      setOverview(false);
+      setDetection(null);
+      setDrawing(false);
+      setMarginEditMode(true);
+      setMarginTool('point');
+      setReconBrushMode(false);
+      setLayerOpen(window.innerWidth > 760);
+      setToolsOpen(window.innerWidth > 760);
+      const dir = reference?.axis ?? (sample || local ? [0, 0, expectedZ] : await client.call<number[]>('estimate_axis'));
+      setAxis(dir);
+      const seedPt = local ? point : await client.call<number[]>('extreme_vertex', { axis: dir });
+      setSeed([seedPt[0], seedPt[1], seedPt[2]]);
+      const m = await client.call<MarginDetectResult>('detect_margin', { seed: seedPt, axis: dir });
+      if (token !== detectTokenRef.current) return;
+      marginVersionRef.current++;
+      setMarginPoints(m.points);
+      setMarginMeta({ pointCount: m.pointCount, lengthMm: m.lengthMm, axis: m.axis });
+      setAxis(m.axis);
+      setWorkingSide(m.axis[2] < 0 ? -1 : 1);
+      setView({ id: 9 });
+      setDentStatus(null);
+    } catch (err) {
+      if (token !== detectTokenRef.current) return;
+      setMarginStatus(
+        (err instanceof Error ? err.message : String(err)) + '，请重新定位预备体或在其表面重新选点。',
+      );
+    } finally {
+      if (token === detectTokenRef.current) setPickBusy(false);
+    }
+  };
+
+  /** 数据修整：把选中牙网格编辑结果写入叠加网格状态。 */
+  const applyReconResult = (res: EditResult) => {
+    setFocus((prev) => (prev ? { ...prev, positions: res.positions, normals: res.normals } : prev));
+    setReconSteps(res.undoSteps);
+    setReconCanUndo(res.canUndo);
+  };
+
+  /** 数据修整：模型编辑笔刷（添加 / 去除 / 光滑 / 平滑）——点击目标牙表面施加。 */
+  const handleReconBrush = async (point: [number, number, number]) => {
+    const client = clientRef.current;
+    if (!client || !selected || locked || reconBusyRef.current || !confirmMarginChange()) return;
+    reconBusyRef.current = true;
+    setReconBusy(true);
+    setReconStatus(null);
+    try {
+      const res = await client.call<EditResult>('recon_edit', {
+        hit: point,
+        radius: reconRadiusRef.current,
+        strength: reconStrengthRef.current,
+        kind: reconKindRef.current,
+      });
+      invalidateSculpt();
+      setSculptMode(false);
+      applyReconResult(res);
+      setFocusColors(null);
+      setAxisInfo(null);
+      if (design) {
+        setDesign(null);
+        setDesignTooth(null);
+        setDesignStatus(null);
+      }
+      setCrownOverride(null);
+      setCrownEditStatus(null);
+      setHeat(null);
+      setHeatStatus(null);
+      setSliceSegments(null);
+      setSliceStatus(null);
+    } catch (err) {
+      setReconStatus(err instanceof Error ? err.message : String(err));
+    } finally {
+      reconBusyRef.current = false;
+      setReconBusy(false);
+    }
+  };
+
+  /** 数据修整：撤销 / 重置选中牙网格编辑。 */
+  const reconOp = async (op: 'undo' | 'reset') => {
+    const client = clientRef.current;
+    if (!client || !selected || !confirmMarginChange()) return;
+    setReconBusy(true);
+    setReconStatus(null);
+    try {
+      const res = await client.call<EditResult>(op === 'undo' ? 'recon_undo' : 'recon_reset');
+      invalidateSculpt();
+      setSculptMode(false);
+      applyReconResult(res);
+      setFocusColors(null);
+      setAxisInfo(null);
+      if (design) {
+        setDesign(null);
+        setDesignTooth(null);
+        setDesignStatus(null);
+      }
+      setCrownOverride(null);
+      setHeat(null);
+      setHeatStatus(null);
+      setSliceSegments(null);
+      setSliceStatus(null);
+    } catch (err) {
+      setReconStatus(err instanceof Error ? err.message : String(err));
+    } finally {
+      setReconBusy(false);
+    }
+  };
+
+  /** 数据修整：就位道分析（倒凹占比 + 逐顶点倒凹深度 → 叠加网格热力着色）。 */
+  const runAxisAnalyze = async (vec?: number[]) => {
+    const client = clientRef.current;
+    if (!client) return null;
+    const base = vec ?? axis ?? [0, 0, -1];
+    setAxisBusy(true);
+    setAxisStatus(null);
+    try {
+      const res = await client.call<AxisAnalyzeResult>('analyze_axis', { axis: base });
+      setAxisInfo({
+        ratio: res.ratio,
+        undercutArea: res.undercutArea,
+        totalArea: res.totalArea,
+        vertexCount: res.vertexCount,
+        axis: res.axis,
+        depthCount: res.depths.length,
+      });
+      setFocusColors(undercutColors(res.depths));
+      return res;
+    } catch (err) {
+      setAxisStatus(err instanceof Error ? err.message : String(err));
+      return null;
+    } finally {
+      setAxisBusy(false);
+    }
+  };
+
+  /** 数据修整：设置就位方向（保留已编辑的边缘线）。 */
+  const applyAxis = async (vec: number[]) => {
+    const client = clientRef.current;
+    if (!client) return;
+    if (!confirmMarginChange()) return;
+    if (!vec.every((v) => Number.isFinite(v)) || Math.hypot(vec[0], vec[1], vec[2]) < 1e-6) {
+      setAxisStatus('就位方向不能为零向量');
+      return;
+    }
+    const len = Math.hypot(vec[0], vec[1], vec[2]);
+    const unit = [vec[0] / len, vec[1] / len, vec[2] / len];
+    setAxisBusy(true);
+    setAxisStatus(null);
+    try {
+      const applied = await client.call<number[]>('set_axis', { axis: unit });
+      const arr = Array.from(applied);
+      setAxis(arr);
+      setDesign(null);
+      setDesignTooth(null);
+      setDesignStatus(null);
+      setCrownOverride(null);
+      setCrownEditStatus(null);
+      setHeat(null);
+      setHeatStatus(null);
+      setSliceSegments(null);
+      setSliceStatus(null);
+      invalidateSculpt();
+      setSculptMode(false);
+      setMarginMeta(prev => prev ? { ...prev, axis: arr } : prev);
+      if (!(await runAxisAnalyze(arr))) return;
+      resetTransformState();
+      if (seed && !marginPointsRef.current) void runDetect(seed, arr);
+      setAxisStatus(
+        `已设置就位方向 (${arr.map((v) => v.toFixed(3)).join(', ')})，${marginPointsRef.current ? '已保留当前边缘线' : '正在识别边缘线'}`,
+      );
+    } catch (err) {
+      setAxisStatus(err instanceof Error ? err.message : String(err));
+    } finally {
+      setAxisBusy(false);
+    }
+  };
+
+  /** 数据修整：自动优化就位道（倒凹圆锥搜索 → 应用最优方向 → 重新分析）。 */
+  const optimizeAxis = async () => {
+    const client = clientRef.current;
+    if (!client || !confirmMarginChange()) return;
+    const base = axis ?? [0, 0, -1];
+    setAxisBusy(true);
+    setAxisStatus(null);
+    try {
+      const prevRatio = axisInfo?.ratio;
+      const opt = await client.call<OptimizeAxisResult>('optimize_axis', {
+        axis: base,
+        maxTiltDeg: 15,
+      });
+      const ana = await client.call<AxisAnalyzeResult>('analyze_axis', { axis: opt.axis });
+      const applied = await client.call<number[]>('set_axis', { axis: opt.axis });
+      const arr = Array.from(applied);
+      setAxisInfo({
+        ratio: ana.ratio,
+        undercutArea: ana.undercutArea,
+        totalArea: ana.totalArea,
+        vertexCount: ana.vertexCount,
+        axis: ana.axis,
+        depthCount: ana.depths.length,
+      });
+      setFocusColors(undercutColors(ana.depths));
+      setAxis(arr);
+      setDesign(null);
+      setDesignTooth(null);
+      setDesignStatus(null);
+      setCrownOverride(null);
+      setCrownEditStatus(null);
+      setHeat(null);
+      setHeatStatus(null);
+      setSliceSegments(null);
+      setSliceStatus(null);
+      invalidateSculpt();
+      setSculptMode(false);
+      setMarginMeta(prev => prev ? { ...prev, axis: arr } : prev);
+      resetTransformState();
+      setAxisStatus(
+        `就位道已优化：倒凹占比 ${(ana.ratio * 100).toFixed(2)}%（优化前 ${
+          prevRatio !== undefined ? (prevRatio * 100).toFixed(2) + '%' : '—'
+        }），方向 (${arr.map((v) => v.toFixed(3)).join(', ')})，${marginPointsRef.current ? '已保留当前边缘线' : '正在识别边缘线'}`,
+      );
+      if (seed && !marginPointsRef.current) void runDetect(seed, arr);
+    } catch (err) {
+      setAxisStatus(err instanceof Error ? err.message : String(err));
+    } finally {
+      setAxisBusy(false);
+    }
+  };
+
+  // A preview never updates the worker's committed margin, crown or undo stack.
+  const sinkRequest = useMemo(() => tool === 'sink' && marginPoints ? {
+    points:marginPoints, depth:sinkDepth, expansion:sinkExpansion, center:sinkLocal ? sinkCenter/100 : -1,
+  } : null,[tool,marginPoints,sinkDepth,sinkExpansion,sinkLocal,sinkCenter]);
+  useEffect(() => {
+    setSinkPreview(null);
+    setSinkBusy(false);
+    const client=clientRef.current;
+    if (!client || !sinkRequest || sinkApplied?.after === sinkRequest.points) return;
+    let cancelled=false;
+    setSinkStatus(null);
+    setSinkBusy(true);
+    const timer=window.setTimeout(async()=>{
+      try {
+        const res=await client.call<MarginDetectResult>('preview_sink', sinkRequest);
+        if (!cancelled) setSinkPreview({request:sinkRequest, res});
+      } catch(err) {
+        if (!cancelled) setSinkStatus(err instanceof Error ? err.message : String(err));
+      } finally {
+        if (!cancelled) setSinkBusy(false);
+      }
+    },110);
+    return ()=>{cancelled=true;window.clearTimeout(timer)};
+  },[sinkRequest,sinkApplied]);
+
+  const appliedSink = sinkApplied?.after === marginPoints ? sinkApplied : null;
+  const preview = sinkPreview?.request === sinkRequest ? sinkPreview.res : null;
+  const applySink = () => {
+    if (locked || !preview || !marginPoints || marginPoints !== marginPointsRef.current || !confirmMarginChange()) return;
+    changeMargin(preview.points,marginPoints);
+    setSinkApplied({before:marginPoints,after:preview.points});
+    setMarginMeta({pointCount:preview.pointCount,lengthMm:preview.lengthMm,axis:preview.axis});
+    setAxis(preview.axis);
+    setSinkStatus('已应用下沉，周长 ' + preview.lengthMm.toFixed(2) + ' mm。请重新生成牙冠。');
+  };
+
+  /** 冠编辑：把变形 / 螺丝通道结果写入牙冠覆盖网格（拓扑变化时带新索引）。 */
+  const applyCrownOverride = (res: EditResult, prevIndices: Uint32Array, brush = false) => {
+    const indices = res.indices ?? prevIndices;
+    if (!res.canUndo && !res.undoSteps) {
+      setCrownOverride(null);
+      setHeat(null);
+      setSliceSegments(null);
+      return;
+    }
+    setCrownOverride(previous => ({
+      outerOffset: res.outerOffset ?? previous?.outerOffset ?? design!.innerVertexCount,
+      brushSteps: [...new Set([...(previous?.brushSteps ?? []).filter(i=>i<=res.undoSteps),
+          ...(brush ? [res.undoSteps] : [])])],
+      positions: res.positions,
+      indices,
+      normals: res.normals,
+      bounds: res.bounds,
+      closed: res.closed,
+      triangleCount: res.triangleCount,
+      vertexCount: res.vertexCount,
+      canUndo: res.canUndo,
+      undoSteps: res.undoSteps,
+    }));
+    setHeat(null);
+    setHeatStatus(null);
+    setSliceSegments(null);
+    setSliceStatus(null);
+  };
+
+  /** 冠编辑：变形（膨隆 / 收窄 / 拉伸）——以咬合面顶点为中心、沿就位轴真实形变。 */
+  const applyCrownDeform = async () => {
+    const client = clientRef.current;
+    if (!client || !crownBuffers || crownEditBusy) return;
+    const positions = crownBuffers!.positions;
+    const occl: [number, number, number] = isUpperFdi(tooth) ? [0, 0, -1] : [0, 0, 1];
+    const center = extremeAlong(positions, occl);
+    const axisVec = [-occl[0], -occl[1], -occl[2]];
+    setCrownEditBusy(true);
+    setCrownEditStatus(null);
+    try {
+      const res = await client.call<EditResult>('crown_deform', {
+        kind: deformKind,
+        center,
+        axis: axisVec,
+        radius: deformRadius,
+        amount: deformAmount,
+      });
+      if (editCrown) applyEditResult(res);
+      else applyCrownOverride(res, crownBuffers.indices);
+      const label = deformKind === 'bulge' ? '膨隆' : deformKind === 'taper' ? '收窄/外扩' : '拉伸/压缩';
+      setCrownEditStatus(
+        `牙冠变形（${label}）已应用：${res.triangleCount.toLocaleString()} 三角形，${res.closed ? '水密' : '非水密'}`,
+      );
+    } catch (err) {
+      setCrownEditStatus(err instanceof Error ? err.message : String(err));
+    } finally {
+      setCrownEditBusy(false);
+    }
+  };
+
+  const channelPreview = useMemo(() => {
+    if (tool !== 'channel' || !crownBuffers) return null;
+    const b = boundsOf(crownBuffers.positions);
+    const [x, y] = channelCenter ?? [(b[0] + b[3]) / 2, (b[1] + b[4]) / 2];
+    const mid = (b[2]+b[5])/2;
+    return { x, y, bottom: mid-channelHeight/2, top: mid+channelHeight/2, radius: channelRadius };
+  }, [tool, crownBuffers, channelCenter, channelRadius, channelHeight]);
+
+  /** 冠编辑：螺丝通道（沿咬合方向贯穿外冠与内壁并缝合圆柱壁，保持水密）。 */
+  const applyScrewChannel = async () => {
+    const client = clientRef.current;
+    if (!client || !crownBuffers || crownEditBusy) return;
+    if (!channelPreview) return;
+    const { x, y } = channelPreview;
+    const bounds = boundsOf(crownBuffers.positions);
+    const bottom=bounds[2]-1, top=bounds[5]+1;
+    const upper = design ? design.axis[2] < 0 : isUpperFdi(tooth);
+    const dir = upper ? [0, 0, 1] : [0, 0, -1];
+    const origin = [x, y, upper ? bottom : top];
+    setCrownEditBusy(true);
+    setCrownEditStatus(null);
+    try {
+      const res = await client.call<EditResult>('crown_screw_channel', {
+        origin,
+        dir,
+        radius: channelRadius,
+      });
+      if (editCrown) applyEditResult(res);
+      else applyCrownOverride(res, crownBuffers.indices);
+      setCrownEditStatus(
+        `螺丝通道已切割（半径 ${channelRadius.toFixed(2)} mm）：${res.triangleCount.toLocaleString()} 三角形，${res.closed ? '保持水密' : '非水密'}，可撤销`,
+      );
+    } catch (err) {
+      setCrownEditStatus(err instanceof Error ? err.message : String(err));
+    } finally {
+      setCrownEditBusy(false);
+    }
+  };
+
+  /** 冠编辑：撤销上一步（变形 / 螺丝通道）。 */
+  const undoCrownEdit = async () => {
+    const client = clientRef.current;
+    if (!client || !crownOverride || crownEditBusy) return;
+    setCrownEditBusy(true);
+    setCrownEditStatus(null);
+    try {
+      const res = await client.call<EditResult>('crown_undo');
+      applyCrownOverride(res, crownOverride.indices);
+      setCrownEditStatus(
+        `已撤销上一步冠编辑：${res.triangleCount.toLocaleString()} 三角形，${res.closed ? '水密' : '非水密'}`,
+      );
+    } catch (err) {
+      setCrownEditStatus(err instanceof Error ? err.message : String(err));
+    } finally {
+      setCrownEditBusy(false);
+    }
+  };
+
+  const zCenters = sources.map((p) => (p.bounds[2] + p.bounds[5]) / 2);
+  const alignedJaws = sources.length === 2 && Math.abs(zCenters[0] - zCenters[1]) > 3;
+  const oppositeIndex = zCenters[0] > zCenters[1] === isUpperFdi(tooth) ? 1 : 0;
+  const occlusionIssue = importMode === 'crown' && !pairedCrown ? '已有牙冠文件没有对颌数据。请从单冠设计导入同坐标系的上下颌。'
+    : sources.length < 2 ? '缺少对颌模型。请用左侧的“追加模型”导入已对齐的另一颌，或选择双颌示例。'
+    : sources.length > 2 ? '请分别导入上下颌两份模型，当前无法自动区分多个来源。'
+    : !alignedJaws ? '未能区分上下颌，请检查模型的方向和配准。' : '';
+  // Bind measurements to the actual mesh snapshot. Invalidate in-flight responses
+  // on a new stroke, detector change or case switch, and coalesce drag updates.
+  const prepCheck = tool === 'model' || (tool === 'margin' && detection === 'occlusion');
+  const measured = prepCheck ? focus?.positions : crownBuffers?.positions;
+  const threshold = detection === 'thickness' ? heatThreshold : occlusionThreshold;
+  const geometryBusy = sculptBusy || reconBusy || designBusy || crownEditBusy || transformBusy || shapeBusy;
+  useEffect(() => {
+    let cancelled = false;
+    const client = clientRef.current;
+    setHeatBusy(false);
+    setSliceBusy(false);
+    setSliceSegments(null);
+    setPrepSegments(null);
+    setSliceStatus(null);
+    setHeatStatus(null);
+    if (!client || !measured || !detection || page !== 'editor' ||
+        (detection === 'occlusion' && occlusionIssue)) {
+      setHeat(null);
+      return;
+    }
+    if (geometryBusy) return;
+    setHeat(null);
+    if (detection === 'slice') setSliceBusy(true);
+    else setHeatBusy(true);
+    const timer = window.setTimeout(async () => {
+      try {
+        if (detection === 'slice') {
+          const b = boundsOf(measured);
+          const normal = ['x','y','z'].map(k => Number(k === sliceAxis));
+          const origin = normal.map((n,i) => (b[i]+b[i+3])/2 + n*sliceOffset);
+          const plane = drawnPlane ?? {origin, normal};
+          const [crown, prep] = await Promise.all([
+            client.call<Float32Array>('crown_slice', {...plane}),
+            focus && importMode === 'prep' ? client.call<Float32Array>('prep_slice', {...plane}) : null
+          ]);
+          if (cancelled) return;
+          setSectionPlane(plane);
+          setSliceSegments(crown);
+          setPrepSegments(prep);
+        } else {
+          const res = await client.call<HeatmapPack>(
+            detection === 'thickness' ? 'crown_thickness_map' : 'crown_occlusion_map',
+            {threshold, tooth, prep:prepCheck, opposing:alignedJaws ? oppositeIndex : undefined});
+          if (cancelled) return;
+          if (res.vertexCount * 3 !== measured.length) throw new Error('检测网格已更新，请重新检测');
+          setHeat({
+            ...displayMap(res), mode:res.mode, threshold:res.threshold,
+            vertexCount:res.vertexCount, count:res.count, belowRatio:res.belowRatio,
+            mean:res.meanValue, min:res.minValue, max:res.maxValue,
+            prep:prepCheck, positions:measured,
+          });
+        }
+      } catch (error) {
+        if (cancelled) return;
+        const message = error instanceof Error ? error.message : String(error);
+        if (detection === 'slice') setSliceStatus(message);
+        else setHeatStatus(message);
+      } finally {
+        if (!cancelled) {setHeatBusy(false); setSliceBusy(false)}
+      }
+    }, 140);
+    return () => {cancelled = true; window.clearTimeout(timer)};
+  }, [detection, measured, threshold, page, tooth, prepCheck, geometryBusy, sliceAxis, sliceOffset,
+      drawnPlane, focus, importMode, sources, inspectionRevision, occlusionIssue]);
+
+  const activateCheck = (mode: Detector | null) => {
+    setDetection(mode);
+    setDrawing(false);
+    if (mode === 'occlusion') setNearOnly(false);
+    if (mode && tool !== 'model') {
+      setShowCrown(true);
+      setAlpha(a => ({...a, crown:a.crown || 100}));
+    }
+    if (mode === 'slice') {
+      setDrawnPlane(null);
+      setDrawing(true);
+    }
+  };
+
+  const handleFile = async (file: File, extra: File[] = [], example = false) => {
+    setError(null);
+    setMarginStatus(null);
+    const ext = /\.([A-Za-z0-9]+)$/.exec(file.name)?.[1]?.toLowerCase() ?? '';
+    if (ext !== 'stl' && ext !== 'ply' && ext !== 'obj') {
+      setError('不支持的文件类型：请选择 .stl、.ply 或 .obj 文件');
+      return;
+    }
+    const client = clientRef.current;
+    if (!client) {
+      setError('算法核心尚未就绪，请稍候重试');
+      return;
+    }
+    setBusy(true);
+    const token = ++detectTokenRef.current;
+    designTokenRef.current++;
+    marginVersionRef.current++;
+    pickTokenRef.current++;
+    setDesignBusy(false);
+    invalidateSculpt();
+    setSculptMode(false);
+    setMarginEditMode(false);
+    setToothRegion(null);
+    setAwaitingPick(false);
+    awaitingPickRef.current = false;
+    setPickBusy(false);
+    setEditCrown(null);
+    setEditPivot(null);
+    setEditBusy(false);
+    setEditStatus(null);
+    setEditCanUndo(false);
+    setEditMultiSource(false);
+    setExportStatus(null);
+    setExportBusy(false);
+    sourceMeshRef.current = null;
+    resetTask9State();
+    // 新网格 → 核心重建追踪器（形态参数恢复默认）
+    setShape(DEFAULT_SHAPE);
+    setShapeDraft(DEFAULT_SHAPE);
+    setShapeStatus(null);
+
+    const crownMode = importModeRef.current === 'crown';
+    try {
+      const buffer = await file.arrayBuffer();
+      const started = performance.now();
+      let result = await client.call<OpenStlResult>('open_mesh', { bytes: buffer, format: ext }, [
+        buffer,
+      ]);
+      const entries = [file, ...extra];
+      const bundle = !example && files[0]===file ? pendingCase : undefined;
+      const reference = bundle?.reference?.tooth===toothRef.current ? bundle.reference : undefined;
+      setPairedCrown(false);
+      setCaseRef(reference);
+      setTextureWarning('');
+      let parts = [
+        { vertexCount: result.vertexCount, triangleCount: result.triangleCount, bounds: result.bounds },
+      ];
+      for (const next of extra) {
+        const bytes = await next.arrayBuffer();
+        const combined = await client.call<AppendResult>(
+          'append_mesh',
+          { bytes, format: next.name.split('.').pop()!.toLowerCase() },
+          [bytes],
+        );
+        parts = combined.sources;
+        result = combined;
+      }
+      const elapsedMs = performance.now() - started;
+      if (bundle?.images.length) {
+        try {
+          result.scanColors=await scanColors(entries,bundle.images,result);
+        } catch(e) {
+          setTextureWarning((e instanceof Error ? e.message : '纹理读取失败')+'，已使用单色显示。');
+        }
+      }
+      setSourceNames(entries.map((f) => f.name));
+      if (token !== detectTokenRef.current) return;
+      setSampleActive(example);
+      setMesh(result);
+      setSources(parts);
+      setFileInfo({
+        name: entries.map((f) => f.name).join(' + '),
+        size: entries.reduce((n, f) => n + f.size, 0),
+        format: ext,
+        elapsedMs,
+      });
+      setMarginPoints(null);
+      setMarginMeta(null);
+      setSeed(null);
+      setAxis(null);
+      setDesign(null);
+      setDesignTooth(null);
+      setDesignStatus(null);
+      resetTransformState();
+      setMarginBusy(false);
+
+      if (crownMode && bundle?.crown) {
+        const bytes=await bundle.crown.arrayBuffer();
+        const opened=await client.call<EditOpenResult>('crown_editor_open',{bytes,format:'stl'},[bytes]);
+        if (token!==detectTokenRef.current) return;
+        const z=parts.map(part=>(part.bounds[5]+part.bounds[2])/2);
+        if (parts.length!==2 || Math.abs(z[0]-z[1])<=3 ||
+          [0,1,2].some(i=>opened.bounds[i+3]<result.bounds[i] || opened.bounds[i]>result.bounds[i+3]))
+          throw Error('牙冠与双颌坐标不匹配，请核对配准');
+        setPairedCrown(true);
+        setEditMultiSource(false);
+        applyEditOpen(opened,true);
+        const first=z[0]>z[1]===isUpperFdi(toothRef.current);
+        setAlpha({source0:first?100:0,source1:first?0:100,crown:100});
+        setOverview(false);
+        setTool('sculpt');
+        setSculptMode(true);
+        return;
+      }
+      if (crownMode) {
+        sourceMeshRef.current = result;
+        setEditMultiSource(result.componentCount > 1);
+        if (result.componentCount > 1) {
+          // 多壳体模型：先点击要编辑的那颗牙冠，只提取该壳体（其余牙齿保持原样）
+          setAwaitingPick(true);
+          awaitingPickRef.current = true;
+          setMarginStatus(null);
+          return;
+        }
+        await loadCrownEditor();
+        return;
+      }
+
+      await locateTarget(result, parts, example, reference);
+    } catch (err) {
+      setMesh(null);
+      setPage('setup');
+      setDesign(null);
+      setMarginPoints(null);
+      setFileInfo(null);
+      setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const selectTargetTooth = async (point: [number, number, number]) => {
+    const client = clientRef.current;
+    if (!client || !mesh || locked) return;
+    setPickBusy(true);
+    try {
+      const component = await client.call<number>('pick_component', { point });
+      const item = dentition?.teeth.find((t) => t.component === component);
+      if (component < 0) throw new Error('请点选预备体中央。');
+      if (sampleActive && item?.fdi !== tooth) {
+        setError('当前目标为 ' + tooth + ' 号牙，请点击对应的预备体。');
+        return;
+      }
+      if (
+        item &&
+        item.fdi !== tooth &&
+        !window.confirm(
+          '扫描推测此处为 ' + item.fdi + ' 号牙。确认将该位置绑定为 ' + tooth + ' 号牙吗？',
+        )
+      )
+        return;
+      await selectDentitionTooth(component, item, point, sampleActive);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setPickBusy(false);
+    }
+  };
+
+  /** 重新选择目标牙：清空当前设计与边缘线，回到点选状态。 */
+  const startPickTarget = () => {
+    setPatchFaces(undefined);
+    setFocusColors(null);
+    setAxisInfo(null);
+    setReconSteps(0);
+    setReconCanUndo(false);
+    setReconBrushMode(false);
+    setGroup(0);
+    setTool(null);
+    beforeChannel.current = null;
+    setAlpha(canPair ? { ['source' + oppositeIndex]: 0 } : {});
+    setShape(DEFAULT_SHAPE);
+    setShapeDraft(DEFAULT_SHAPE);
+    setError(null);
+    setDentStatus(null);
+    setLayerOpen(window.innerWidth > 760);
+    setToolsOpen(false);
+    setSelected(null);
+    setFocus(null);
+    setCrownOverride(null);
+    setSliceSegments(null);
+    setHeat(null);
+    setView({ id: 8 });
+    pickTokenRef.current++;
+    detectTokenRef.current++;
+    designTokenRef.current++;
+    marginVersionRef.current++;
+    setDesignBusy(false);
+    setMarginBusy(false);
+    setPickBusy(false);
+    invalidateSculpt();
+    setSculptMode(false);
+    setMarginEditMode(false);
+    setDesign(null);
+    setDesignTooth(null);
+    setDesignStatus(null);
+    setMarginPoints(null);
+    setMarginMeta(null);
+    setMarginStatus(null);
+    setSeed(null);
+    setAxis(null);
+    setToothRegion(null);
+    resetTransformState();
+    setAwaitingPick(true);
+    awaitingPickRef.current = true;
+  };
+
+  const handlePickSeed = (point: [number, number, number]) => {
+    if (locked || inspectBoth) return;
+    if (awaitingPickRef.current) {
+      if (importModeRef.current === 'crown') void selectCrownShell(point);
+      else void selectTargetTooth(point);
+      return;
+    }
+    // 牙冠直接编辑模式下点击不设置边缘线种子点
+    if (importModeRef.current === 'crown' || tool !== 'margin' || !selected) return;
+    if (marginPoints && !marginExtras) return;
+    setSeed(point);
+    setMarginStatus(null);
+  };
+
+  /** 任务 5：把当前预览变换（或恢复自动就位）交给 WASM 算法重跑 build_crown。 */
+  const applyTransform = async (resetFirst: boolean) => {
+    if (transformBusy || shapeBusy || sculptBusy || crownEditBusy) return;
+    const client = clientRef.current;
+    if (!client || !design) return;
+    const t = resetFirst ? IDENTITY_TRANSFORM : transform;
+    if (!resetFirst && isIdentityTransform(t)) return;
+    if ((sculptSteps || crownOverride) && !window.confirm('重新就位会替换当前雕刻和变形，继续吗？')) return;
+    setError(null);
+    setSculptMode(false);
+    setTransformBusy(true);
+    setTransformStatus(null);
+    try {
+      const params = paramsRef.current;
+      const [qx, qy, qz, qw] = transformQuaternion(t);
+      const res = await client.place<DesignGenResult>({
+        tx: t.tx,
+        ty: t.ty,
+        tz: t.tz,
+        qx,
+        qy,
+        qz,
+        qw,
+        scale: t.scale,
+        minOcclusal: params.minOcclusal,
+        minWall: params.minWall,
+        resetFirst,
+      }, (label,step,count)=>setPlacementJob({label,step,count}));
+      invalidateSculpt();
+      setDesign(res);
+      setShowCrown(true);
+      setMarginEditMode(false);
+      setReconBrushMode(false);
+      setAlpha((prev) => ({ ...prev, crown: 100 }));
+      setCrownXray(false);
+      setOcclusionThreshold(Math.max(0.01, +params.plan.occlusal));
+      setHeatThreshold(+params.plan.minimum);
+
+      setTransform(IDENTITY_TRANSFORM);
+      setError(null);
+      setTool(null);
+      setAppliedCount((c) => (resetFirst ? 0 : c + 1));
+      setCrownOverride(null);
+      setCrownEditStatus(null);
+      setHeat(null);
+      setHeatStatus(null);
+      setSliceSegments(null);
+      setSliceStatus(null);
+    } catch (err) {
+      // 算法拒绝该变换（折叠/干涉/厚度不达标等）：保留原设计与当前预览，提示原因
+      if (err instanceof Error && err.message === '计算已取消') setTransform(IDENTITY_TRANSFORM);
+      setTransformStatus(err instanceof Error ? err.message : String(err));
+    } finally {
+      setPlacementJob(null);
+      setTransformBusy(false);
+    }
+  };
+
+  /** 任务 8：把预览变换烘焙进导入牙冠的真实顶点（可撤销 / 重置）。 */
+  const applyEditTransform = async () => {
+    const client = clientRef.current;
+    if (!client || !editCrown || !editPivot || editBusy) return;
+    if (isIdentityTransform(transform)) return;
+    setEditBusy(true);
+    setTransformBusy(true);
+    setTransformStatus(null);
+    try {
+      const [qx, qy, qz, qw] = transformQuaternion(transform);
+      const res = await client.call<EditResult>('crown_transform', {
+        pivot: editPivot,
+        tx: transform.tx,
+        ty: transform.ty,
+        tz: transform.tz,
+        qx,
+        qy,
+        qz,
+        qw,
+        scale: transform.scale,
+      });
+      applyEditResult(res);
+      setTransform(IDENTITY_TRANSFORM);
+      setAppliedCount((c) => c + 1);
+      setSculptStatus(null);
+    } catch (err) {
+      setTransformStatus(err instanceof Error ? err.message : String(err));
+    } finally {
+      setTransformBusy(false);
+      setEditBusy(false);
+    }
+  };
+
+  /** 任务 8：导出当前牙冠（已生成或导入编辑后）为 STL / PLY / OBJ 并触发下载。 */
+  const exportCrown = async (format: 'stl' | 'ply' | 'obj') => {
+    const client = clientRef.current;
+    if (!client || exportBusy || pendingEdit) return;
+    setExportBusy(true);
+    setExportStatus(null);
+    try {
+      const bytes = await client.call<Uint8Array>('export_crown', { format });
+      const data = bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes as ArrayBuffer);
+      const blob = new Blob([data as unknown as BlobPart], {
+        type:
+          format === 'stl' ? 'model/stl' : format === 'ply' ? 'application/octet-stream' : 'text/plain',
+      });
+      const url = URL.createObjectURL(blob);
+      const link = document.createElement('a');
+      link.href = url;
+      link.download = `aier-crown-${toothRef.current}.${format}`;
+      document.body.appendChild(link);
+      link.click();
+      link.remove();
+      window.setTimeout(() => URL.revokeObjectURL(url), 2000);
+      setExportStatus(`已导出 ${format.toUpperCase()}（${data.byteLength.toLocaleString()} 字节）`);
+    } catch (err) {
+      setExportStatus(err instanceof Error ? err.message : String(err));
+    } finally {
+      setExportBusy(false);
+    }
+  };
+
+  // -------------------------------------------------------------------------
+  // 牙冠形态调整（DentCraft anatomy 模板参数 → 重新装配真实牙冠）
+  // -------------------------------------------------------------------------
+  const patchShape = (key: keyof CrownShape, raw: string) => {
+    const value = raw === '' ? 0 : Number(raw);
+    if (!Number.isFinite(value)) return;
+    setShapeStatus(null);
+    setShapeDraft((prev) => ({ ...prev, [key]: value }));
+  };
+
+  const applyShapeValues = async (next: CrownShape) => {
+    const client = clientRef.current;
+    if (!client || !design || shapeBusy || transformBusy || sculptBusy || crownEditBusy) return;
+    if ((appliedCount || sculptSteps || crownOverride) && !window.confirm('重建形态将替换位置及冠编辑，继续吗？')) return;
+    setSculptMode(false);
+    setShapeBusy(true);
+    setShapeStatus(null);
+    try {
+      const params = paramsRef.current;
+      const res = await client.call<DesignGenResult>('shape_crown', {
+        mesiodistal: next.mesiodistal,
+        buccolingual: next.buccolingual,
+        height: next.height,
+        wear: next.wear,
+        cuspHeight: next.cuspHeight,
+        minOcclusal: params.minOcclusal,
+        minWall: params.minWall,
+      });
+      setDesign(res);
+      setShowCrown(true);
+      setMarginEditMode(false);
+      setReconBrushMode(false);
+      setAlpha((prev) => ({ ...prev, crown: 100 }));
+      setCrownXray(false);
+      setOcclusionThreshold(Math.max(0.01, +params.plan.occlusal));
+      setHeatThreshold(+params.plan.minimum);
+
+      invalidateSculpt();
+      setShape(next);
+      setShapeDraft(next);
+      setError(null);
+      resetTransformState();
+      setSculptSteps(0);
+      setCrownOverride(null);
+      setCrownEditStatus(null);
+      setHeat(null);
+      setHeatStatus(null);
+      setSliceSegments(null);
+      setSliceStatus(null);
+    } catch (err) {
+      setShapeStatus(err instanceof Error ? err.message : String(err));
+    } finally {
+      setShapeBusy(false);
+    }
+  };
+
+  const applyShape = () => {
+    if (!shapeDirty) return;
+    void applyShapeValues(shapeDraft);
+  };
+
+  const resetShape = () => {
+    if (!sameShape(shape, DEFAULT_SHAPE)) {
+      void applyShapeValues(DEFAULT_SHAPE);
+    } else {
+      setShapeDraft(DEFAULT_SHAPE);
+      setShapeStatus(null);
+    }
+  };
+
+  // -------------------------------------------------------------------------
+  // 局部雕刻（任务 6）：批量队列串行提交给算法，每笔返回真实新网格
+  // -------------------------------------------------------------------------
+  const drainSculptQueue = async () => {
+    if (sculptRunningRef.current) return;
+    const client = clientRef.current;
+    if (!client) return;
+    sculptRunningRef.current = true;
+    setSculptBusy(true);
+    try {
+      while (sculptQueueRef.current.length > 0) {
+        const epoch = sculptEpochRef.current;
+        const item = sculptQueueRef.current.shift()!;
+        const crownMode = importModeRef.current === 'crown';
+        if (item.kind === 'begin') {
+          try {
+            await client.call<boolean>(crownMode ? 'crown_sculpt_begin' : 'sculpt_begin_stroke');
+          } catch {
+            // 开始标记失败时后续雕刻仍按独立笔处理
+          }
+          continue;
+        }
+        if (item.kind === 'end') {
+          try {
+            await client.call<boolean>(crownMode ? 'crown_sculpt_end' : 'sculpt_end_stroke');
+          } catch {
+            // 结束标记失败不影响已完成的形变
+          }
+          if (!crownMode && epoch === sculptEpochRef.current && strokeDirtyRef.current) {
+            strokeDirtyRef.current = false;
+            setSculptSteps((n) => n + 1);
+          }
+          continue;
+        }
+        if (!crownMode && crownOverride) {
+          try {
+            const res = await client.call<EditResult>('shell_brush', {
+              hit:item.hit, delta:item.delta, mode:item.mode, radius:item.radius, strength:item.strength,
+            });
+            if (epoch !== sculptEpochRef.current) return;
+            applyCrownOverride(res, crownOverride.indices, true);
+            setSculptStatus(null);
+          } catch (err) {
+            if (epoch !== sculptEpochRef.current) return;
+            setSculptStatus(err instanceof Error ? err.message : String(err));
+          }
+          continue;
+        }
+        if (crownMode) {
+          // 任务 8：导入牙冠的真实顶点编辑（拖动形变 / 平滑），撤销步数由算法返回
+          try {
+            const res = await client.call<EditResult>('crown_sculpt', {
+              hit: item.hit,
+              delta: item.delta,
+              radius: item.radius,
+              strength: item.strength,
+              smooth: brushKindRef.current === 'smooth',
+            });
+            if (epoch !== sculptEpochRef.current) return;
+            applyEditResult(res);
+            setSculptStatus(null);
+          } catch (err) {
+            if (epoch !== sculptEpochRef.current) return;
+            sculptQueueRef.current.length = 0;
+            setSculptStatus(err instanceof Error ? err.message : String(err));
+          }
+          continue;
+        }
+        try {
+          const res = await client.call<SculptResult>('sculpt_crown', {
+            mode: item.mode,
+            hit: item.hit,
+            delta: item.delta,
+            radius: item.radius,
+            strength: item.strength,
+          });
+          if (epoch !== sculptEpochRef.current) return;
+          strokeDirtyRef.current = true;
+          setSculptStatus(null);
+          setDesign((prev) =>
+            prev
+              ? {
+                  ...prev,
+                  crown: {
+                    positions: res.crownPositions,
+                    indices: prev.crown.indices,
+                    normals: res.crownNormals,
+                  },
+                  minThicknessMm: res.minThicknessMm,
+                  crownClosed: res.crownClosed,
+                  elapsedMs: res.elapsedMs,
+                }
+              : prev,
+          );
+        } catch (err) {
+          if (epoch !== sculptEpochRef.current) return;
+          if (strokeDirtyRef.current) {
+            strokeDirtyRef.current = false;
+            setSculptSteps((n) => n + 1);
+          }
+          sculptQueueRef.current.length = 0;
+          setSculptStatus(err instanceof Error ? err.message : String(err));
+        }
+      }
+    } finally {
+      sculptRunningRef.current = false;
+      setSculptBusy(false);
+      if (sculptQueueRef.current.length > 0) void drainSculptQueue();
+    }
+  };
+
+  const handleSculptStart = () => {
+    strokeDirtyRef.current = false;
+    sculptQueueRef.current.push({ kind: 'begin' });
+    void drainSculptQueue();
+  };
+
+  const handleSculpt = (hit: [number, number, number], delta: [number, number, number]) => {
+    sculptQueueRef.current.push({
+      kind: 'stroke',
+      mode: crownBrush,
+      hit,
+      delta,
+      radius: sculptRadiusRef.current,
+      strength: sculptStrengthRef.current,
+    });
+    void drainSculptQueue();
+  };
+
+  const handleSculptEnd = () => {
+    sculptQueueRef.current.push({ kind: 'end' });
+    void drainSculptQueue();
+  };
+
+  const sculptOp = async (op: 'undo' | 'reset') => {
+    const client = clientRef.current;
+    if (!client) return;
+    if (importModeRef.current === 'crown') {
+      // 任务 8：导入牙冠的撤销 / 重置为原始网格
+      if (!editCrown) return;
+      sculptEpochRef.current++;
+      sculptQueueRef.current = [];
+      strokeDirtyRef.current = false;
+      try {
+        const res = await client.call<EditResult>(op === 'undo' ? 'crown_undo' : 'crown_reset');
+        applyEditResult(res);
+        setSculptStatus(null);
+        if (op === 'reset') {
+          resetTransformState();
+          setTransformStatus(null);
+          setAppliedCount(0);
+        }
+      } catch (err) {
+        setSculptStatus(err instanceof Error ? err.message : String(err));
+      }
+      return;
+    }
+    if (!design) return;
+    // 使在途雕刻结果作废（worker 内 FIFO，撤销 RPC 会在它们之后执行）
+    sculptEpochRef.current++;
+    sculptQueueRef.current = [];
+    strokeDirtyRef.current = false;
+    try {
+      const res = await client.call<SculptResult>(op === 'undo' ? 'undo_sculpt' : 'reset_sculpt');
+      setSculptStatus(null);
+      setDesign((prev) =>
+        prev
+          ? {
+              ...prev,
+              crown: {
+                positions: res.crownPositions,
+                indices: prev.crown.indices,
+                normals: res.crownNormals,
+              },
+              minThicknessMm: res.minThicknessMm,
+              crownClosed: res.crownClosed,
+              elapsedMs: res.elapsedMs,
+            }
+          : prev,
+      );
+      setSculptSteps((n) => (op === 'reset' ? 0 : Math.max(0, n - 1)));
+    } catch (err) {
+      setSculptStatus(err instanceof Error ? err.message : String(err));
+    }
+  };
+
+  const toggleSculptMode = () => {
+    if (sculptMode) {
+      setSculptMode(false);
+      return;
+    }
+    if (importModeRef.current === 'crown') {
+      if (!editCrown) return;
+      if (transformPending) {
+        setTransform(IDENTITY_TRANSFORM);
+        setTransformStatus(null);
+      }
+      setSculptStatus(null);
+      setSculptMode(true);
+      return;
+    }
+    if (!design) return;
+    if (transformPending) {
+      setTransform(IDENTITY_TRANSFORM);
+      setTransformStatus(null);
+    }
+    setSculptStatus(null);
+    setSculptMode(true);
+  };
+
+  const handleMoveHandle = (sample: number, pos: [number, number, number]) => {
+    const client = clientRef.current;
+    const origin = marginStroke.current?.origin ?? marginPointsRef.current;
+    if (locked || !client || !origin || !marginEditMode) return;
+    if (!marginStroke.current) {
+      const version = marginVersionRef.current;
+      marginStroke.current = new MarginStroke(origin,
+        after => client.call<Float32Array>('project_margin_edit', { before: origin, after }),
+        points => {
+          if (version !== marginVersionRef.current) return;
+          marginPointsRef.current = points;
+          setMarginPoints(points);
+        });
+    }
+    marginStroke.current.update(moveMarginAt(origin, handles, sample, pos, marginToolRef.current));
+  };
+
+  const finishMarginDrag = async (cancelled: boolean) => {
+    const stroke = marginStroke.current;
+    if (!stroke) return;
+    const origin = stroke.origin;
+    const revert = () => {
+      marginPointsRef.current = origin;
+      setMarginPoints(origin);
+    };
+    if (cancelled || locked) {
+      stroke.cancel();
+      marginStroke.current = null;
+      return revert();
+    }
+    const version = marginVersionRef.current;
+    setProjectingMargin(true);
+    try {
+      const points = await stroke.finish();
+      if (version !== marginVersionRef.current || stroke !== marginStroke.current) return;
+      if (points.every((v, i) => v === origin[i]) || !confirmMarginChange()) return revert();
+      changeMargin(points, origin);
+    } catch (error) {
+      if (version !== marginVersionRef.current || stroke !== marginStroke.current) return;
+      revert();
+      setMarginStatus(error instanceof Error ? error.message : String(error));
+    } finally {
+      if (stroke === marginStroke.current) marginStroke.current = null;
+      setProjectingMargin(false);
+    }
+  };
+
+  const stepMarginHistory = (redo: boolean) => {
+    const current = marginPointsRef.current;
+    if (locked || marginStroke.current || !current) return;
+    const restored = restoreMargin(marginHistory, current, redo);
+    if (!restored || !confirmMarginChange()) return;
+    setMarginHistory(restored.history);
+    changeMargin(restored.points, null);
+  };
+
+  const sizeText = mesh
+    ? `${(mesh.bounds[3] - mesh.bounds[0]).toFixed(2)} × ${(mesh.bounds[4] - mesh.bounds[1]).toFixed(
+        2,
+      )} × ${(mesh.bounds[5] - mesh.bounds[2]).toFixed(2)}`
+    : '';
+
+  const fmtPoint = (p: number[]) => `(${p.map((v) => v.toFixed(2)).join(', ')})`;
+
+  const stageStatus = busy
+    ? '正在解析模型文件…'
+    : pickBusy
+      ? importMode === 'crown'
+        ? '正在提取选中的牙冠分片…'
+        : '正在定位目标牙分片并识别边缘线…'
+      : awaitingPick
+        ? importMode === 'crown'
+          ? '请在三维模型上点击要编辑的那颗牙冠'
+          : error || '请点击 ' + tooth + ' 号预备体的咬合面中央'
+        : marginBusy
+          ? '正在自动识别边缘线…'
+          : designBusy
+            ? design
+              ? `正在按 ${tooth} 号牙重新生成牙冠…`
+              : `正在为 ${tooth} 号牙生成三维模型…`
+            : shapeBusy
+              ? '正在按形态参数重建牙冠…'
+              : transformBusy
+                ? importMode === 'crown'
+                  ? '正在把变换写入牙冠网格…'
+                  : '正在重算牙冠就位…'
+                : editBusy
+                  ? '正在载入牙冠模型…'
+                  : null;
+
+  const designDisabled =
+    !marginPoints || !selected || selected.fdi !== tooth || designBusy || shapeBusy || transformBusy;
+
+  useEffect(() => {
+    if (!design) {
+      setCrownOverride(null);
+      if (importMode === 'prep') {
+        setHeat(null);
+        setSliceSegments(null);
+      }
+    }
+  }, [design, importMode]);
+  const locked =
+    projectingMargin ||
+    loadingExample ||
+    busy ||
+    pickBusy ||
+    marginBusy ||
+    designBusy ||
+    editBusy ||
+    transformBusy ||
+    shapeBusy ||
+    sculptBusy ||
+    axisBusy ||
+    crownEditBusy ||
+    reconBusy ||
+    dentBusy ||
+    exportBusy;
+  useEffect(() => {
+    if (locked || page === 'setup' || (tool !== 'margin' && tool !== 'sink')) return;
+    const keydown = (event: KeyboardEvent) => {
+      if (!(event.ctrlKey || event.metaKey) || event.altKey || event.repeat ||
+          (event.target instanceof HTMLElement && event.target.closest('input,select,textarea,[contenteditable]'))) return;
+      const key = event.key.toLowerCase();
+      if (key !== 'z' && key !== 'y') return;
+      event.preventDefault();
+      stepMarginHistory(key === 'y' || event.shiftKey);
+    };
+    window.addEventListener('keydown', keydown);
+    return () => window.removeEventListener('keydown', keydown);
+  });
+  const marginActions = (
+    <div className="margin-actions" role="group" aria-label="边缘线操作">
+      <button type="button" disabled={locked || !marginHistory.past.length} title="撤销 (Ctrl+Z)"
+        aria-label="撤销" data-testid="margin-undo" onClick={() => stepMarginHistory(false)}>
+        <Icon name="undo" />
+      </button>
+      <button type="button" disabled={locked || !marginHistory.future.length} title="重做 (Ctrl+Y)"
+        aria-label="重做" data-testid="margin-redo" onClick={() => stepMarginHistory(true)}>
+        <Icon name="redo" />
+      </button>
+      <button type="button" disabled={locked || !marginPoints || marginPoints === initialMargin.current}
+        aria-label="重置边缘线" title="恢复最初边缘线" onClick={() => {
+          if (initialMargin.current && marginPoints && confirmMarginChange()) {
+            changeMargin(initialMargin.current, marginPoints);
+          }
+        }}>
+        <Icon name="reset" />
+      </button>
+      {tool === 'margin' && <button type="button" title="边缘线详情与重新识别" aria-label="边缘线详情"
+        aria-expanded={marginExtras} onClick={() => setMarginExtras(!marginExtras)}>
+        <Icon name="sliders" size={16} />
+      </button>}
+    </div>
+  );
+  const direct = importMode === 'crown';
+  const isEditing = !!mesh;
+  const showSetup = page === 'setup';
+  const changingFile =
+    files.length > 0 || example || (sampleActive && draftMode === 'prep' && draftTooth !== tooth);
+  const useDemo =
+    example || (sampleActive && !files.length && draftTooth !== tooth && draftMode === 'prep');
+  const fileLabel = useDemo
+    ? '双颌示例 · ' + (draftTooth || '待选牙号')
+    : changingFile
+      ? pendingCase.reference || pendingCase.images.length || pendingCase.crown ?
+        [pendingCase.crown ? '已有单冠' : '', files.length+' 份扫描', pendingCase.reference ? pendingCase.reference.tooth+' 号病例参数' : '',
+          pendingCase.images.length ? '纹理' : ''].filter(Boolean).join(' · ') : files.map((f) => f.name).join(' + ')
+      : draftMode === importMode
+        ? (fileInfo?.name ?? '')
+        : '';
+  const changeSource = async (entries: File[]) => {
+    if (!entries.length) return;
+    const id=++choiceId.current;
+    setError(null);
+    setExample(false);
+    setLoadingExample(true);
+    try {
+      const models=entries.filter(f=>/[.](stl|ply|obj)$/i.test(f.name));
+      const xml=entries.filter(f=>/[.]scanInfo$/i.test(f.name));
+      const images=entries.filter(f=>/[.]ply[.]png$/i.test(f.name));
+      if (!models.length || xml.length>1 || models.length+xml.length+images.length!==entries.length)
+        throw Error('请选择模型文件，可附带一份 scanInfo 和对应 .ply.png');
+      if(new Set(entries.map(f=>f.name+'-'+f.size)).size!==entries.length) throw Error('请勿重复添加相同模型');
+      const reference=xml.length?await readReference(xml[0]):undefined;
+      if(id!==choiceId.current) return;
+      const crown=draftMode==='crown' && models.length===3 ? models.find(f=>/[.]stl$/i.test(f.name)) : undefined;
+      const scans=models.filter(f=>f!==crown);
+      if (draftMode==='crown' && models.length>1 && (!crown || !scans.every(f=>/[.]ply$/i.test(f.name))))
+        throw Error('请单独选择牙冠，或选择一个单冠 STL 和已配准的上下颌 PLY');
+      if (reference) {
+        setDraftTooth(reference.tooth);
+        if(draftMode==='prep') setDraft(d=>({...d,...reference.parameters}));
+      }
+      setPendingCase({reference,images,crown});
+      setFiles(scans);
+    } catch (e) {
+      if(id===choiceId.current){
+        setFiles([]);
+        setError(e instanceof Error ? e.message : String(e));
+      }
+    } finally { if(id===choiceId.current) setLoadingExample(false); }
+  };
+  const demo = async (arch = false) => {
+    choiceId.current++;
+    setPendingCase({images:[]});
+    setError(null);
+    setExample(arch);
+    setFiles([]);
+    if (arch) return;
+    setLoadingExample(true);
+    try {
+      const crown = draftMode === 'crown';
+      const url = crown
+        ? new URL('../../fixtures/crown-16.obj', import.meta.url)
+        : new URL('../../fixtures/prepared-tooth.stl', import.meta.url);
+      const resp = await fetch(url);
+      if (!resp.ok) throw new Error('未找到示例文件');
+      const file = new File([await resp.blob()], crown ? 'crown-16.obj' : 'prepared-tooth.stl');
+      if (crown) demoCrownFile.current = file;
+      setFiles([file]);
+      if (crown && !draftTooth) setDraftTooth(16);
+    } catch (err) {
+      setError(String(err));
+    } finally {
+      setLoadingExample(false);
+    }
+  };
+  const canPair = (!!design || (pairedCrown && !!editCrown)) && alignedJaws && !!mesh &&
+    sources[0].triangleCount + sources[1].triangleCount === mesh.triangleCount;
+  const enterCrownView = () => {
+    setShowCrown(true);
+    setAlpha((p) => ({
+      ...p,
+      crown: p.crown || 100,
+      ...(alignedJaws && { ['source' + oppositeIndex]: 0 }),
+    }));
+    if (window.innerWidth <= 760) setToolsOpen(false);
+    setView({ id: 9 });
+  };
+  const leavePair = () => {
+    if (!inspectBoth) return;
+    setInspectBoth(false);
+    setAlpha(beforeInspect.current);
+    setView({ id: 9 });
+  };
+  const showPair = () => {
+    if (!canPair || inspectBoth || locked || pendingEdit) return;
+    beforeInspect.current = beforeChannel.current ?? alpha;
+    setOverview(false);
+    activateCheck(null);
+    openTool(null);
+    setGroup(1);
+    setAlpha({ source0: 100, source1: 100, focus: 100, crown: 100 });
+    setShowCrown(true);
+    setShowInner(false);
+    setInspectBoth(true);
+    setView({ id: 10 });
+  };
+  const chooseGroup = (i: number) => {
+    if (locked || (i === 0 && direct) || (i === 1 && !crownBuffers)) return;
+    setOverview(false);
+    activateCheck(null);
+    if (alignedJaws) setAlpha(a=>({...a,['source'+oppositeIndex]:0,['source'+(1-oppositeIndex)]:100}));
+    setGroup(i);
+    openTool(i === 0 && selected ? 'margin' : i === 1 ? 'sculpt' : null);
+    if (i === 1) enterCrownView();
+    else if (selected) setView({ id: 9 });
+  };
+  const showOverview = (save=false) => {
+    if (locked) return;
+    if (pendingEdit && !trimView) {
+      if (save || !window.confirm('退出会放弃尚未应用的参数，继续吗？')) return;
+      discardDraft();
+    }
+    if (save && crownBuffers) setSavedVersion(crownBuffers.positions);
+    openTool(null);
+    activateCheck(null);
+    setOverview(true);
+    setShowCrown(true);
+    setShowInner(false);
+    setCrownXray(false);
+    setAlpha({source0:100,source1:100,focus:100,crown:100});
+    setView({id:alignedJaws ? 10 : direct ? 9 : 8});
+    setToolsOpen(window.innerWidth > 760);
+    setLayerOpen(window.innerWidth > 760);
+  };
+  const settings = () => {
+    leavePair();
+    setFiles([]);
+    setExample(false);
+    setDraftMode(importMode);
+    setDraftTooth(tooth);
+    setDraft(plan);
+    setError(null);
+    setWide(false);
+    setPage('setup');
+  };
+  const leaveSetup = () => {
+    setView({ id: overview && alignedJaws ? 10 : selected || crownBuffers ? 9 : 8 });
+    setPage('editor');
+    setError(null);
+    setFiles([]);
+  };
+  const openTool = (next: Tool | null) => {
+    if (locked) return;
+    leavePair();
+    setError(prev => prev === '请先应用或退出当前编辑，再进行咬合检测。' ? null : prev);
+    if (next !== 'channel') {
+      setChannelCenter(null);
+      if (beforeChannel.current) {
+        setAlpha(beforeChannel.current);
+        beforeChannel.current = null;
+      }
+    } else if (!beforeChannel.current) {
+      beforeChannel.current = alpha;
+      setAlpha({ ...alpha, ...Object.fromEntries(sources.map((_, i) => ['source' + i, 0])), focus: 0 });
+    }
+    if (next !== 'transform' && transformPending) {
+      setTransform(IDENTITY_TRANSFORM);
+      setTransformStatus(null);
+    }
+    if (next !== 'sculpt') setSculptMode(false);
+    if (next === 'sculpt' && crownBrush === 0) setCrownBrush(1);
+    if (next === 'deform') {
+      setLocalDeform(true);
+      setCrownBrush(0);
+      setBrushKind('drag');
+      setSculptMode(true);
+    }
+    if (next && ['axis', 'model', 'margin', 'sink'].includes(next)) {
+      setOverview(false);
+      setGroup(0);
+    }
+    if (
+      next &&
+      ['sculpt', 'shape', 'channel', 'deform', 'transform', 'slice', 'thickness', 'occlusion'].includes(
+        next,
+      )
+    )
+      setGroup(1);
+    if (next !== 'model') setReconBrushMode(false);
+    if (next !== 'axis') setFocusColors(null);
+    if (group === 0 || next === 'export' || next === 'result' || next === 'transform' ||
+        (next === 'channel' && detection !== 'slice') || (next && ['axis','margin','sink','model'].includes(next))) {
+      activateCheck(next === 'model' && alignedJaws ? 'occlusion' : null);
+    }
+    if (next !== 'sink') setSinkApplied(null);
+    setMarginEditMode(next === 'margin');
+    if (next === 'sculpt' && !sculptMode) toggleSculptMode();
+    if (next === 'model' && selected) setReconBrushMode(true);
+    if (next === 'axis' && selected) void runAxisAnalyze();
+    if (next === 'model' && alignedJaws) setAlpha(a=>({...a,['source'+oppositeIndex]:0}));
+    if (next === 'export') setExportStatus(null);
+    if (next === null && multiTooth && !selected) setView({ id: 8 });
+    if (
+      next &&
+      ['sculpt', 'transform', 'thickness', 'slice', 'occlusion', 'deform', 'channel'].includes(next)
+    ) {
+      setShowCrown(true);
+      setAlpha((p) => ({ ...p, crown: p.crown || 100 }));
+    }
+    if (next && next !== 'export' && next !== 'result' && (focus || crownBuffers)) {
+      if (['model', 'axis', 'margin', 'sink'].includes(next)) {
+        setAlpha((a) => ({ ...a, focus: 100 }));
+        const sameRim = (tool === 'margin' || tool === 'sink') && (next === 'margin' || next === 'sink');
+        if (!sameRim) setView({ id: next === 'margin' || next === 'sink' ? 9 : 6 });
+      }
+    }
+    setTool(next);
+    setWide(false);
+    setToolsOpen(true);
+    if (window.innerWidth <= 760) setLayerOpen(false);
+  };
+  const applyPlan = async () => {
+    if (!draftTooth || !clientRef.current) return;
+    let pendingFiles = files;
+    const recalc = calculationKey(draft) !== calculationKey(plan) || draftTooth !== tooth;
+    if (!changingFile && isEditing && draftMode !== importMode) {
+      inputRef.current?.click();
+      return;
+    }
+    if (
+      (changingFile || recalc) &&
+      isEditing &&
+      (sculptSteps || crownOverride || appliedCount || reconSteps || shape !== DEFAULT_SHAPE) &&
+      !window.confirm('更换模型或重新生成将清除当前牙冠编辑，确定继续？')
+    )
+      return;
+    if (useDemo) {
+      setLoadingExample(true);
+      try {
+        const pair = await clientRef.current.call<ArrayBuffer[]>('demo_arch', { tooth: draftTooth });
+        pendingFiles = pair.map(
+          (buf, i) => new File([buf], (i ? 'mouth-lower-' : 'mouth-upper-') + draftTooth + '.ply'),
+        );
+      } catch (err) {
+        setError(String(err));
+        return;
+      } finally {
+        setLoadingExample(false);
+      }
+    }
+    if (importMode !== draftMode) switchImportMode(draftMode);
+    setPlan(draft);
+    setTooth(draftTooth);
+    toothRef.current = draftTooth;
+    paramsRef.current = {
+      plan: draft,
+      cementGap: Math.min(0.5, +draft.cement + +draft.extra),
+      sealWidth: +draft.height,
+      minWall: +draft.minimum,
+      minOcclusal: +draft.minimum,
+      gridStep,
+    };
+    leaveSetup();
+    setExample(false);
+    setInspectBoth(false);
+    setChannelCenter(null);
+    if (changingFile) {
+      setMesh(null);
+      setDesign(null);
+      setDesignTooth(null);
+      setMarginPoints(null);
+      setMarginMeta(null);
+      setSeed(null);
+      setAxis(null);
+      beforeChannel.current = null;
+      setAlpha({});
+      setShowCrown(true);
+      setShowInner(false);
+      setCrownXray(false);
+      setView({ id: 8 });
+      // 自带单冠文件采用牙库坐标，咬合面朝 +Z。导入病例按牙号所属颌取景。
+      setWorkingSide(pendingFiles[0] === demoCrownFile.current || !isUpperFdi(draftTooth) ? 1 : -1);
+      setLayerOpen(window.innerWidth > 760);
+      setToolsOpen(window.innerWidth > 760);
+      setTool(null);
+      setGroup(draftMode === 'crown' ? 1 : 0);
+      setSourceNames([]);
+      void handleFile(pendingFiles[0], pendingFiles.slice(1), useDemo);
+    } else if (recalc && !direct && mesh) {
+      activateCheck(null);
+      setOverview(false);
+      if (tooth !== draftTooth) {
+        beforeChannel.current = null;
+        setAlpha({});
+        startPickTarget();
+        setDentition(null);
+        void locateTarget(mesh, sources, false);
+      } else if (marginPoints) {
+        setDesign(null);
+        setDesignTooth(null);
+        invalidateSculpt();
+        setSculptMode(false);
+        setGroup(0);
+        openTool('margin');
+        setView({ id: 9 });
+      }
+    }
+  };
+  useEffect(() => {
+    if (!demoStage || !coreVersion || locked) return;
+    if (error || marginStatus || awaitingPick) {
+      setDemoStage(null);
+      return;
+    }
+    if (demoStage === 'load') {
+      if (!showSetup || !useDemo || draftTooth !== exampleTooth || files.length) {
+        setDemoStage(null);
+        return;
+      }
+      setDemoStage('generate');
+      void applyPlan();
+    } else if (demoStage === 'generate' && sampleActive && !showSetup && !designDisabled && tooth === exampleTooth) {
+      setDemoStage('running');
+      void runDesign(undefined,true).finally(() => setDemoStage(null));
+    }
+  }, [demoStage,coreVersion,locked,error,marginStatus,awaitingPick,showSetup,useDemo,
+      draftTooth,files.length,sampleActive,designDisabled,tooth]);
+
+  const row = (
+    key: string,
+    label: string,
+    icon: 'tooth' | 'layers' | 'arch' | 'cube',
+    initial = 100,
+  ) => {
+    const v =
+      (key === 'inner' && !showInner) || (key === 'crown' && !showCrown) ? 0 : (alpha[key] ?? initial);
+    return (
+      <Layer
+        key={key}
+        icon={icon}
+        label={label}
+        value={v}
+        onChange={(n) => {
+          if (key === 'inner') setShowInner(n > 0);
+          if (key === 'crown') {
+            setShowCrown(n > 0);
+            setCrownXray(n < 100);
+          }
+          setAlpha((prev) => ({ ...prev, [key]: n }));
+        }}
+      />
+    );
+  };
+  const blocked = !!crownBuffers && !(editCrown?.closed ?? crownOverride?.closed ?? design?.crownClosed);
+  const needsContactReview = /目标未全部满足|低于|偏离|失败|受壁厚限制|无读数|缺少/.test(design?.contactReport ?? '');
+  const contactSummary =
+    design?.contactReport && (sculptSteps > 0 || crownOverride)
+      ? '牙冠已编辑，请重新检测。编辑前的装配测距仅供参考。' + design.contactReport
+      : design?.contactReport;
+  const trimView = !overview && group === 0 && tool !== 'result' && tool !== 'export' && !inspectBoth;
+  const needTarget = !selected && group === 0;
+  const inOverview = overview && !inspectBoth;
+  const caseName = sampleActive ? '双颌示例 · ' + tooth : fileInfo?.name || tooth+' 号牙';
+  const editing = !showSetup && !inOverview && (!!selected || !!crownBuffers) && !inspectBoth;
+  const currentHeat = heat && heat.prep === prepCheck && detection === heat.mode &&
+    heat.positions === measured && heat.threshold === threshold ? heat : null;
+  const gaps = useMemo(() => currentHeat?.mode === 'occlusion' ?
+    occlusionMap(currentHeat.values,currentHeat.threshold,nearOnly) : null,[currentHeat,nearOnly]);
+  const occlusalSamples = currentHeat ? currentHeat.vertexCount -
+    (prepCheck || direct ? 0 : crownOverride?.outerOffset ?? design?.innerVertexCount ?? 0) : 0;
+  const heatColors = gaps?.colors ?? currentHeat?.colors;
+  const checkOcclusion = () => {
+    if (locked) return;
+    if (detection === 'occlusion') {
+      activateCheck(null);
+      if (inOverview && alignedJaws) {
+        setView({id:10});
+        setAlpha(a=>({...a,['source'+oppositeIndex]:100}));
+      }
+      return;
+    }
+    if (tool === 'channel' || (tool === 'transform' && transformPending)) {
+      setError('请先应用或退出当前编辑，再进行咬合检测。');
+      return;
+    }
+    if (tool === 'transform') openTool(null);
+    setError(null);
+    const prep = trimView || !crownBuffers;
+    if (prep) {
+      // Inspect a preparation without turning a click into a model brush stroke.
+      if (tool !== 'model' && tool !== 'margin') {
+        openTool('model');
+        setReconBrushMode(false);
+      }
+    } else if (inspectBoth || tool === 'export' || tool === 'result') {
+      openTool(null);
+      setGroup(1);
+    }
+    setDrawing(false);
+    setNearOnly(false);
+    setDetection('occlusion');
+    setWide(false);
+    if (window.innerWidth <= 760) setLayerOpen(false);
+    else setToolsOpen(true);
+    if (!occlusionIssue) {
+      setShowCrown(!prep);
+      setShowInner(false);
+      setCrownXray(false);
+      setAlpha(a => ({...a,focus:100,crown:100,['source'+oppositeIndex]:0}));
+      setView({id:9});
+    }
+  };
+  const readings = useMemo(() => currentHeat && currentHeat.positions === measured ?
+    {values:currentHeat.values,prep:prepCheck,checkFront:inOverview && multiTooth} : null,
+    [currentHeat,measured,prepCheck,inOverview,multiTooth]);
+  const sinkLine = useMemo(() => tool !== 'sink' ? null :
+    appliedSink && sinkLayers[2] ? {points:appliedSink.after,applied:true} :
+    preview && sinkLayers[1] ? {points:preview.points,applied:false} : null,
+    [tool,appliedSink,sinkLayers,preview]);
+  const mapLimit=currentHeat?.limit ?? (detection === 'thickness' ? Math.max(1,threshold*2) : Math.max(0.4,threshold));
+  const nearLabel = threshold.toFixed(2);
+  const occlusionSummary = occlusionIssue || heatStatus ? <div className="missing-pair">
+    <p role="status">{occlusionIssue || heatStatus}</p>
+    <a target="_blank" rel="noopener" href="?demo=occlusion">打开双颌咬合示例 ↗</a>
+  </div> : !gaps || heatBusy || geometryBusy ? <p role="status">正在计算对颌间隙…</p>
+  : gaps.min === null ? <p role="status">未测得有效间隙，请检查对颌模型的位置及方向。</p> : <>
+    <div className="gap-mode" role="group" aria-label="咬合显示范围">
+      <button aria-pressed={!nearOnly} onClick={()=>setNearOnly(false)}>间隙分布</button>
+      <button aria-pressed={nearOnly} onClick={()=>setNearOnly(true)}>仅看阈值内</button>
+    </div>
+    <div className="gap-readout" role="status">
+      <span>{prepCheck ? '预备体' : tooth+' 号冠'} · 最小间隙</span>
+      <strong>{gaps.min.toFixed(3)} mm</strong>
+    </div>
+    <div className={'gap-palette'+(nearOnly?' near-only':'')} aria-hidden="true"/>
+    <div className={'gap-ticks'+(nearOnly?' near-only':'')}>
+      <span>−0.10</span><span>0</span><span>{nearLabel}</span>
+      {!nearOnly && <span>{gaps.limit.toFixed(2)}</span>}
+    </div>
+    <div className="gap-count">≤ {nearLabel} mm · {gaps.near.toLocaleString()} / {gaps.valid.toLocaleString()} 个测点</div>
+    {occlusalSamples > 0 && <div className="gap-count">对颌 Z 轴投影 · 覆盖 {(100*gaps.valid/occlusalSamples).toFixed(1)}% · 无读数 {(occlusalSamples-gaps.valid).toLocaleString()} 点</div>}
+    {nearOnly && gaps.near===0 ?
+      <p className="hint">阈值内没有测点，切回“间隙分布”查看距离。</p> :
+      <p className="hint">蓝色表示负间隙，白色为超出显示范围或无读数。悬停查看毫米值。</p>}
+  </>;
+  const inspectionPanel=detection==='slice' ? <div className="inspect-body">
+    <div className="section-tools">
+      <button aria-pressed={drawing} onClick={()=>setDrawing(!drawing)}>
+        <Icon name="edit" size={16}/> {drawing ? '取消画线' : '绘制剖面'}
+      </button>
+      <button onClick={()=>{setDrawnPlane(null);setDrawing(false);setSliceAxis('y');setSliceOffset(0)}}>
+        <Icon name="reset" size={15}/>复位
+      </button>
+    </div>
+    {drawing && <p className="hint">按住左键拖过牙冠绘制剖面线</p>}
+    {sectionPlane && sliceSegments && <Profile plane={sectionPlane} prep={prepSegments} crown={sliceSegments}/>}
+    {sliceBusy && <p className="hint">正在计算截线…</p>}
+    {sliceStatus && <p className="warn-box">{sliceStatus}</p>}
+    <details><summary>剖面方向与偏移</summary>
+      <div className="mode-row">{(['x','y','z'] as const).map(a=>
+        <button key={a} aria-pressed={!drawnPlane && a===sliceAxis} onClick={()=>{
+          setDrawnPlane(null); setDrawing(false); setSliceAxis(a)
+        }}>{a.toUpperCase()}</button>)}</div>
+      <Stepper label="偏移" value={sliceOffset} min={-20} max={20} step={0.1} change={n=>{
+        setDrawnPlane(null);setDrawing(false);setSliceOffset(n)
+      }} />
+    </details>
+  </div> : <div className="inspect-body">
+    {detection==='occlusion' ? occlusionSummary : <>
+      <div className="map-label"><span>{tooth} 号单冠</span>
+        <span>{heatBusy || geometryBusy ? '更新中…' : '悬停查看数值'}</span>
+      </div>
+      <div className="scale-bar thickness"/>
+      <div className="map-label"><span>0.00</span><span>{mapLimit.toFixed(2)} mm</span></div>
+      {heatStatus && <p className="warn-box" data-testid="heat-status">{heatStatus}</p>}
+    </>}
+    {detection==='occlusion' && canPair && !prepCheck &&
+      <button className="sim-start" disabled={locked || !!pendingEdit} onClick={showPair}>
+        <Icon name="axis" size={16}/>动态咬合模拟<Icon name="next" size={14}/>
+      </button>}
+    {!(detection==='occlusion' && occlusionIssue) &&
+    <details><summary>检测阈值与统计</summary>
+      <Stepper label="阈值" test="heat-threshold" min={detection==='thickness'?0.05:0.01}
+        max={detection==='thickness'?5:2} value={threshold}
+        change={detection==='thickness'?setHeatThreshold:setOcclusionThreshold}/>
+      {currentHeat && <dl className="stats" data-testid="heat-stats">
+        <div><dt>低于阈值的面积</dt><dd>{(currentHeat.belowRatio*100).toFixed(2)}%</dd></div>
+        <div><dt>有效点数</dt><dd>{currentHeat.count.toLocaleString()}</dd></div>
+        {!!currentHeat.count && <div><dt>最小值</dt><dd>{currentHeat.min.toFixed(3)} mm</dd></div>}
+      </dl>}
+      <button className="line-action" onClick={()=>recheck(n=>n+1)}>重新检测</button>
+    </details>}
+  </div>;
+  const historyTools = tool === 'margin' || tool === 'sink' ? marginActions :
+    tool === 'model' ? <div className="margin-actions">
+      <button aria-label="撤销模型编辑" disabled={!reconCanUndo || locked} onClick={()=>void reconOp('undo')}><Icon name="undo"/></button>
+      <button aria-label="重置模型" disabled={!reconCanUndo || locked} onClick={()=>void reconOp('reset')}><Icon name="reset"/></button>
+    </div> : group === 1 ? <div className="margin-actions">
+      <button aria-label="撤销冠编辑" title="撤销冠编辑" disabled={locked || !(crownOverride?.canUndo || sculptSteps)}
+        onClick={()=>crownOverride ? void undoCrownEdit() : void sculptOp('undo')}><Icon name="undo"/></button>
+      <button aria-label="重置雕刻" title="重置雕刻" disabled={locked || !!crownOverride || !sculptSteps}
+        onClick={()=>void sculptOp('reset')}><Icon name="reset"/></button>
+    </div> : null;
+  useEffect(()=>{
+    setContactDraft({proximal:plan.proximal,occlusal:plan.occlusal});
+  },[plan,selected]);
+  const redoContact = () => {
+    const next={...plan,...contactDraft};
+    void runDesign(next);
+  };
+  const sliders=<BrushControls radius={sculptRadius} strength={sculptStrength} setRadius={setSculptRadius} setStrength={setSculptStrength}/>;
+  const showMissing =
+    tool !== 'export' && tool !== 'result' && (group === 0 ? needTarget : !crownBuffers);
+  const status =
+    (designBusy && demoStage === 'running'
+      ? '正在生成 '+exampleTooth+' 号示例牙冠，完成后自动显示'+(demoName==='motion'?'动态咬合':'咬合间隙')+'…' : stageStatus) ||
+    error ||
+    designStatus ||
+    (!marginPoints ? marginStatus : null) ||
+    (!editCrown ? editStatus : null);
+  const resultCount =
+    editCrown?.triangleCount ?? crownOverride?.triangleCount ?? design?.crownTriangleCount;
+
+  if (inspectBoth && canPair && mesh && crownBuffers && !showSetup) {
+    const lowerIndex=zCenters[0]<zCenters[1] ? 0 : 1;
+    return <JawSimulator model={{scan:mesh, lowerIndex, split:sources[0].triangleCount*3,
+      upper:isUpperFdi(tooth),sample:sampleActive,tooth,placement:design?.placement,
+      crown:crownBuffers,focus,part:selected?.component,patch:patchFaces,
+      outerOffset:crownOverride?.outerOffset ?? design?.innerVertexCount ?? 0,
+      lowerBounds:sources[lowerIndex].bounds}}
+      threshold={occlusionThreshold}
+      back={()=>chooseGroup(1)} overview={()=>showOverview()} download={()=>openTool('export')}/>;
+  }
+
+  return (
+    <div
+      className={'app ' + (wide ? 'wide ' : '') + (!showSetup && inOverview ? 'case-overview ' : '') + (editing ? 'edit-focus' : '')}
+      onDragOver={(e) => {
+        e.preventDefault();
+        setDragging(true);
+      }}
+      onDragLeave={() => setDragging(false)}
+      onDrop={(e) => {
+        e.preventDefault();
+        setDragging(false);
+        if (locked) return;
+        if (!showSetup) settings();
+        changeSource(Array.from(e.dataTransfer.files));
+      }}
+    >
+      <input
+        type="file"
+        hidden
+        multiple
+        ref={inputRef}
+        accept=".stl,.ply,.obj,.scanInfo,.png"
+        data-testid="file-input"
+        onChange={(e) => {
+          changeSource(Array.from(e.target.files ?? []));
+          e.target.value = '';
+        }}
+      />
+      <input
+        type="file"
+        hidden
+        ref={appendInputRef}
+        accept=".stl,.ply,.obj"
+        data-testid="append-input"
+        onChange={(e) => {
+          const f = e.target.files?.[0];
+          e.target.value = '';
+          if (f) {
+            if (sourceNames.includes(f.name)) {
+              setError('已有同名模型，请核对后追加');
+              return;
+            }
+            openTool(null);
+            void handleAppendFile(f);
+          }
+        }}
+      />
+      {!showSetup && inOverview && !wide && <aside className="case-rail">
+        <button onClick={settings} disabled={locked}><Icon name="undo" size={17}/>返回设计需求</button>
+        <label><Icon name="inspect" size={16}/><input aria-label="搜索案例" placeholder="案例名称" value={caseQuery}
+          onChange={e=>setCaseQuery(e.target.value)}/></label>
+        {(caseName+' '+tooth).toLowerCase().includes(caseQuery.trim().toLowerCase()) ?
+          <button className="local-case" onClick={()=>openTool(null)} title={caseName}>
+            <Icon name="arch" size={31}/><span><strong>{caseName}</strong>
+            <small>{!crownBuffers ? '待设计' : blocked || needsContactReview ? '待复核' : '本地设计'}</small></span>
+          </button> : <p className="hint">没有匹配的本地案例</p>}
+      </aside>}
+      <header className="app-header">
+        <div className="wordmark">
+          <i>
+            <Icon name="tooth" size={22} />
+          </i>
+          艾尔<span>齿科设计</span>
+        </div>
+        {!showSetup && inOverview ? <nav className="case-nav" aria-label="案例工作台">
+          <button className={tool==='result'?'chosen':''} disabled={locked} onClick={()=>openTool('result')}>案例详情</button>
+          <button className={tool!=='export' && tool!=='result'?'chosen':''} disabled={locked} onClick={()=>openTool(null)}>影像数据</button>
+          <button className={tool==='export'?'chosen':''} disabled={!crownBuffers || locked} onClick={()=>openTool('export')}>数据下载</button>
+        </nav> : <nav className="flow-nav">
+          <button
+            className={showSetup ? 'chosen' : ''}
+            onClick={settings}
+            disabled={locked || showSetup}
+          >
+            设计需求
+          </button>
+          {!showSetup && (
+            <>
+              {!direct && (
+                <button
+                  disabled={locked || !mesh}
+                  onClick={() => chooseGroup(0)}
+                  className={!inspectBoth && group === 0 && tool !== 'export' ? 'chosen' : ''}
+                >
+                  {selected ? '边缘线编辑' : '定位牙位'}
+                </button>
+              )}
+              <button
+                disabled={locked || !crownBuffers}
+                onClick={() => chooseGroup(1)}
+                className={!inspectBoth && group === 1 && tool !== 'export' ? 'chosen' : ''}
+              >
+                冠形态编辑
+              </button>
+              {!direct && (
+                <button
+                  disabled={locked || !canPair}
+                  title={canPair ? '模拟上下颌开合、前伸与侧移' : '需分别导入已对齐的上下颌，并生成牙冠'}
+                  className={inspectBoth ? 'chosen' : ''}
+                  onClick={showPair}
+                >
+                  动态咬合
+                </button>
+              )}
+              <button
+                className={tool === 'export' ? 'chosen' : ''}
+                disabled={locked || !crownBuffers}
+                onClick={() => openTool('export')}
+              >
+                数据下载
+              </button>
+            </>
+          )}
+          {showSetup && mesh && (
+            <button disabled={locked} onClick={leaveSetup}>
+              返回工作台
+            </button>
+          )}
+        </nav>}
+        <div className="head-end">
+          {showSetup ? (
+            <span className="local">
+              <i />
+              {coreVersion ? '本地设计' : '加载中'}
+            </span>
+          ) : (
+            <>
+              <button title="设计需求" aria-label="调整参数" onClick={settings} disabled={locked}>
+                <Icon name="sliders" />
+              </button>
+              <button
+                title="下载设计单"
+                aria-label="下载设计单"
+                onClick={() => exportPlan(plan, tooth, contactSummary)}
+              >
+                <Icon name="file" />
+              </button>
+              <button
+                className="download"
+                title="导出"
+                disabled={!crownBuffers || locked}
+                onClick={() => openTool('export')}
+              >
+                <Icon name="download" />
+                <span>导出</span>
+              </button>
+            </>
+          )}
+        </div>
+        <span className="sr-only" data-testid="core-version">
+          {coreVersion}
+        </span>
+        <span className="sr-only" data-testid="core-ping">
+          {corePing}
+        </span>
+        <span className="sr-only" data-testid="core-stack">
+          {coreStack}
+        </span>
+      </header>
+      {showSetup && demoStage && !error && <div className="demo-opening" role="status">
+        <Icon name="inspect" size={28}/><strong>{demoName==='motion'?'动态咬合示例':'咬合检测示例'}</strong>
+        <span>正在加载 {exampleTooth} 号牙和双颌模型…</span>
+      </div>}
+      {showSetup && (!demoStage || error) && (
+        <Requirements
+          plan={draft}
+          change={setDraft}
+          tooth={draftTooth}
+          choose={setDraftTooth}
+          mode={draftMode}
+          file={fileLabel}
+          switchMode={(m) => {
+            setDraftMode(m);
+            setExample(false);
+            setFiles([]);
+            setError(null);
+          }}
+          upload={() => inputRef.current?.click()}
+          demo={demo}
+          submit={applyPlan}
+          pending={loadingExample}
+          error={error}
+          hasMesh={!changingFile && isEditing}
+          ready={!!coreVersion && !locked}
+          cancel={isEditing ? leaveSetup : undefined}
+        />
+      )}
+      {!showSetup && (
+        <main className={'studio ' + (detection && inOverview ? 'narrow-layers ' : '') + (tool === 'margin' || tool === 'sink' ? 'margin-studio ' : '') + (layerOpen ? 'with-left ' : '') + (toolsOpen ? 'with-right' : '')}>
+          <div className="stage">
+            <Viewport
+              mesh={mesh}
+              directionRef={directionRef}
+              readings={readings}
+              sinkLine={sinkLine}
+              onSection={drawing && detection==='slice' ? p => { setDrawnPlane(p); setDrawing(false) } : undefined}
+              sourceCounts={sources.map((s) => s.triangleCount)}
+              selectedPart={selected?.component}
+              channelPreview={channelPreview}
+              onChannelPick={channelPreview && !locked ? setChannelCenter : undefined}
+              patchFaces={patchFaces}
+              colorArch={!!design && !trimView && !inOverview && !inspectBoth}
+              opposingSource={oppositeIndex}
+              brushStamp={!direct && crownBrush !== 0}
+              axisVector={tool === 'axis' ? axis : null}
+              workingSide={workingSide}
+              tooth={tooth}
+              crownPlacement={design?.placement}
+              alpha={alpha}
+              view={view}
+              inner={importMode === 'crown' ? null : (design?.inner ?? null)}
+              crown={crownBuffers}
+              showInner={showInner && !trimView && tool !== 'channel'}
+              showCrown={showCrown && !trimView}
+              showModel={pairedCrown || (!editCrown && !(focus && !multiTooth))}
+              crownXray={importMode === 'crown' ? false : crownXray}
+              seed={!marginPoints || (tool === 'margin' && marginExtras) ? seed : null}
+              marginPoints={inspectBoth || inOverview || (tool === 'margin' && !marginEditMode) ? null :
+                tool === 'sink' ? sinkLayers[0] ? appliedSink?.before ?? marginPoints : null : marginPoints}
+              marginTool={marginTool}
+              marginSnap={marginSnap}
+              marginPending={projectingMargin}
+              marginHandles={handles}
+              marginAxis={axis}
+              marginView={tool === 'margin' || tool === 'sink'}
+              sampleArch={sampleActive}
+              onMarginEnd={finishMarginDrag}
+              marginEditMode={(!locked || projectingMargin) && marginEditMode && tool === 'margin'}
+              crownPivot={activeCrownPivot}
+              crownTransform={transform}
+              transformMode={transformMode}
+              transformEnabled={
+                tool === 'transform' &&
+                showCrown &&
+                (importMode === 'crown'
+                  ? !!editCrown && !editBusy && !transformBusy && !sculptMode
+                  : !!design &&
+                    showCrown &&
+                    !designBusy &&
+                    !transformBusy &&
+                    !sculptMode &&
+                    !shapeBusy &&
+                    !marginEditMode &&
+                    !reconBrushMode &&
+                    !crownOverride)
+              }
+              sculptMode={!drawing && (importMode === 'crown' ? editSculptEnabled : sculptEnabled)}
+              sculptRadius={sculptRadius}
+              focus={focus}
+              focusColors={currentHeat?.prep ? heatColors ?? null : focusColors ?? focus?.scanColors}
+              crownColors={currentHeat && !currentHeat.prep ? heatColors ?? null : null}
+              sectionSegments={detection === 'slice' ? sliceSegments : null}
+              reconBrushMode={reconBrushMode}
+              onReconBrush={(p) => void handleReconBrush(p)}
+              onPickSeed={handlePickSeed}
+              onMoveHandle={handleMoveHandle}
+              onTransformChange={handleTransformChange}
+              onSculpt={handleSculpt}
+              onSculptStart={handleSculptStart}
+              onSculptEnd={handleSculptEnd}
+            />
+          </div>
+          <div className="studio-top">
+            <button
+              aria-label="图层管理"
+              onClick={() => {
+                setLayerOpen(!layerOpen);
+                if (window.innerWidth <= 760) setToolsOpen(false);
+              }}
+            >
+              <Icon name="layers" />
+              模型
+            </button>
+            <button
+              hidden={inspectBoth}
+              aria-label="编辑工具"
+              onClick={() => {
+                setToolsOpen(!toolsOpen);
+                if (window.innerWidth <= 760) setLayerOpen(false);
+              }}
+            >
+              <Icon name="sliders" />
+              工具
+            </button>
+          </div>
+          {!wide && layerOpen && (
+            <aside className="left-dock float-card">
+              {!inOverview && <div className="fixed-fdi">
+                <span>目标牙位</span>
+                <strong>{tooth} 号牙</strong>
+                <button disabled={locked} onClick={settings}>
+                  更换
+                </button>
+              </div>}
+              <div className="dock-title">
+                原始模型文件
+                <button aria-label="折叠图层" onClick={() => setLayerOpen(false)}>
+                  <Icon name="back" size={15} />
+                </button>
+              </div>
+              {!editCrown &&
+                (!focus || multiTooth) &&
+                sources.map((_, i) =>
+                  row(
+                    'source' + i,
+                    (sourceNames[i]?.includes('mouth-upper')
+                      ? '上颌'
+                      : sourceNames[i]?.includes('mouth-lower')
+                        ? '下颌'
+                        : sourceNames[i]) || '扫描模型 ' + (i + 1),
+                    'arch',
+                  ),
+                )}
+              {focus && row('focus', '预备体', 'tooth')}
+              {!direct && (
+                <button
+                  className="append"
+                  data-testid="append-btn"
+                  disabled={locked || !mesh}
+                  onClick={() => appendInputRef.current?.click()}
+                >
+                  <Icon name="add" size={15} />
+                  追加模型
+                </button>
+              )}
+              <Views onView={(id) => setView({ id: id === 7 ? 8 : id })} />
+              <div className="dock-title">
+                设计结果
+                <button
+                  disabled={!mesh || locked}
+                  onClick={() => openTool('result')}
+                  aria-label="查看设计结果"
+                >
+                  <Icon name="file" size={16} />
+                </button>
+              </div>
+              {design && row('inner', '内表面', 'layers')}
+              {crownBuffers ? (
+                row('crown', tooth + ' · 单冠', 'tooth')
+              ) : (
+                <p className="hint">{locked ? '正在处理模型…' : '等待设计'}</p>
+              )}
+              {design && (
+                <p className="generated">
+                  {blocked ? '网格未封闭' : needsContactReview ? '装配待复核' : '封闭网格'}　{resultCount?.toLocaleString()} 面
+                </p>
+              )}
+              {contactSummary && <details className="check-info" key={String(needsContactReview)} open={needsContactReview || undefined}><summary>装配测距与复核提示</summary>
+                <p className={/复核|重新检测/.test(contactSummary) ? 'warn-box' : 'hint'}>
+                  装配测距 · {contactSummary}
+                </p>
+              </details>}
+              {textureWarning && <p className="warn-box">{textureWarning}</p>}
+              {mesh?.scanColors && <p className="hint">扫描纹理 · 顶点采样</p>}
+              {pairedCrown && <p className="warn-box">已关联双颌。导入冠未分内外面，检测取整冠顶点。</p>}
+              {caseRef?.tooth===tooth && <details className="check-info">
+                <summary>病例记录 · {caseRef.margin.length/3} 点原线</summary>
+                <p className="hint">就位轴 {caseRef.axis.map(n=>n.toFixed(3)).join(' / ')}<br/>
+                  近中轴 {caseRef.mesial.map(n=>n.toFixed(3)).join(' / ')}<br/>
+                  {caseRef.modelOrigin && <>原牙库中心 {caseRef.modelOrigin.map(n=>n.toFixed(2)).join(' / ')} mm<br/></>}
+                  原牙库变换仅供对照。{!direct && '初始使用自动识别线，载入原线后可撤销。'}</p>
+                {trimView && tool==='margin' && <button className="btn" disabled={locked||!marginPoints}
+                  onClick={()=>void useRecordedMargin()}>载入病例边缘线</button>}
+              </details>}
+              {editMultiSource && editCrown && (
+                <button className="btn" onClick={repickCrownShell}>
+                  重新选择牙冠
+                </button>
+              )}
+              {multiTooth && !direct && !inspectBoth && !inOverview && (
+                <div className="tooth-list">
+                  {dentStatus && <p className="hint">{dentStatus}</p>}
+                  {selected && (
+                    <p className="hint">
+                      {patchFaces ? '手动定位 · 局部网格' : '目标分片 · ' + tooth + ' 号牙'}
+                      {!selected.isPrep ? ' · 请核对预备体' : ''}
+                    </p>
+                  )}
+                  {selected && (
+                    <button
+                      className="btn"
+                      disabled={locked}
+                      onClick={() => {
+                        if (
+                          (design || reconSteps) &&
+                          !window.confirm('重新定位会清除当前设计，继续吗？')
+                        )
+                          return;
+                        startPickTarget();
+                      }}
+                    >
+                      重新定位 {tooth} 号牙
+                    </button>
+                  )}
+                </div>
+              )}
+            </aside>
+          )}
+          {!wide && toolsOpen && !inspectBoth && (
+            <ToolPanel
+              key={inOverview ? 'overview' : group}
+              tool={tool}
+              group={group}
+              direct={direct}
+              select={chooseGroup}
+              actions={historyTools}
+              overview={inOverview}
+              detection={detection}
+              pendingTransform={transformBusy || !!pendingEdit}
+              detect={mode => {
+                if (locked || pendingEdit) return;
+                if (tool === 'transform' && !transformPending) openTool(null);
+                if (mode === 'occlusion' || (!mode && detection === 'occlusion')) checkOcclusion();
+                else activateCheck(mode);
+              }}
+              detectionBody={inspectionPanel}
+              undercut={<div className="inspect-body">
+                <strong>倒凹检测</strong>
+                <div className="scale-bar undercut"/>
+                <div className="map-label"><span>0.00</span><span>0.50 mm</span></div>
+                {axisInfo && <p className="hint">倒凹面积占比 {(axisInfo.ratio*100).toFixed(2)}%</p>}
+              </div>}
+              groove={<>
+                <div className="map-label"><span>开沟</span><strong>{plan.groove}</strong></div>
+                <div className="map-label"><span>开沟宽度</span><span>{plan.width} mm</span></div>
+                <div className="map-label"><span>向龈端距离</span><span>{plan.gingival} mm</span></div>
+                <div className="map-label"><span>向颌面距离</span><span>{plan.top} mm</span></div>
+                <p className="hint">仅写入加工单，当前未切削牙模。</p>
+                <button className="line-action" onClick={settings} disabled={locked}>调整开沟参数</button>
+              </>}
+              collapse={() => setToolsOpen(false)}
+              hasCrown={!!crownBuffers}
+              open={openTool}
+            >
+              {showMissing ? (
+                <p className="hint">
+                  {group === 0 ? '请先选择要修整的预备体。' : '请先选择预备体并生成牙冠。'}
+                </p>
+              ) : (
+                <>
+                  {tool === 'result' && (
+                    <section className="panel">
+                      {mesh && fileInfo ? (
+                        <dl className="stats" data-testid="mesh-stats">
+                          <div>
+                            <dt>文件</dt>
+                            <dd data-testid="stat-file">{fileInfo.name}</dd>
+                          </div>
+                          <div>
+                            <dt>格式</dt>
+                            <dd data-testid="stat-format">{fileInfo.format.toUpperCase()}</dd>
+                          </div>
+                          <div>
+                            <dt>大小</dt>
+                            <dd>{(fileInfo.size / 1024).toFixed(1)} KB</dd>
+                          </div>
+                          <div>
+                            <dt>三角形</dt>
+                            <dd data-testid="stat-triangles">{mesh.triangleCount.toLocaleString()}</dd>
+                          </div>
+                          <div>
+                            <dt>顶点</dt>
+                            <dd data-testid="stat-vertices">{mesh.vertexCount.toLocaleString()}</dd>
+                          </div>
+                          <div>
+                            <dt>尺寸 (mm)</dt>
+                            <dd data-testid="stat-size">{sizeText}</dd>
+                          </div>
+                          <div>
+                            <dt>解析耗时</dt>
+                            <dd>{fileInfo.elapsedMs.toFixed(0)} ms</dd>
+                          </div>
+                        </dl>
+                      ) : null}
+                      <label className="field">
+                        <span>网格步长 (mm)</span>
+                        <input
+                          type="number"
+                          step="0.01"
+                          min="0.01"
+                          max="0.1"
+                          data-testid="param-grid-step"
+                          value={gridStep}
+                          onChange={(e) => setGridStep(Number(e.target.value))}
+                        />
+                      </label>
+                      {design ? (
+                        <>
+                          <dl className="stats" data-testid="design-stats">
+                            <div>
+                              <dt>牙位</dt>
+                              <dd data-testid="design-tooth">{designTooth ?? tooth} 号牙</dd>
+                            </div>
+                            <div>
+                              <dt>内表面三角形</dt>
+                              <dd data-testid="design-inner-tris">
+                                {design.innerTriangleCount.toLocaleString()}
+                              </dd>
+                            </div>
+                            <div>
+                              <dt>牙冠三角形</dt>
+                              <dd data-testid="design-crown-tris">
+                                {design.crownTriangleCount.toLocaleString()}
+                              </dd>
+                            </div>
+                            <div>
+                              <dt>最小厚度</dt>
+                              <dd data-testid="design-min-thickness">
+                                {design.minThicknessMm.toFixed(3)} mm
+                              </dd>
+                            </div>
+                            <div>
+                              <dt>增厚面积</dt>
+                              <dd>{design.thickenedAreaMm2.toFixed(2)} mm²</dd>
+                            </div>
+                            <div>
+                              <dt>最大增厚位移</dt>
+                              <dd>{design.maxThickeningMm.toFixed(3)} mm</dd>
+                            </div>
+                            <div>
+                              <dt>水密封闭</dt>
+                              <dd data-testid="design-closed">{design.crownClosed ? '是' : '否'}</dd>
+                            </div>
+                            <div>
+                              <dt>计算耗时</dt>
+                              <dd data-testid="design-elapsed">{design.elapsedMs.toFixed(0)} ms</dd>
+                            </div>
+                          </dl>
+                          <p className="hint">生成时的最小厚度包含颈缘环带。变形、开孔后请重新检测。</p>
+                        </>
+                      ) : null}
+                      {editCrown ? (
+                        <>
+                          <dl className="stats" data-testid="edit-stats">
+                            <div>
+                              <dt>牙冠三角形</dt>
+                              <dd data-testid="edit-triangles">
+                                {editCrown.triangleCount.toLocaleString()}
+                              </dd>
+                            </div>
+                            <div>
+                              <dt>顶点</dt>
+                              <dd data-testid="edit-vertices">
+                                {editCrown.vertexCount.toLocaleString()}
+                              </dd>
+                            </div>
+                            <div>
+                              <dt>水密封闭</dt>
+                              <dd data-testid="edit-closed">{editCrown.closed ? '是' : '否'}</dd>
+                            </div>
+                            <div>
+                              <dt>尺寸 (mm)</dt>
+                              <dd data-testid="edit-size">
+                                {(editCrown.bounds[3] - editCrown.bounds[0]).toFixed(2)} ×{' '}
+                                {(editCrown.bounds[4] - editCrown.bounds[1]).toFixed(2)} ×{' '}
+                                {(editCrown.bounds[5] - editCrown.bounds[2]).toFixed(2)}
+                              </dd>
+                            </div>
+                          </dl>
+                        </>
+                      ) : null}
+
+                      <button className="btn" onClick={settings}>
+                        修改设计需求
+                      </button>
+                    </section>
+                  )}
+                  {tool === 'export' && (
+                    <section className="panel">
+                      <h3>{tooth} 号牙 · 单冠</h3>
+                      {contactSummary && <p className="warn-box">{contactSummary}</p>}
+                      {blocked ? (
+                        <div className="warn-box">网格未封闭，请修复后再导出。</div>
+                      ) : crownBuffers ? (
+                        <>
+                          <p className="hint">
+                            已封闭 · {resultCount?.toLocaleString()}{' '}
+                            个三角面。导出前请复核牙位、厚度及咬合。
+                          </p>
+                          <div className="transform-box" data-testid="export-panel">
+                            <h3>{needsContactReview ? '导出待复核草稿' : '导出牙冠模型'}</h3>
+                            {needsContactReview && <p className="warn-box" role="status">装配测距未通过或不完整。请复核邻接、厚度和动态咬合。</p>}
+                            <div className="row-actions">
+                              <button
+                                type="button"
+                                className="btn"
+                                data-testid="export-stl"
+                                disabled={
+                                  !!pendingEdit || exportBusy || designBusy || transformBusy || shapeBusy || sculptBusy
+                                }
+                                onClick={() => void exportCrown('stl')}
+                              >
+                                导出 STL
+                              </button>
+                              <button
+                                type="button"
+                                className="btn"
+                                data-testid="export-ply"
+                                disabled={
+                                  !!pendingEdit || exportBusy || designBusy || transformBusy || shapeBusy || sculptBusy
+                                }
+                                onClick={() => void exportCrown('ply')}
+                              >
+                                导出 PLY
+                              </button>
+                              <button
+                                type="button"
+                                className="btn"
+                                data-testid="export-obj"
+                                disabled={
+                                  !!pendingEdit || exportBusy || designBusy || transformBusy || shapeBusy || sculptBusy
+                                }
+                                onClick={() => void exportCrown('obj')}
+                              >
+                                导出 OBJ
+                              </button>
+                            </div>
+                            {exportStatus ? (
+                              <div className="kv">
+                                <span className="k">导出状态</span>
+                                <span className="v" data-testid="export-status">
+                                  {exportStatus}
+                                </span>
+                              </div>
+                            ) : null}
+                            <p className="hint">
+                              导出最近一次生成 / 变换 / 形态调整 / 雕刻后的真实牙冠网格（STL 二进制 / PLY
+                              二进制 / OBJ 文本）。
+                            </p>
+                          </div>
+                        </>
+                      ) : (
+                        <p className="hint">尚未生成牙冠</p>
+                      )}
+                      {!direct && (
+                        <button className="btn" onClick={() => exportPlan(plan, tooth, contactSummary)}>
+                          下载设计及加工单 · JSON
+                        </button>
+                      )}
+                    </section>
+                  )}
+                  {tool === 'model' && (
+                    <>
+                      {' '}
+                      <div className="transform-box" data-testid="model-edit-box">
+                        <div className="brush-grid" role="group" aria-label="模型编辑笔刷">
+                          {(['add','remove','smooth','flatten'] as ReconBrushKind[]).map((k,i)=>
+                            <button key={k} aria-pressed={reconKind===k && reconBrushMode} data-testid={'recon-kind-'+k}
+                              onClick={()=>{setReconKind(k);setReconStatus(null);setReconBrushMode(true)}}>
+                              <BrushIcon index={i}/>{['添加','去除','光滑','平滑'][i]}
+                            </button>)}
+                        </div>
+                        <BrushControls radius={reconRadius} strength={reconStrength} setRadius={setReconRadius} setStrength={setReconStrength} model/>
+                        <button className="line-action" data-testid="recon-brush-toggle" disabled={locked}
+                          onClick={()=>setReconBrushMode(!reconBrushMode)}>
+                          {reconBrushMode ? '暂停笔刷' : '开启模型笔刷'}
+                        </button>
+                        <p className="hint" data-testid="recon-state">点击调整 {tooth} 号预备体 · 已编辑 {reconSteps} 步</p>
+                        {reconStatus && <p className="warn-box" data-testid="recon-status">{reconStatus}</p>}
+                      </div>
+                    </>
+                  )}
+                  {tool === 'axis' && (
+                    <>
+                      {' '}
+                      <div className="transform-box" data-testid="axis-box">
+                        <button className="line-action" disabled={locked || !selected} onClick={()=>{
+                          const direction = directionRef.current?.();
+                          if (direction) void applyAxis(direction);
+                        }}><Icon name="target" size={16}/>设定当前视角为就位道</button>
+                        {axisStatus && <p className="hint" data-testid="axis-status">{axisStatus}</p>}
+                        <details><summary>精确方向与自动优化</summary>
+                        <label className="field">
+                          <span>就位方向 X</span>
+                          <input
+                            type="number"
+                            step="0.01"
+                            data-testid="axis-x"
+                            value={numValue(axisDraft[0], 3)}
+                            onChange={(e) => {
+                              const v = Number(e.target.value);
+                              if (Number.isFinite(v)) setAxisDraft((p) => [v, p[1], p[2]]);
+                            }}
+                          />
+                        </label>
+                        <label className="field">
+                          <span>就位方向 Y</span>
+                          <input
+                            type="number"
+                            step="0.01"
+                            data-testid="axis-y"
+                            value={numValue(axisDraft[1], 3)}
+                            onChange={(e) => {
+                              const v = Number(e.target.value);
+                              if (Number.isFinite(v)) setAxisDraft((p) => [p[0], v, p[2]]);
+                            }}
+                          />
+                        </label>
+                        <label className="field">
+                          <span>就位方向 Z</span>
+                          <input
+                            type="number"
+                            step="0.01"
+                            data-testid="axis-z"
+                            value={numValue(axisDraft[2], 3)}
+                            onChange={(e) => {
+                              const v = Number(e.target.value);
+                              if (Number.isFinite(v)) setAxisDraft((p) => [p[0], p[1], v]);
+                            }}
+                          />
+                        </label>
+                        <div className="row-actions">
+                          <button
+                            type="button"
+                            className="btn"
+                            data-testid="axis-apply"
+                            disabled={axisBusy || pickBusy}
+                            onClick={() => void applyAxis(axisDraft)}
+                          >
+                            设置就位方向
+                          </button>
+                          <button
+                            type="button"
+                            className="btn"
+                            data-testid="axis-analyze"
+                            disabled={axisBusy || pickBusy || !selected}
+                            onClick={() => void runAxisAnalyze()}
+                          >
+                            分析倒凹
+                          </button>
+                          <button
+                            type="button"
+                            className="btn primary"
+                            data-testid="axis-optimize"
+                            disabled={axisBusy || pickBusy || !selected}
+                            onClick={() => void optimizeAxis()}
+                          >
+                            自动优化就位道
+                          </button>
+                        </div>
+                        {axisBusy ? <p className="hint">正在计算倒凹与搜索最优方向…</p> : null}
+                        {axisInfo ? (
+                          <dl className="stats" data-testid="axis-stats">
+                            <div>
+                              <dt>倒凹面积占比</dt>
+                              <dd data-testid="axis-ratio">{(axisInfo.ratio * 100).toFixed(2)}%</dd>
+                            </div>
+                            <div>
+                              <dt>倒凹面积</dt>
+                              <dd data-testid="axis-undercut-area">
+                                {axisInfo.undercutArea.toFixed(2)} mm²
+                              </dd>
+                            </div>
+                            <div>
+                              <dt>总面积</dt>
+                              <dd>{axisInfo.totalArea.toFixed(2)} mm²</dd>
+                            </div>
+                            <div>
+                              <dt>顶点</dt>
+                              <dd data-testid="axis-vertices">{axisInfo.vertexCount}</dd>
+                            </div>
+                          </dl>
+                        ) : null}
+                        </details>
+                      </div>
+                    </>
+                  )}
+                  {tool === 'sink' && <div className="sink-form" data-testid="sink-box">
+                    <div className="switch-row"><span>下沉类型</span>
+                      <button aria-pressed={!sinkLocal} onClick={()=>{setSinkApplied(null);setSinkLocal(false)}}>整体下沉</button>
+                      <button aria-pressed={sinkLocal} onClick={()=>{setSinkApplied(null);setSinkLocal(true)}}>局部下沉</button>
+                    </div>
+                    {sinkLocal && <label className="brush-field">弧段中心<input aria-label="弧段中心" type="range" min="0" max="100"
+                      value={sinkCenter} onChange={e=>{setSinkApplied(null);setSinkCenter(+e.target.value)}}/><output>{sinkCenter}%</output></label>}
+                    <Stepper label="下沉距离" min={0.05} max={2} step={0.05} test="sink-depth"
+                      value={sinkDepth} change={n=>{setSinkApplied(null);setSinkDepth(n)}}/>
+                    <Stepper label="外扩距离" min={0} max={1} step={0.05}
+                      value={sinkExpansion} change={n=>{setSinkApplied(null);setSinkExpansion(n)}}/>
+                    <div className="rim-views"><span>边缘线视图</span>
+                      {['原始边缘线','预览边缘线','下沉后边缘线'].map((l,i)=>
+                        <label key={l}><input type="checkbox" checked={sinkLayers[i]}
+                          disabled={i===2 ? !appliedSink : i===1 && !!appliedSink}
+                          onChange={()=>setSinkLayers(list=>list.map((v,k)=>k===i?!v:v))}/>
+                          <i/>{l}</label>)}
+                    </div>
+                    <button className="line-action" data-testid="sink-btn" disabled={locked || sinkBusy || (!appliedSink && !preview)}
+                      onClick={()=>{if(appliedSink) setSinkApplied(null); else applySink()}}>
+                      <Icon name="margin" size={16}/>{appliedSink ? '继续下沉' : sinkBusy ? '计算预览中…' : '应用边缘线下沉'}
+                    </button>
+                    {sinkStatus && <p className="hint" data-testid="sink-status">{sinkStatus}</p>}
+                  </div>}
+                  {tool === 'margin' && (
+                    <>
+                      {' '}
+                      <div className="transform-box" data-testid="margin-tool-box">
+                        <h3>边缘线编辑（点模式 / 线模式）</h3>
+                        <div className="margin-modes" role="group" aria-label="边缘线编辑模式">
+                          <button type="button" aria-pressed={marginTool === 'point'}
+                            title="拖动蓝点，相邻控制点保持不动" data-testid="margin-mode-point"
+                            onClick={() => setMarginTool('point')}>
+                            <Icon name="point" size={18} />
+                            点模式
+                          </button>
+                          <button type="button" aria-pressed={marginTool === 'line'}
+                            title="拖动蓝线，平滑调整一段轮廓" data-testid="margin-mode-line"
+                            onClick={() => setMarginTool('line')}>
+                            <Icon name="curve" size={18} />
+                            线模式
+                          </button>
+                          <label title="拖动时吸附到附近牙面折角，关闭后按鼠标位置贴面移动">
+                            <input type="checkbox" checked={marginSnap} data-testid="margin-snap"
+                              onChange={e => setMarginSnap(e.target.checked)} />
+                            自动吸附
+                          </label>
+                        </div>
+                      </div>
+                      {marginStatus && <div className="warn-box" data-testid="margin-status">{marginStatus}</div>}
+                      {mesh && importMode === 'prep' && (marginExtras || !marginPoints) ? (
+                        <section className="panel section" data-testid="margin-panel">
+                          <h2>
+                            <span className="step-no">4</span>边缘线调整
+                          </h2>
+                          <button type="button" className="btn" disabled={!marginPoints}
+                            onClick={() => setView({ id: 9 })}>聚焦牙位</button>
+                          <div className="kv">
+                            <span className="k">种子点</span>
+                            <span className="v" data-testid="seed-point">
+                              {seed ? fmtPoint(seed) : '—'}
+                            </span>
+                          </div>
+                          <div className="kv">
+                            <span className="k">插入轴</span>
+                            <span className="v" data-testid="axis-vector">
+                              {axis ? fmtPoint(axis) : '—'}
+                            </span>
+                          </div>
+                          <p className="hint">
+                            点击牙面可移动种子点。重新识别后可撤销。
+                          </p>
+
+                          <button
+                            type="button"
+                            className="btn"
+                            data-testid="detect-btn"
+                            disabled={!seed || !axis || locked}
+                            onClick={() => {
+                              if (seed && axis) void runDetect(seed, axis);
+                            }}
+                          >
+                            {marginBusy ? '正在识别边缘线…' : '重新识别边缘线'}
+                          </button>
+
+                          {marginPoints && marginMeta ? (
+                            <>
+                              <dl className="stats" data-testid="margin-stats">
+                                <div>
+                                  <dt>采样点数</dt>
+                                  <dd data-testid="margin-points">{pointCount}</dd>
+                                </div>
+                                <div>
+                                  <dt>周长</dt>
+                                  <dd data-testid="margin-length">{currentLength.toFixed(2)} mm</dd>
+                                </div>
+                                <div>
+                                  <dt>控制点</dt>
+                                  <dd data-testid="margin-handles">{handleCount}</dd>
+                                </div>
+                              </dl>
+                              <div className="checks">
+                                <label>
+                                  <input
+                                    type="checkbox"
+                                    data-testid="toggle-margin"
+                                    checked={marginEditMode}
+                                    onChange={(e) => setMarginEditMode(e.target.checked)}
+                                  />
+                                  显示边缘线与控制点
+                                </label>
+                              </div>
+                              {design && !marginEditMode ? (
+                                <p className="hint">
+                                  牙冠不透明显示时边缘线会被遮挡；勾选「显示边缘线与控制点」即可在牙冠上继续调整边缘线（调整后需重新生成）。
+                                </p>
+                              ) : null}
+                            </>
+                          ) : null}
+                        </section>
+                      ) : null}
+                    </>
+                  )}
+                  {tool === 'shape' && design && (
+                    <>
+                      {' '}
+                      <div className="transform-box" data-testid="shape-panel">
+                        <h3>牙冠形态（解剖模板参数）</h3>
+                        <label className="field">
+                          <span>近远中宽度倍率</span>
+                          <input
+                            type="number"
+                            step="0.01"
+                            data-testid="shape-mesiodistal"
+                            value={numValue(shapeDraft.mesiodistal, 3)}
+                            onChange={(e) => patchShape('mesiodistal', e.target.value)}
+                          />
+                        </label>
+                        <label className="field">
+                          <span>颊舌向宽度倍率</span>
+                          <input
+                            type="number"
+                            step="0.01"
+                            data-testid="shape-buccolingual"
+                            value={numValue(shapeDraft.buccolingual, 3)}
+                            onChange={(e) => patchShape('buccolingual', e.target.value)}
+                          />
+                        </label>
+                        <label className="field">
+                          <span>牙冠高度倍率</span>
+                          <input
+                            type="number"
+                            step="0.01"
+                            data-testid="shape-height"
+                            value={numValue(shapeDraft.height, 3)}
+                            onChange={(e) => patchShape('height', e.target.value)}
+                          />
+                        </label>
+                        <label className="field">
+                          <span>咬合磨耗 (0–1)</span>
+                          <input
+                            type="number"
+                            step="0.05"
+                            data-testid="shape-wear"
+                            value={numValue(shapeDraft.wear, 3)}
+                            onChange={(e) => patchShape('wear', e.target.value)}
+                          />
+                        </label>
+                        <label className="field">
+                          <span>牙尖高度倍率</span>
+                          <input
+                            type="number"
+                            step="0.01"
+                            data-testid="shape-cusp"
+                            value={numValue(shapeDraft.cuspHeight, 3)}
+                            onChange={(e) => patchShape('cuspHeight', e.target.value)}
+                          />
+                        </label>
+                        <div className="kv">
+                          <span className="k">形态状态</span>
+                          <span className="v" data-testid="shape-state">
+                            {shapeBusy
+                              ? '算法重算中…'
+                              : shapeDirty
+                                ? '已修改（未应用）'
+                                : shapeIsDefault
+                                  ? '默认形态'
+                                  : '已应用自定义形态'}
+                          </span>
+                        </div>
+                        {shapeStatus ? (
+                          <div className="warn-box" data-testid="shape-status">
+                            {shapeStatus}
+                          </div>
+                        ) : null}
+                        <div className="row-actions">
+                          <button
+                            type="button"
+                            className="btn primary"
+                            data-testid="shape-apply"
+                            disabled={!shapeDirty || shapeBusy || designBusy || transformBusy}
+                            onClick={applyShape}
+                          >
+                            {shapeBusy ? '正在重算…' : '应用形态'}
+                          </button>
+                          <button
+                            type="button"
+                            className="btn"
+                            data-testid="shape-reset"
+                            disabled={shapeBusy || designBusy || (!shapeDirty && shapeIsDefault)}
+                            onClick={resetShape}
+                          >
+                            恢复默认形态
+                          </button>
+                        </div>
+                        <p className="hint">
+                          由算法按 DentCraft anatomy 参数重建牙冠模板并重新装配（自动就位 + 厚度矫正 +
+                          认证）；应用后会重置位置变换与雕刻。
+                        </p>
+                      </div>
+                    </>
+                  )}
+                  {tool === 'transform' && (
+                    <>
+                      {' '}
+                      {awaitingPick ? (
+                        <div className="warn-box" data-testid="edit-pick-hint">
+                          请在三维模型上点击要编辑的那颗牙冠（其余牙齿保持原样）
+                        </div>
+                      ) : null}
+                      {editStatus ? (
+                        <div className="warn-box" data-testid="edit-status">
+                          {editStatus}
+                        </div>
+                      ) : null}
+                      {editCrown ? (
+                        <div className="transform-box" data-testid="edit-transform-panel">
+                          <h3>牙冠位置（移动 / 旋转 / 缩放）</h3>
+                          <div className="mode-row" role="group" aria-label="变换模式">
+                            {(
+                              [
+                                ['translate', '移动'],
+                                ['rotate', '旋转'],
+                                ['scale', '缩放'],
+                              ] as [TransformMode, string][]
+                            ).map(([m, label]) => (
+                              <button
+                                key={m}
+                                type="button"
+                                className={`btn mode${transformMode === m ? ' active' : ''}`}
+                                data-testid={`transform-mode-${m}`}
+                                onClick={() => setTransformMode(m)}
+                              >
+                                {label}
+                              </button>
+                            ))}
+                          </div>
+                          <label className="field">
+                            <span>平移 X (mm)</span>
+                            <input
+                              type="number"
+                              step="0.1"
+                              data-testid="transform-tx"
+                              value={numValue(transform.tx, 3)}
+                              onChange={(e) => patchTransform('tx', e.target.value)}
+                            />
+                          </label>
+                          <label className="field">
+                            <span>平移 Y (mm)</span>
+                            <input
+                              type="number"
+                              step="0.1"
+                              data-testid="transform-ty"
+                              value={numValue(transform.ty, 3)}
+                              onChange={(e) => patchTransform('ty', e.target.value)}
+                            />
+                          </label>
+                          <label className="field">
+                            <span>平移 Z (mm)</span>
+                            <input
+                              type="number"
+                              step="0.1"
+                              data-testid="transform-tz"
+                              value={numValue(transform.tz, 3)}
+                              onChange={(e) => patchTransform('tz', e.target.value)}
+                            />
+                          </label>
+                          <label className="field">
+                            <span>旋转 X (°)</span>
+                            <input
+                              type="number"
+                              step="1"
+                              data-testid="transform-rx"
+                              value={numValue(transform.rx, 2)}
+                              onChange={(e) => patchTransform('rx', e.target.value)}
+                            />
+                          </label>
+                          <label className="field">
+                            <span>旋转 Y (°)</span>
+                            <input
+                              type="number"
+                              step="1"
+                              data-testid="transform-ry"
+                              value={numValue(transform.ry, 2)}
+                              onChange={(e) => patchTransform('ry', e.target.value)}
+                            />
+                          </label>
+                          <label className="field">
+                            <span>旋转 Z (°)</span>
+                            <input
+                              type="number"
+                              step="1"
+                              data-testid="transform-rz"
+                              value={numValue(transform.rz, 2)}
+                              onChange={(e) => patchTransform('rz', e.target.value)}
+                            />
+                          </label>
+                          <label className="field">
+                            <span>等比缩放 (×)</span>
+                            <input
+                              type="number"
+                              step="0.01"
+                              min="0.5"
+                              max="2"
+                              data-testid="transform-scale"
+                              value={numValue(transform.scale, 3)}
+                              onChange={(e) => patchTransform('scale', e.target.value)}
+                            />
+                          </label>
+                          <div className="kv">
+                            <span className="k">变换状态</span>
+                            <span className="v" data-testid="transform-state">
+                              {transformBusy || editBusy
+                                ? '算法重算中…'
+                                : transformPending
+                                  ? '预览中（未应用）'
+                                  : sculptSteps > 0
+                                    ? `网格已调整（${sculptSteps} 步）`
+                                    : '原始位置'}
+                            </span>
+                          </div>
+                          {transformStatus ? (
+                            <div className="warn-box" data-testid="transform-status">
+                              {transformStatus}
+                            </div>
+                          ) : null}
+                          <div className="row-actions">
+                            <button
+                              type="button"
+                              className="btn primary"
+                              data-testid="transform-apply"
+                              disabled={
+                                !transformPending ||
+                                editBusy ||
+                                transformBusy ||
+                                sculptBusy ||
+                                exportBusy
+                              }
+                              onClick={() => void applyEditTransform()}
+                            >
+                              {transformBusy ? '正在写入…' : '应用变换并写入网格'}
+                            </button>
+                            <button
+                              type="button"
+                              className="btn"
+                              data-testid="transform-reset"
+                              disabled={!transformPending || transformBusy}
+                              onClick={() => {
+                                setTransform(IDENTITY_TRANSFORM);
+                                setTransformStatus(null);
+                              }}
+                            >
+                              重置预览
+                            </button>
+                          </div>
+                          <p className="hint">
+                            预览只作用于视图；“应用变换并写入网格”会把平移 / 旋转 /
+                            缩放烘焙进导入牙冠的真实顶点（可撤销 / 重置）。
+                          </p>
+                        </div>
+                      ) : design ? (
+                        <div className="transform-box" data-testid="transform-panel">
+                          <h3>牙冠位置（移动 / 旋转 / 缩放）</h3>
+                          <div className="mode-row" role="group" aria-label="变换模式">
+                            {(
+                              [
+                                ['translate', '移动'],
+                                ['rotate', '旋转'],
+                                ['scale', '缩放'],
+                              ] as [TransformMode, string][]
+                            ).map(([m, label]) => (
+                              <button
+                                key={m}
+                                type="button"
+                                className={`btn mode${transformMode === m ? ' active' : ''}`}
+                                data-testid={`transform-mode-${m}`}
+                                onClick={() => setTransformMode(m)}
+                              >
+                                {label}
+                              </button>
+                            ))}
+                          </div>
+                          <label className="field">
+                            <span>平移 X (mm)</span>
+                            <input
+                              type="number"
+                              step="0.1"
+                              data-testid="transform-tx"
+                              value={numValue(transform.tx, 3)}
+                              onChange={(e) => patchTransform('tx', e.target.value)}
+                            />
+                          </label>
+                          <label className="field">
+                            <span>平移 Y (mm)</span>
+                            <input
+                              type="number"
+                              step="0.1"
+                              data-testid="transform-ty"
+                              value={numValue(transform.ty, 3)}
+                              onChange={(e) => patchTransform('ty', e.target.value)}
+                            />
+                          </label>
+                          <label className="field">
+                            <span>平移 Z (mm)</span>
+                            <input
+                              type="number"
+                              step="0.1"
+                              data-testid="transform-tz"
+                              value={numValue(transform.tz, 3)}
+                              onChange={(e) => patchTransform('tz', e.target.value)}
+                            />
+                          </label>
+                          <label className="field">
+                            <span>旋转 X (°)</span>
+                            <input
+                              type="number"
+                              step="1"
+                              data-testid="transform-rx"
+                              value={numValue(transform.rx, 2)}
+                              onChange={(e) => patchTransform('rx', e.target.value)}
+                            />
+                          </label>
+                          <label className="field">
+                            <span>旋转 Y (°)</span>
+                            <input
+                              type="number"
+                              step="1"
+                              data-testid="transform-ry"
+                              value={numValue(transform.ry, 2)}
+                              onChange={(e) => patchTransform('ry', e.target.value)}
+                            />
+                          </label>
+                          <label className="field">
+                            <span>旋转 Z (°)</span>
+                            <input
+                              type="number"
+                              step="1"
+                              data-testid="transform-rz"
+                              value={numValue(transform.rz, 2)}
+                              onChange={(e) => patchTransform('rz', e.target.value)}
+                            />
+                          </label>
+                          <label className="field">
+                            <span>等比缩放 (×)</span>
+                            <input
+                              type="number"
+                              step="0.01"
+                              min="0.5"
+                              max="2"
+                              data-testid="transform-scale"
+                              value={numValue(transform.scale, 3)}
+                              onChange={(e) => patchTransform('scale', e.target.value)}
+                            />
+                          </label>
+                          <div className="kv">
+                            <span className="k">变换状态</span>
+                            <span className="v" data-testid="transform-state">
+                              {transformBusy
+                                ? '算法重算中…'
+                                : transformPending
+                                  ? '预览中（未应用）'
+                                  : appliedCount > 0
+                                    ? `已应用 ${appliedCount} 次`
+                                    : '自动就位'}
+                            </span>
+                          </div>
+                          {transformStatus ? (
+                            <div className="warn-box" data-testid="transform-status">
+                              {transformStatus}
+                            </div>
+                          ) : null}
+                          <div className="row-actions">
+                            <button
+                              type="button"
+                              className="btn primary"
+                              data-testid="transform-apply"
+                              disabled={!canApplyTransform}
+                              onClick={() => void applyTransform(false)}
+                            >
+                              {transformBusy ? '正在重算…' : '应用变换并重算'}
+                            </button>
+                            <button
+                              type="button"
+                              className="btn"
+                              data-testid="transform-reset"
+                              disabled={!transformPending || transformBusy}
+                              onClick={() => {
+                                setTransform(IDENTITY_TRANSFORM);
+                                setTransformStatus(null);
+                              }}
+                            >
+                              重置预览
+                            </button>
+                          </div>
+                          <button
+                            type="button"
+                            className="btn"
+                            data-testid="transform-restore"
+                            disabled={!canRestorePivot}
+                            onClick={() => void applyTransform(true)}
+                          >
+                            恢复自动就位
+                          </button>
+                          <p className="hint">
+                            在视口拖动坐标轴可实时预览；“应用变换并重算”会把变换参数交给算法重新生成牙冠（颈缘适配、厚度矫正、自交/水密认证），而不是简单移动旧网格。
+                          </p>
+                        </div>
+                      ) : null}
+                    </>
+                  )}
+                  {tool === 'sculpt' && (
+                    <>
+                      {editCrown ? (
+                        <div className="transform-box" data-testid="sculpt-panel">
+                          <h3>局部编辑（笔刷形变 / 平滑）</h3>
+                          <div className="mode-row">
+                            <button
+                              type="button"
+                              className={`btn mode${sculptMode ? ' active' : ''}`}
+                              data-testid="sculpt-toggle"
+                              disabled={!editCrown || editBusy || transformBusy}
+                              onClick={toggleSculptMode}
+                            >
+                              {sculptMode ? '编辑中（点击退出）' : '开启编辑笔刷'}
+                            </button>
+                          </div>
+                          <div className="mode-row" role="group" aria-label="笔刷类型">
+                            <button
+                              type="button"
+                              className={`btn mode${brushKind === 'drag' ? ' active' : ''}`}
+                              data-testid="brush-drag"
+                              onClick={() => setBrushKind('drag')}
+                            >
+                              拖动形变
+                            </button>
+                            <button
+                              type="button"
+                              className={`btn mode${brushKind === 'smooth' ? ' active' : ''}`}
+                              data-testid="brush-smooth"
+                              onClick={() => setBrushKind('smooth')}
+                            >
+                              平滑表面
+                            </button>
+                          </div>
+                          <label className="field">
+                            <span>笔刷半径 (mm)</span>
+                            <input
+                              type="number"
+                              step="0.1"
+                              min="0.3"
+                              max="6"
+                              data-testid="sculpt-radius"
+                              value={sculptRadius}
+                              onChange={(e) => {
+                                const v = Number(e.target.value);
+                                if (!Number.isFinite(v)) return;
+                                setSculptRadius(Math.min(6, Math.max(0.3, v)));
+                              }}
+                            />
+                          </label>
+                          <label className="field">
+                            <span>笔刷力度 (0.05–1)</span>
+                            <input
+                              type="number"
+                              step="0.05"
+                              min="0.05"
+                              max="1"
+                              data-testid="sculpt-strength"
+                              value={sculptStrength}
+                              onChange={(e) => {
+                                const v = Number(e.target.value);
+                                if (!Number.isFinite(v)) return;
+                                setSculptStrength(Math.min(1, Math.max(0.05, v)));
+                              }}
+                            />
+                          </label>
+                          <div className="kv">
+                            <span className="k">编辑状态</span>
+                            <span className="v" data-testid="sculpt-state">
+                              {sculptBusy
+                                ? '算法处理中…'
+                                : sculptSteps > 0
+                                  ? `已调整 ${sculptSteps} 步`
+                                  : sculptMode
+                                    ? '拖动牙冠表面开始编辑'
+                                    : '未开启'}
+                            </span>
+                          </div>
+                          {sculptStatus ? (
+                            <div className="warn-box" data-testid="sculpt-status">
+                              {sculptStatus}
+                            </div>
+                          ) : null}
+                          <div className="row-actions">
+                            <button
+                              type="button"
+                              className="btn"
+                              data-testid="sculpt-undo"
+                              disabled={!editCanUndo || sculptBusy || editBusy || transformBusy}
+                              onClick={() => void sculptOp('undo')}
+                            >
+                              撤销一步
+                            </button>
+                            <button
+                              type="button"
+                              className="btn"
+                              data-testid="sculpt-reset"
+                              disabled={!editCanUndo || sculptBusy || editBusy || transformBusy}
+                              onClick={() => void sculptOp('reset')}
+                            >
+                              重置为导入状态
+                            </button>
+                          </div>
+                          <p className="hint">
+                            拖动形变：按住牙冠表面拖动即可推 / 拉顶点；平滑：在表面拖动抹平局部起伏。
+                            真实网格形变，按下→抬起为一笔，可逐笔撤销；导致网格折叠的幅度会被拒绝。
+                          </p>
+                        </div>
+                      ) : design ? (
+                        <div className="transform-box" data-testid="sculpt-panel">
+                          <div className="brush-grid" role="group" aria-label="牙冠笔刷">
+                            {['添加','去除','光滑','平滑'].map((label,i)=>
+                              <button key={label} disabled={locked}
+                                aria-pressed={crownBrush===i+1 && sculptMode}
+                                onClick={()=>{setCrownBrush(i+1);if(!sculptMode) toggleSculptMode()}}>
+                                <BrushIcon index={i}/>{label}
+                              </button>)}
+                          </div>
+                          {sliders}
+                          <Stepper label="邻接距离" value={+contactDraft.proximal} min={-0.5} max={1}
+                            change={n=>setContactDraft(d=>({...d,proximal:n.toFixed(2)}))}/>
+                          <Stepper label="静态咬合距离" value={+contactDraft.occlusal} min={-0.5} max={2}
+                            change={n=>setContactDraft(d=>({...d,occlusal:n.toFixed(2)}))}/>
+                          <button className="line-action" disabled={locked || designDisabled ||
+                            (+contactDraft.proximal===+plan.proximal && +contactDraft.occlusal===+plan.occlusal)}
+                            onClick={redoContact}><Icon name="reset" size={14}/>按间距重新生成</button>
+                          <button className="brush-state" data-testid="sculpt-toggle" disabled={locked}
+                            onClick={toggleSculptMode}>{sculptMode ? '暂停笔刷' : '开启雕刻笔刷'} · 已雕刻 {sculptSteps + (crownOverride?.brushSteps.length ?? 0)} 笔</button>
+                          {sculptStatus && <p className="warn-box" data-testid="sculpt-status">{sculptStatus}</p>}
+                        </div>
+                      ) : null}
+                    </>
+                  )}
+
+                  {(tool === 'deform' || tool === 'channel') && (
+                    <>
+                      {' '}
+                      <div className="transform-box" data-testid="crown-edit-box">
+                        {tool === 'deform' && <div className="switch-row">
+                          <button aria-pressed={localDeform} disabled={locked} onClick={()=>{
+                            setLocalDeform(true);setSculptMode(true);setCrownBrush(0);setBrushKind('drag')
+                          }}>局部变形</button>
+                          <button aria-pressed={!localDeform} disabled={locked}
+                            onClick={()=>{setLocalDeform(false);setSculptMode(false)}}>整体变形</button>
+                        </div>}
+                        {tool === 'deform' && localDeform ? <>
+                          {sliders}
+                          <p className="hint">拖动牙冠局部变形，按住 Alt 翻转。</p>
+                          {sculptStatus && <p className="warn-box">{sculptStatus}</p>}
+                        </> : tool === 'deform' ? (
+                          <>
+                            <div className="mode-row" role="group" aria-label="变形类型">
+                              {(
+                                [
+                                  ['bulge', '膨隆'],
+                                  ['taper', '收窄 / 外扩'],
+                                  ['stretch', '拉伸 / 压缩'],
+                                ] as [DeformKind, string][]
+                              ).map(([k, label]) => (
+                                <button
+                                  key={k}
+                                  type="button"
+                                  className={`btn mode${deformKind === k ? ' active' : ''}`}
+                                  data-testid={`deform-kind-${k}`}
+                                  onClick={() => setDeformKind(k)}
+                                >
+                                  {label}
+                                </button>
+                              ))}
+                            </div>
+                            <label className="field">
+                              <span>作用半径 (mm，0.5–12)</span>
+                              <input
+                                type="number"
+                                step="0.1"
+                                min="0.5"
+                                max="12"
+                                data-testid="deform-radius"
+                                value={deformRadius}
+                                onChange={(e) => {
+                                  const v = Number(e.target.value);
+                                  if (!Number.isFinite(v)) return;
+                                  setDeformRadius(Math.min(12, Math.max(0.5, v)));
+                                }}
+                              />
+                            </label>
+                            <label className="field">
+                              <span>变形量（膨隆 -2–2 mm；收窄 -0.6–0.6；拉伸 -0.6–1）</span>
+                              <input
+                                type="number"
+                                step="0.05"
+                                data-testid="deform-amount"
+                                value={deformAmount}
+                                onChange={(e) => {
+                                  const v = Number(e.target.value);
+                                  if (Number.isFinite(v)) setDeformAmount(v);
+                                }}
+                              />
+                            </label>
+                            <button
+                              type="button"
+                              className="btn"
+                              data-testid="deform-btn"
+                              disabled={
+                                !crownBuffers || crownEditBusy || heatBusy || designBusy || transformBusy
+                              }
+                              onClick={() => void applyCrownDeform()}
+                            >
+                              {crownEditBusy ? '算法处理中…' : '应用牙冠变形'}
+                            </button>
+                          </>
+                        ) : (
+                          <>
+                            {' '}
+                            <Stepper label="预览高度" value={channelHeight} min={1} max={40} step={0.5} change={setChannelHeight}/>
+                            <Stepper label="直径" value={channelRadius*2} min={1} max={7} step={0.1} change={n=>setChannelRadius(n/2)}/>
+                            <p className="hint">点击牙冠移动通道。高度仅控制预览，实际沿 Z 轴贯穿。</p>
+                            <button type="button" className="btn" onClick={() => setChannelCenter(null)}>
+                              通道居中
+                            </button>
+                            <button
+                              type="button"
+                              className="btn"
+                              data-testid="channel-btn"
+                              disabled={
+                                !crownBuffers || crownEditBusy || heatBusy || designBusy || transformBusy
+                              }
+                              onClick={() => void applyScrewChannel()}
+                            >
+                              {crownEditBusy ? '处理中…' : '应用'}
+                            </button>
+                          </>
+                        )}
+                        {crownEditStatus && <p className="warn-box" data-testid="crown-edit-status">{crownEditStatus}</p>}
+                        {tool==='deform' && !localDeform && <p className="hint">易翻折区域会自动减小位移，应用后请复核厚度和咬合。</p>}
+                        {tool==='deform' && !localDeform && crownEditStatus?.includes('网格折叠') &&
+                          <button className="line-action" onClick={()=>{
+                            setDeformAmount(deformAmount/2);
+                            setCrownEditStatus('已减半变形量，请确认后再应用。');
+                          }}>变形量减半</button>}
+                      </div>
+                    </>
+                  )}
+                </>
+              )}
+            </ToolPanel>
+          )}
+          {!wide && !toolsOpen && !inspectBoth && (
+            <button className="dock-reopen reopen-tools" aria-label="展开工具" onClick={() => setToolsOpen(true)}>
+              <Icon name="sliders" />
+            </button>
+          )}
+          {!wide && !layerOpen && (
+            <button className="dock-reopen" aria-label="展开图层" onClick={() => setLayerOpen(true)}>
+              <Icon name="layers" />
+            </button>
+          )}
+          {!wide && !toolsOpen && detection==='occlusion' && <div className="occlusion-float float-card">
+            <strong>咬合检测</strong>
+            <div className="inspect-body">{occlusionSummary}</div>
+          </div>}
+          {status && (
+            <div role="status" className={'notice ' + (locked ? 'working' : '')}>
+              {locked && <i />}
+              {status}
+              {error && <button onClick={() => setError(null)}>关闭</button>}
+            </div>
+          )}
+          {tool === 'margin' && <MarginHelp />}
+          <button
+            className="expand"
+            title={wide ? '退出全屏' : '全屏视图'}
+            aria-label="全屏视图"
+            onClick={() => setWide(!wide)}
+          >
+            <Icon name="full" />
+          </button>
+        </main>
+      )}
+      {!showSetup && !wide && (
+        <footer className="case-bar">
+          {inOverview ? <span role="status" className={'case-note' + (savedVersion && savedVersion === crownBuffers?.positions ? ' saved' : '')}>
+            {tooth} 号牙 · {pendingEdit ? pendingEdit + '未应用' : savedVersion && savedVersion === crownBuffers?.positions ? '已保存至本次会话，关闭前请下载' : '本地案例'}
+          </span>
+            : editing ? <button className="exit-trim" disabled={locked} onClick={()=>showOverview()}>
+              <Icon name="undo" size={16}/>{trimView ? '退出模型修整':'退出冠编辑'}
+            </button> : <strong>{tooth} 号牙</strong>}
+          {!inOverview && !editing && <span>定位目标牙</span>}
+          <div />
+          {editing && !trimView && !pendingEdit && !locked && needsContactReview &&
+            <aside className="pending-edit" role="status">
+              {sculptSteps || crownOverride ? '牙冠已编辑，请重新检测' : '装配未达标，请复核间距'}
+            </aside>}
+          {placementJob && <aside className="placement-job" role="status">
+            <progress aria-label="就位进度" value={placementJob.step-1} max={placementJob.count}/>
+            <span>{placementJob.label} · {placementJob.step}/{placementJob.count}</span>
+            <button type="button" onClick={()=>clientRef.current?.cancelPlacement()}>取消重算</button>
+          </aside>}
+          {editing && !trimView && pendingEdit && !transformBusy &&
+            <aside className="pending-edit" role="status">
+              {pendingEdit}未应用，请应用后保存
+              <button disabled={locked} onClick={discardDraft}>放弃未应用修改</button>
+            </aside>}
+          {(crownBuffers || selected) && <button
+            className="occlusion-entry" disabled={locked || !!pendingEdit} aria-pressed={detection==='occlusion'}
+            onClick={checkOcclusion}>
+            <Icon name="inspect" size={16}/>{detection==='occlusion' ? '关闭咬合' : '查看咬合'}
+          </button>}
+          {inOverview && <button disabled={locked} onClick={settings}>设计需求</button>}
+          {canPair && (inOverview || (editing && !trimView)) &&
+            <button disabled={locked||!!pendingEdit} onClick={showPair} className="motion-entry"
+              title="模型开合、前伸与左右侧移">动态咬合</button>}
+          {trimView && !direct && selected && <button className="primary-action" data-testid="design-btn"
+            disabled={locked || designDisabled} onClick={() => void runDesign()}>
+            {designBusy ? '生成中…' : (design || generatedForSelection.current) ? '保存并重新生成' : '保存并生成 ' + tooth + ' 号牙冠'}
+          </button>}
+          {editing && !trimView && <button className="primary-action" disabled={locked || !crownBuffers || !!pendingEdit}
+            title="保留当前会话的牙冠，返回影像数据。关闭前请下载。" onClick={()=>showOverview(true)}>{needsContactReview ? '保存草稿' : '保存'}</button>}
+          {inOverview && !crownBuffers && <button className="primary-action" disabled={locked || !selected}
+            onClick={()=>chooseGroup(0)}>继续修整</button>}
+          {(inOverview || inspectBoth) && crownBuffers && <button className="primary-action"
+             disabled={locked} onClick={()=>openTool('export')}>下载牙冠 <Icon name="download" size={15}/></button>}
+        </footer>
+      )}
+      {dragging && <div className="drop-mask">松开导入 STL / PLY / OBJ</div>}
+    </div>
+  );
+}

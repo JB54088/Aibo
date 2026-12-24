@@ -1,0 +1,27 @@
+[package]
+name = "aier-core"
+version = "0.1.0"
+edition = "2024"
+description = "艾尔牙科 CAD 的算法 WASM 核心：复用 DentCraft 的几何算法 crate"
+license = "MIT OR Apache-2.0"
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+wasm-bindgen = "0.2"
+js-sys = "0.3"
+console_error_panic_hook = "0.1"
+glam = "0.34.1"
+
+# 使用同一上游提交，克隆本项目后无需另行放置 DentCraft 仓库。
+dentcraft-mesh = { git = "https://github.com/elnajar1/DentCraft.git", rev = "cdb0d99386652559407747705df1bcc3b33b0536" }
+dentcraft-io = { git = "https://github.com/elnajar1/DentCraft.git", rev = "cdb0d99386652559407747705df1bcc3b33b0536" }
+dentcraft-case = { git = "https://github.com/elnajar1/DentCraft.git", rev = "cdb0d99386652559407747705df1bcc3b33b0536" }
+dentcraft-design = { git = "https://github.com/elnajar1/DentCraft.git", rev = "cdb0d99386652559407747705df1bcc3b33b0536" }
+dentcraft-anatomy = { git = "https://github.com/elnajar1/DentCraft.git", rev = "cdb0d99386652559407747705df1bcc3b33b0536" }
+dentcraft-workflow = { git = "https://github.com/elnajar1/DentCraft.git", rev = "cdb0d99386652559407747705df1bcc3b33b0536" }
+
+[profile.release]
+opt-level = 3
+lto = true

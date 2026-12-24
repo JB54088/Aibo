@@ -1,0 +1,175 @@
+import { Box3, BufferGeometry, Ray, Vector3 } from 'three';
+
+type Segment = { a: Vector3; b: Vector3 };
+type Block = { bounds: Box3; start: number; end: number; material: number };
+
+// The working tooth and the arch already use a common model coordinate system.
+// Cull batches before testing individual triangles on each mouse move.
+export class MarginSurface {
+  readonly positions;
+  readonly indices;
+  private readonly blocks: Block[] = [];
+
+  constructor(geometry: BufferGeometry) {
+    this.positions = geometry.getAttribute('position');
+    if (!geometry.index) throw Error('边缘线编辑需要带索引的牙面');
+    this.indices = geometry.index;
+    const groups = geometry.groups.length ? geometry.groups :
+      [{ start: 0, count: this.indices.count, materialIndex: 0 }];
+    const p = new Vector3();
+    for (const group of groups) {
+      for (let start = group.start; start < group.start + group.count; start += 96 * 3) {
+        const end = Math.min(start + 96 * 3, group.start + group.count);
+        const bounds = new Box3();
+        for (let i = start; i < end; i++) {
+          bounds.expandByPoint(p.fromBufferAttribute(this.positions, this.indices.getX(i)));
+        }
+        this.blocks.push({ bounds, start, end, material: group.materialIndex ?? 0 });
+      }
+    }
+  }
+
+  hit(ray: Ray, visible?: (material: number) => boolean, maxDistance = Infinity) {
+    const a = new Vector3(), b = new Vector3(), c = new Vector3(), intersection = new Vector3();
+    const closest = new Vector3();
+    let found = false;
+    let distance = maxDistance ** 2;
+    for (const block of this.blocks) {
+      if ((visible && !visible(block.material)) || !ray.intersectsBox(block.bounds)) continue;
+      for (let i = block.start; i < block.end; i += 3) {
+        a.fromBufferAttribute(this.positions, this.indices.getX(i));
+        b.fromBufferAttribute(this.positions, this.indices.getX(i+1));
+        c.fromBufferAttribute(this.positions, this.indices.getX(i+2));
+        if (!ray.intersectTriangle(a, b, c, true, intersection)) continue;
+        const d = ray.origin.distanceToSquared(intersection);
+        if (d >= distance) continue;
+        closest.copy(intersection);
+        found = true;
+        distance = d;
+      }
+    }
+    return found ? closest : null;
+  }
+
+  // Intersect the actual triangles, then follow just the connected surface
+  // through the picked location. A nearby wall across a gap is a separate curve.
+  section(hit: Vector3, normal: Vector3, radius: number) {
+    const segments: Segment[] = [];
+    const vertices = [new Vector3(), new Vector3(), new Vector3()];
+    const distances = [0, 0, 0];
+    const range = new Box3().setFromCenterAndSize(hit, new Vector3().setScalar(2 * radius));
+    const planeOffset = hit.dot(normal);
+    for (const block of this.blocks) {
+      if (!range.intersectsBox(block.bounds)) continue;
+      for (let i = block.start; i < block.end; i += 3) {
+        for (let k = 0; k < 3; k++) {
+          const v = vertices[k].fromBufferAttribute(this.positions, this.indices.getX(i+k));
+          distances[k] = v.dot(normal) - planeOffset;
+        }
+        if ((distances[0] < 0) === (distances[1] < 0) &&
+            (distances[0] < 0) === (distances[2] < 0)) continue;
+        let a: Vector3 | null = null;
+        for (let k = 0; k < 3; k++) {
+          const j = (k + 1) % 3;
+          if ((distances[k] < 0) === (distances[j] < 0)) continue;
+          const p = vertices[k].clone().lerp(vertices[j], distances[k] / (distances[k] - distances[j]));
+          if (!a) a = p;
+          else if (p.distanceToSquared(a) > 1e-16) segments.push({a, b: p});
+        }
+      }
+    }
+    return connectedSection(segments, hit, radius);
+  }
+}
+
+function connectedSection(segments: Segment[], hit: Vector3, length: number) {
+  let seed: Segment | undefined;
+  let min = Infinity;
+  const delta = new Vector3(), q = new Vector3();
+  for (const segment of segments) {
+    delta.subVectors(segment.b, segment.a);
+    const t = q.subVectors(hit, segment.a).dot(delta) / delta.lengthSq();
+    q.copy(segment.a).addScaledVector(delta, Math.min(1, Math.max(0, t)));
+    const d = q.distanceToSquared(hit);
+    if (d < min) { min = d; seed = segment; }
+  }
+  if (!seed || min > 1e-6) return [];
+  const used = new Set([seed]);
+  function walk(start: Vector3) {
+    const points: Vector3[] = [];
+    let remaining = length, last = hit, next = start;
+    while (remaining > 0) {
+      const step = next.distanceTo(last);
+      if (step > remaining) {
+        points.push(last.clone().lerp(next, remaining / step));
+        break;
+      }
+      if (step > 1e-7) points.push(next);
+      remaining -= step;
+      last = next;
+      const edge = segments.find(s => !used.has(s) &&
+        (s.a.distanceToSquared(last) < 1e-12 || s.b.distanceToSquared(last) < 1e-12));
+      if (!edge) break;
+      used.add(edge);
+      next = edge.a.distanceToSquared(last) < 1e-12 ? edge.b : edge.a;
+    }
+    return points;
+  }
+  return [...walk(seed.a).reverse(), hit, ...walk(seed.b)];
+}
+
+/** The section contains the insertion axis and crosses the rim, not its tangent. */
+export function sectionFrame(loop: Float32Array, hit: Vector3, axis: Vector3) {
+  const count = loop.length / 3;
+  const center = new Vector3(), p = new Vector3();
+  let index = 0, best = Infinity;
+  for (let i = 0; i < count; i++) {
+    p.fromArray(loop, i*3);
+    center.add(p);
+    const d = p.distanceToSquared(hit);
+    if (d < best) { index = i; best = d; }
+  }
+  center.divideScalar(count);
+  const at = (i: number) => new Vector3().fromArray(loop, ((i + count) % count) * 3);
+  const step = Math.max(1, Math.round(count / 40));
+  const radial = at(index).sub(center).projectOnPlane(axis);
+  const outward = at(index + step).sub(at(index - step)).cross(axis);
+  if (outward.lengthSq() < 1e-10 || best > 1) outward.copy(hit).sub(center).projectOnPlane(axis);
+  if (outward.lengthSq() < 1e-10) outward.copy(radial);
+  if (outward.dot(radial) < 0) outward.negate();
+  outward.normalize();
+  return { outward, normal: axis.clone().cross(outward).normalize() };
+}
+
+/** Snap only to a nearby change of slope, never to an unrelated surface. */
+export function snapShoulder(profile: Vector3[], hit: Vector3, tolerance: number) {
+  let best = hit, score = 0;
+  const left = new Vector3(), right = new Vector3();
+  // Sample an equal length on each side. Using whole triangle edges can
+  // incorrectly favour a flat point on a long triangle beside a sharp ledge.
+  const direction = (index: number, sign: number, target: Vector3) => {
+    let remaining = 0.1;
+    for (let k = index; k + sign >= 0 && k + sign < profile.length; k += sign) {
+      const start = profile[k], end = profile[k + sign];
+      const len = start.distanceTo(end);
+      if (len >= remaining) {
+        target.copy(start).lerp(end, remaining / len);
+        break;
+      }
+      target.copy(end);
+      remaining -= len;
+    }
+    return target.sub(profile[index]).normalize();
+  };
+  for (let i = 1; i < profile.length - 1; i++) {
+    const p = profile[i], distance = p.distanceTo(hit);
+    if (distance >= tolerance) continue;
+    direction(i, -1, left);
+    direction(i, 1, right);
+    const bend = 1 + left.dot(right);
+    if (bend < 0.06) continue;
+    const weight = bend * (1 - distance / tolerance);
+    if (weight > score) { score = weight; best = p; }
+  }
+  return best;
+}

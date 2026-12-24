@@ -1,0 +1,57 @@
+# Dependencies, generated WebAssembly, builds and test output
+node_modules/
+/frontend/dist/
+/frontend/src/wasm/
+*.tsbuildinfo
+target/
+coverage/
+/artifacts/
+*.log
+/web/
+
+# Local tools and secrets
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+*.pfx
+
+# Local case files, reports and screen recordings
+/scratch/
+/cases/
+/uploads/
+/docs/*.html
+/docs/video-vs-aier.*
+/docs/工作台视频对照与算法缺口.md
+/scripts/check-47-*.mjs
+*.[sS][tT][lL]
+*.[oO][bB][jJ]
+*.[pP][lL][yY]
+*.dcm
+*.dentcraft
+*.scanInfo
+*.zip
+
+# Only the generated reference models in fixtures are distributed.
+/fixtures/*
+!/fixtures/README.md
+!/fixtures/crown-16.obj
+!/fixtures/crown-16.ply
+!/fixtures/crown-16.stl
+!/fixtures/mouth-lower.ply
+!/fixtures/mouth-lower.stl
+!/fixtures/mouth-meta.json
+!/fixtures/mouth-upper.ply
+!/fixtures/mouth-upper.stl
+!/fixtures/prepared-arch.meta.json
+!/fixtures/prepared-arch.obj
+!/fixtures/prepared-arch.ply
+!/fixtures/prepared-arch.stl
+!/fixtures/prepared-tooth.obj
+!/fixtures/prepared-tooth.ply
+!/fixtures/prepared-tooth.stl

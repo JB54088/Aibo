@@ -1,0 +1,7 @@
+{"upper": {"teeth": 14, "prepared": 16, "triangles": 312096, "zMin": 20.000, "zMax": 33.150},
+  "lower": {"teeth": 14, "triangles": 235712, "zMin": -3.000, "zMax": 19.850},
+  "occlusalGapMm": 0.15,
+  "crown16OcclusalRefZ": 18.673,
+  "expectedTeeth": 28,
+  "mergedTriangles": 547808
+}
