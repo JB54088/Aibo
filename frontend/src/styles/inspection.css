@@ -77,8 +77,13 @@
 .view-preferences select { width:52%; min-width:0; border:1px solid var(--border); border-radius:5px; background:white; padding:4px; font:inherit; color:inherit }
 .view-preferences p { line-height:1.55; margin:7px 0; color:#667996 }
 .draw-section { position:absolute; inset:0; width:100%; height:100%; z-index:2; touch-action:none; cursor:crosshair }
-.probe-reading { position:absolute; z-index:2; background:white; box-shadow:0 2px 10px #27334e26; border:1px solid #d5dce9; border-radius:5px; padding:3px 7px; font-size:12px; font-weight:600; color:#263957; pointer-events:none; font-variant-numeric:tabular-nums }
-.probe-reading::after { content:""; position:absolute; width:25px; height:1px; background:#344c6e; left:-21px; bottom:-9px; transform:rotate(-40deg) }
+.probe-reading { position:absolute; z-index:2; transform:translateY(-50%); background:white; box-shadow:0 2px 10px #27334e26; border-radius:14px; padding:4px 10px; white-space:nowrap; font-size:12px; font-weight:600; color:#192638; pointer-events:none; font-variant-numeric:tabular-nums }
+.probe-reading::before { content:""; position:absolute; top:calc(50% - 1px); right:100%; width:47px; height:36px;
+  background:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='47' height='36'%3E%3Cpath d='M3 33L35 1H47' fill='none' stroke='%23192638'/%3E%3Ccircle cx='3' cy='33' r='2.5' fill='%23192638'/%3E%3C/svg%3E") }
+.probe-reading.to-left { transform:translate(-100%,-50%) }
+.probe-reading.to-left::before { right:auto; left:100%; transform:scaleX(-1) }
+.probe-reading.below::before { top:auto; bottom:calc(50% - 1px); transform:scaleY(-1) }
+.probe-reading.to-left.below::before { transform:scale(-1) }
 .inspect-body { padding:4px 6px }
 .scale-bar { height:14px; margin:6px 0 2px; background:linear-gradient(to right,#fc2e0c,#ffef00,#069407) }
 .demo-opening { flex:1; display:grid; place-content:center; justify-items:center; gap:12px; color:#526786; background:#f6f8fc }
@@ -150,7 +155,7 @@
   .step-field button { width:20px }
   .switch-row button { padding-inline:5px }
   .case-nav button { padding-inline:10px }
-  .studio .left-dock .views { display:grid; grid-template-columns:repeat(8,minmax(0,1fr)); gap:0 }
+  .studio .left-dock .views { display:grid; grid-template-columns:repeat(6,minmax(0,1fr)); gap:0 }
   .studio .left-dock .views button { min-width:0 }
   .studio .left-dock .views svg { width:17px }
   .studio .left-dock .layer { gap:3px; padding-inline:4px }

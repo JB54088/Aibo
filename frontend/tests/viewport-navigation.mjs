@@ -7,6 +7,9 @@ import { compileFunction } from 'node:vm';
 import ts from 'typescript';
 import * as THREE from 'three';
 import { MarginProbe } from '../src/viewer/MarginProbe.ts';
+import { makeChannel, throughPoint } from '../src/lib/channel.ts';
+import { ChannelHandle } from '../src/viewer/ChannelHandle.ts';
+import { visibleBounds } from '../src/viewer/standardView.ts';
 
 const frames = new Map();
 let frameId = 0, time = 0, renderer, rays = 0, profiles = 0;
@@ -205,10 +208,121 @@ function mount(options) {
   unmount();
 }
 {
-  const {direction,unmount}=mount({view:{id:4,animate:true}, showModel:true});
+  const file = new URL('../src/components/Workbench.tsx',import.meta.url);
+  const {outputText} = ts.transpileModule(readFileSync(file,'utf8'), {
+    fileName:'Workbench.tsx',
+    compilerOptions:{module:ts.ModuleKind.CommonJS,target:ts.ScriptTarget.ES2022,jsx:ts.JsxEmit.ReactJSX},
+  });
+  const workbench = {}, ids = [];
+  compileFunction(outputText,['require','exports'])(id=>id==='./Icon'?{}:require(id),workbench);
+  const buttons = workbench.Views({onView:id=>ids.push(id)}).props.children;
+  assert.deepEqual(buttons.map(b=>b.props['aria-label']),['正视图','后视图','顶视图','低视图','左视图','右视图']);
+  buttons.forEach(b=>b.props.onClick());
+  assert.deepEqual(ids,[0,1,2,3,4,5]);
+}
+{
+  const geometry=new THREE.BufferGeometry();
+  geometry.setAttribute('position',new THREE.Float32BufferAttribute([
+    -2,-1,0, 0,1,0, 2,-1,0, 10,0,1, 12,1,1, 11,0,2,
+  ],3));
+  geometry.setIndex([0,1,2,3,4,5]);
+  geometry.addGroup(0,3,0);
+  geometry.addGroup(3,3,1);
+  const layers=[new THREE.MeshBasicMaterial(),new THREE.MeshBasicMaterial()];
+  const scan=new THREE.Mesh(geometry,layers);
+  scan.position.set(1,2,3);
+  layers[1].visible=false;
+  assert.deepEqual(visibleBounds([scan]).getCenter(new THREE.Vector3()).toArray(),[1,2,3]);
+  layers[1].visible=true;
+  assert.equal(visibleBounds([scan]).max.x,13);
+  geometry.setIndex([0,1,2,3,3,3]);
+  assert.equal(visibleBounds([scan]).max.x,3,'masked faces must no longer contribute to the bounds');
+}
+const directions = [[0,-1,0],[0,1,0],[0,0,1],[0,0,-1],[-1,0,0],[1,0,0]];
+let presetDistance;
+for(const [id,expected] of directions.entries()) {
+  const crown=box(6);
+  for(let i=0;i<crown.positions.length;i+=3) crown.positions[i]+=4;
+  const {direction,api,unmount}=mount({view:{id,animate:true},showModel:true,alpha:{source0:0},crown,showCrown:true});
   for(let i=0;i<12;i++) frame();
-  const [x,y,z]=direction();
-  assert(Math.abs(x+1)<1e-8 && Math.hypot(y,z)<1e-8, 'left preset must reach the requested orientation');
+  assert(new THREE.Vector3(...direction()).distanceTo(new THREE.Vector3(...expected))<1e-8);
+  const [x,y]=api.modelScreenPoint([4,0,0]);
+  assert(Math.hypot(x-500,y-300)<1e-6,'hidden scan should not contribute to framing');
+  const camera=renderer.scene.children.find(obj=>obj.isCamera);
+  const distance=camera.position.distanceTo(new THREE.Vector3(4,0,0));
+  presetDistance ??= distance;
+  assert(Math.abs(distance-presetDistance)<1e-6,'presets should share a scale');
+  for(let i=0;i<crown.positions.length;i+=3) {
+    const [sx,sy]=api.modelScreenPoint(crown.positions.subarray(i,i+3));
+    assert(sx>1 && sx<999 && sy>1 && sy<599,'fit the entire visible model');
+  }
+  const anterior=api.modelScreenPoint([4,-2,0]);
+  if(id===2) assert(anterior[1]>300);
+  if(id===3) assert(anterior[1]<300);
+  if(id===4) assert(anterior[0]>500);
+  if(id===5) assert(anterior[0]<500);
+  unmount();
+}
+{
+  const samples=[];
+  const {send,api,direction,unmount}=mount({
+    crown:box(6),showCrown:true,sculptMode:true,deformBrush:true,sculptStrength:.35,
+    onSculptStart:()=>{},onSculpt:(_,delta)=>samples.push(delta),onSculptEnd:()=>samples.push('end'),
+  });
+  send('pointermove'); frame();
+  const cursor=api.sculptInfo().cursorPosition;
+  send('pointerdown',500,300,{buttons:1});
+  send('pointermove',526,305,{buttons:1}); frame();
+  assert.notDeepEqual(api.sculptInfo().cursorPosition,cursor);
+  assert(Math.abs(new THREE.Vector3(...samples[0]).dot(new THREE.Vector3(...direction())))<1e-7);
+  send('pointercancel');
+  assert.equal(samples.at(-1),'end');
+  assert(!api.sculptInfo().cursorVisible);
+  unmount();
+}
+for(const side of [-1,1]) {
+  const crown = box(6);
+  const preview=makeChannel(crown.bounds,side,null,[0,0],.75,4);
+  const tilts=[],hits=[];
+  const {send,api,direction,unmount}=mount({
+    view:{id:side<0?3:2},workingSide:side,crown,showCrown:true,channelPreview:preview,
+    onChannelPick:p=>hits.push(p),onChannelTilt:p=>tilts.push(p),
+  });
+  const before=direction();
+  let handle;
+  renderer.scene.traverse(obj=>{if(obj instanceof ChannelHandle) handle=obj});
+  const initialColor=handle.children[0].material.color.getHex();
+  send('pointerdown',500,300,{buttons:1});
+  assert.notEqual(handle.children[0].material.color.getHex(),initialColor);
+  send('pointermove',533,321,{buttons:1});
+  assert(Math.hypot(...tilts[0])>0);
+  send('pointercancel');
+  assert.deepEqual(tilts.at(-1),[0,0]);
+  send('pointerdown',500,300,{buttons:1});
+  send('pointermove',526,318,{buttons:1});
+  window.dispatchEvent(Object.assign(new KeyboardEvent('keydown'),{key:'Escape'}));
+  send('pointerup',526,318);
+  assert.deepEqual(tilts.at(-1),[0,0],'Escape rolls back the preview');
+  send('pointerdown',500,300,{buttons:1});
+  send('pointermove',530,318,{buttons:1});
+  send('pointerup',530,318);
+  assert.deepEqual(direction(),before,'tilting cannot rotate the camera');
+  assert.equal(handle.children[0].material.color.getHex(),initialColor);
+  assert.equal(hits.length,0);
+  const tilted=makeChannel(crown.bounds,side,null,tilts.at(-1),.75,4);
+  handle.updatePreview(tilted);
+  const axis=new THREE.Vector3(...tilted.axis);
+  assert(axis.z*side>0);
+  assert(axis.clone().add(new THREE.Vector3(...tilted.cut.dir)).length()<1e-9);
+  const tip=handle.children[1].getWorldPosition(new THREE.Vector3());
+  assert(tip.distanceTo(axis.clone().multiplyScalar(2))<1e-6);
+  const p=api.modelScreenPoint([-2,1,side]);
+  send('pointerdown',...p,{buttons:1}); send('pointerup',...p);
+  assert.equal(hits.length,1);
+  const moved=makeChannel(crown.bounds,side,throughPoint(tilted,hits[0]),tilted.tilt,.75,12);
+  const line=new THREE.Ray(new THREE.Vector3(...moved.cut.origin),new THREE.Vector3(...moved.cut.dir));
+  assert(line.distanceToPoint(new THREE.Vector3(...hits[0]))<1e-6,'tilted axis must pass through the picked surface');
+  assert.deepEqual(tilted.cut,makeChannel(crown.bounds,side,null,tilted.tilt,.75,10).cut);
   unmount();
 }
 for (const picking of [false,true]) {
@@ -224,4 +338,4 @@ for (const picking of [false,true]) {
   assert(Math.hypot(x-u,y-v)<.01,picking?'double-click must respect seed mode':'double-click should center the hit');
   unmount();
 }
-console.log('PASS viewport navigation, hover batching, idle drawing, strokes, margin drag, local picking and focus');
+console.log('PASS six views, scan masks, hover, idle drawing, strokes, local pull, channel tilt/cancel, margin drag and focus');

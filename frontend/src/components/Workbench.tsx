@@ -156,9 +156,9 @@ export function ToolPanel({
           {heading(groups[group].name, actions)}
           {folded !== groups[group].name && <>
             {(trim ? groups[0].sections[0][1] : groups[1].sections[1][1].slice(0, 3)).map(editRow)}
-            {!trim && !direct && editRow('anatomy')}
-            {!trim && <details className="extra-edit" open={tool === 'shape' || tool === 'transform' || undefined}>
+            {!trim && <details className="extra-edit" open={tool === 'anatomy' || tool === 'shape' || tool === 'transform' || undefined}>
               <summary>高级调整</summary>
+              {!direct && editRow('anatomy')}
               {!direct && editRow('shape')}{editRow('transform')}
             </details>}
           </>}
@@ -296,31 +296,17 @@ export function Layer({
     </div>
   );
 }
-export const views = ['正面', '背面', '上方', '下方', '左侧', '右侧', '聚焦', '复位'];
+export const views = ['正视图', '后视图', '顶视图', '低视图', '左视图', '右视图'];
 export function Views({ onView }: { onView: (n: number) => void }) {
   return (
     <div className="views">
       {views.map((v, i) => (
         <button key={v} title={v} aria-label={v} onClick={() => onView(i)}>
-          {i < 6 ? (
-            <svg
-              width="21"
-              height="19"
-              viewBox="0 0 26 22"
-              aria-hidden="true"
-              style={{ transform: 'rotate(' + [0, 180, 0, 180, 90, -90][i] + 'deg)' }}
-            >
-              <path
-                fill="none"
-                stroke="currentColor"
-                strokeWidth="3.4"
-                strokeLinecap="round"
-                d={i === 2 || i === 3 ? 'M4 5C4 22 22 22 22 5' : 'M3 12Q13 18 23 12M4 7Q13 12 22 7'}
-              />
-            </svg>
-          ) : (
-            <Icon name={i === 6 ? 'target' : 'reset'} size={17} />
-          )}
+          <svg width="21" height="19" viewBox="0 0 26 22" aria-hidden="true"
+            style={{ transform: 'rotate(' + [0, 180, 0, 180, 90, -90][i] + 'deg)' }}>
+            <path fill="none" stroke="currentColor" strokeWidth="3.4" strokeLinecap="round"
+              d={i === 2 || i === 3 ? 'M4 5C4 22 22 22 22 5' : 'M3 12Q13 18 23 12M4 7Q13 12 22 7'} />
+          </svg>
         </button>
       ))}
     </div>

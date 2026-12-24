@@ -2,6 +2,7 @@
 // Run after npm run build in frontend. Requires Node 22.18 or later.
 import assert from 'node:assert/strict';
 import { call } from './worker-harness.mjs';
+import { makeChannel } from '../frontend/src/lib/channel.ts';
 import { marginHandles, moveMargin } from '../frontend/src/lib/margin.ts';
 import { defaults, fields, validate, calculationKey } from '../frontend/src/lib/prescription.ts';
 import { occlusionMap } from '../frontend/src/lib/occlusion.ts';
@@ -200,6 +201,18 @@ for (const kind of ['bulge','stretch','taper']) {
   assert.deepEqual(await exportStl(), initial);
   console.log('PASS deformation/export/undo', kind);
 }
+const inclined = makeChannel([...lo,...hi], sign, null, [0.14,-0.09], 0.75, 10);
+const angled = await call('crown_screw_channel', inclined.cut);
+assert(angled.closed && angled.canUndo && angled.triangleCount !== design.crownTriangleCount);
+const tiltedExport = await exportStl();
+await call('crown_undo');
+assert.deepEqual(await exportStl(), initial);
+const straight = makeChannel([...lo,...hi], sign, null, [0,0], 0.75, 10);
+await call('crown_screw_channel', straight.cut);
+assert.notDeepEqual(await exportStl(), tiltedExport, 'the channel direction must affect the cut');
+await call('crown_undo');
+assert.deepEqual(await exportStl(), initial);
+console.log('PASS tilted channel, straight comparison and exact undo');
 const drilled = await call('crown_screw_channel', {
   origin:[origin[0],origin[1],sign>0 ? hi[2]+1 : lo[2]-1], dir:[0,0,-sign], radius:1,
 });

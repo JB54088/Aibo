@@ -131,9 +131,9 @@ export class DentalCameraControls {
   }
 
   /** 直接操作始终从屏幕上的当前姿态接管。 */
-  transitionTo(direction: Vector3, distance: number, target = this.target) {
+  transitionTo(direction: Vector3, distance: number, target = this.target, poleUp = localUp) {
     if (!direction.lengthSq()) return;
-    const up = direction.x === 0 && direction.y === 0 ? localUp : jawAxis;
+    const up = direction.x === 0 && direction.y === 0 ? poleUp : jawAxis;
     const to = new Quaternion().setFromRotationMatrix(new Matrix4().lookAt(direction, new Vector3(), up));
     this.transitionPose(target, distance, to);
   }
@@ -166,11 +166,11 @@ export class DentalCameraControls {
     }
   }
 
-  /** 仅在明确切换标准视图时定向，极点使用 +Y 消除上方向歧义。 */
-  aim() {
+  /** 仅在明确切换标准视图时定向，极点显式指定上方向。 */
+  aim(poleUp = localUp) {
     const cam = this.camera;
     const back = cam.position.clone().sub(this.target);
-    if (back.x === 0 && back.y === 0) cam.up.set(0, 1, 0);
+    if (back.x === 0 && back.y === 0) cam.up.copy(poleUp);
     else cam.up.copy(jawAxis);
     cam.lookAt(this.target);
     this.place(back.length());

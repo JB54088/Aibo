@@ -3,6 +3,10 @@ import * as THREE from 'three';
 import { MarginProbe, type MarginScene } from '../viewer/MarginProbe';
 import { DentalCameraControls } from '../viewer/DentalCameraControls';
 import { SurfacePicker } from '../viewer/SurfacePicker';
+import { standardDirections, standardDistance, visibleBounds } from '../viewer/standardView';
+import { ChannelHandle } from '../viewer/ChannelHandle';
+import { BrushPreview } from '../viewer/BrushPreview';
+import type { ChannelPreview, Point3, Tilt } from '../lib/channel';
 import { cachedSurface, prepareSurface } from '../lib/marginSection';
 import { TransformControls } from 'three/examples/jsm/controls/TransformControls.js';
 import type { AxisAnalyzeResult, CrownPlacementData, MeshBuffers, OpenStlResult } from '../workers/worker';
@@ -20,7 +24,7 @@ interface ViewportProps {
   colorArch: boolean;
   opposingSource: number;
   axisVector: number[] | null;
-  channelPreview: { x: number; y: number; bottom: number; top: number; radius: number } | null;
+  channelPreview: ChannelPreview | null;
   selectedPart?: number;
   workingSide: number;
   tooth: number;
@@ -58,6 +62,8 @@ interface ViewportProps {
   transformEnabled: boolean;
   /** 任务 6：牙冠局部雕刻笔刷——开启时在牙冠表面按住左键拖动即形变表面 */
   brushStamp: boolean;
+  deformBrush: boolean;
+  sculptStrength: number;
   sculptMode: boolean;
   sculptRadius: number;
   /** 任务 9：选中目标牙的叠加网格（数据修整对象，贴合主模型显示编辑结果） */
@@ -72,7 +78,8 @@ interface ViewportProps {
   /** 任务 9：模型编辑笔刷模式（点击目标牙表面触发 onReconBrush） */
   reconBrushMode?: boolean;
   onReconBrush?: (point: [number, number, number]) => void;
-  onChannelPick?: (p: [number, number]) => void;
+  onChannelPick?: (p: Point3) => void;
+  onChannelTilt?: (tilt: Tilt) => void;
   onPickSeed?: (point: [number, number, number]) => void;
   onMoveHandle: (pointIndex: number, point: [number, number, number]) => void;
   onTransformChange: (t: CrownTransform) => void;
@@ -86,6 +93,7 @@ interface Live extends MarginScene {
   invalidate?: () => void;
   preparing: number;
   onPrepared?: () => void;
+  refreshHover?: () => void;
   readings: ViewportProps['readings'];
   marginView: boolean;
   marginPending: boolean;
@@ -103,14 +111,17 @@ interface Live extends MarginScene {
   /** 任务 9：选中目标牙的叠加网格对象 */
   focusObj: THREE.Mesh | null;
   /** 雕刻笔刷光标 */
-  brush: THREE.Mesh | null;
+  brush: BrushPreview | null;
+  deformBrush: boolean;
   modelRadius: number;
   onMarginEnd: (cancelled: boolean) => void;
   brushStamp: boolean;
   sculptMode: boolean;
   sculptRadius: number;
   showModel: boolean;
-  onChannelPick?: (p: [number, number]) => void;
+  channel?: ChannelHandle;
+  onChannelPick?: ViewportProps['onChannelPick'];
+  onChannelTilt?: ViewportProps['onChannelTilt'];
   onPickSeed?: ViewportProps['onPickSeed'];
   onMoveHandle: (pointIndex: number, point: [number, number, number]) => void;
   onTransformChange: (t: CrownTransform) => void;
@@ -158,6 +169,7 @@ export default function Viewport({
   axisVector,
   channelPreview,
   onChannelPick,
+  onChannelTilt,
   selectedPart,
   workingSide,
   tooth,
@@ -189,6 +201,8 @@ export default function Viewport({
   transformMode,
   transformEnabled,
   brushStamp,
+  deformBrush = false,
+  sculptStrength = 0.6,
   sculptMode,
   sculptRadius,
   focus = null,
@@ -223,6 +237,7 @@ export default function Viewport({
     crownPivot: null,
     focusObj: null,
     brush: null,
+    deformBrush: false,
     modelRadius: 1,
     handles: [],
     marginPoints: null,
@@ -276,23 +291,27 @@ export default function Viewport({
       live.controls.rotationSpeed = rotationSpeed;
       live.controls.zoomSpeed = zoomSpeed;
     }
-    if (live.readings !== readings && readingRef.current) readingRef.current.hidden = true;
+    const changed = live.readings !== readings;
+    if (changed && readingRef.current) readingRef.current.hidden = true;
     live.readings = readings;
     if (!marginEditMode || !marginPoints) probeRef.current?.hide();
     live.onMarginEnd = onMarginEnd;
     live.onPickSeed = onPickSeed;
     live.onChannelPick = onChannelPick;
+    live.onChannelTilt = onChannelTilt;
     live.onMoveHandle = onMoveHandle;
     live.onTransformChange = onTransformChange;
     live.onSculpt = onSculpt;
     live.onSculptStart = onSculptStart;
     live.onSculptEnd = onSculptEnd;
     live.brushStamp = brushStamp;
+    live.deformBrush = deformBrush;
     live.sculptMode = sculptMode;
     live.sculptRadius = sculptRadius;
     live.showModel = showModel;
     live.reconBrushMode = reconBrushMode;
     live.onReconBrush = onReconBrush ?? (() => {});
+    if (changed && readings) live.refreshHover?.();
   });
 
   // 初始化场景（只做一次）
@@ -336,19 +355,12 @@ export default function Viewport({
 
     const content = new THREE.Group();
     scene.add(content);
+    const channel = new ChannelHandle();
+    live.channel = channel;
+    content.add(channel);
 
-    // 任务 6：雕刻笔刷光标（贴合牙冠表面的圆环）
-    const brush = new THREE.Mesh(
-      new THREE.TorusGeometry(1, 0.055, 8, 56),
-      new THREE.MeshBasicMaterial({
-        color: 0x7dd3fc,
-        transparent: true,
-        opacity: 0.95,
-        depthTest: false,
-      }),
-    );
+    const brush = new BrushPreview();
     brush.visible = false;
-    brush.renderOrder = 30;
     content.add(brush);
 
     // 任务 5：牙冠变换手柄（移动 / 旋转 / 缩放），挂到当前就位枢轴组上
@@ -467,7 +479,7 @@ export default function Viewport({
     } = { current: null };
     const clickRef: { current: { x: number; y: number } | null } = { current: null };
     const sculptRef: {
-      current: { last: [number, number, number]; plane: THREE.Plane } | null;
+      current: { last: Point3; plane: THREE.Plane; pointerId: number } | null;
     } = { current: null };
     const camDir = new THREE.Vector3();
 
@@ -483,8 +495,9 @@ export default function Viewport({
       const p = hit.point.clone().sub(st.content.position);
       b.position.copy(p);
       b.scale.setScalar(Math.max(st.sculptRadius, 0.05));
-      const n = hit.face
-        ? hit.face.normal.clone().transformDirection(hit.object.matrixWorld).normalize()
+      const normal = hit.normal ?? hit.face?.normal;
+      const n = normal
+        ? normal.clone().transformDirection(hit.object.matrixWorld)
         : new THREE.Vector3(0, 0, 1);
       if (n.lengthSq() < 1e-8) n.set(0, 0, 1);
       b.quaternion.setFromUnitVectors(new THREE.Vector3(0, 0, 1), n);
@@ -504,6 +517,7 @@ export default function Viewport({
       pendingHover = true;
       invalidate();
     };
+    live.refreshHover = queueHover;
     controls.onNavigationChange = moving => {
       if (moving) hideHover();
       else queueHover();
@@ -544,8 +558,11 @@ export default function Viewport({
       if (!Number.isFinite(mm)) return;
       const box = host.getBoundingClientRect();
       label.textContent = mm.toFixed(2) + ' mm';
-      label.style.left = Math.min(box.width - 90, event.clientX - box.left + 18) + 'px';
-      label.style.top = Math.max(4, event.clientY - box.top - 39) + 'px';
+      const x = event.clientX - box.left, y = event.clientY - box.top;
+      const left = x > box.width - 145, below = y < 58;
+      label.className = 'probe-reading' + (left ? ' to-left' : '') + (below ? ' below' : '');
+      label.style.left = x + (left ? -44 : 44) + 'px';
+      label.style.top = y + (below ? 32 : -32) + 'px';
       label.hidden = false;
     }
 
@@ -559,6 +576,17 @@ export default function Viewport({
       clickRef.current = null;
       // Alt + 左键允许在牙冠、边缘线控制点或变换手柄上直接翻转视图。
       if (!e.isPrimary || e.button !== 0 || e.altKey || e.ctrlKey || e.metaKey || e.shiftKey) return;
+      if (st.onChannelTilt && channel.visible) {
+        raycaster.setFromCamera(toNdc(e, renderer), camera);
+        if (channel.begin(e.pointerId, raycaster, camera)) {
+          e.preventDefault();
+          e.stopPropagation();
+          controls.enabled = false;
+          renderer.domElement.setPointerCapture(e.pointerId);
+          invalidate();
+          return;
+        }
+      }
       // 任务 9：模型编辑笔刷——只记录点击，抬起时命中选择牙表面施加笔刷
       if (st.reconBrushMode) {
         clickRef.current = { x: e.clientX, y: e.clientY };
@@ -573,9 +601,10 @@ export default function Viewport({
         const p = hit.point.clone().sub(st.content.position);
         const normal = st.camera.getWorldDirection(camDir).clone().negate();
         const plane = new THREE.Plane().setFromNormalAndCoplanarPoint(normal, hit.point);
-        sculptRef.current = { last: [p.x, p.y, p.z], plane };
+        sculptRef.current = { last: [p.x, p.y, p.z], plane, pointerId: e.pointerId };
         e.preventDefault();
         e.stopPropagation();
+        renderer.domElement.setPointerCapture(e.pointerId);
         st.controls.enabled = false;
         st.onSculptStart();
         if (st.brushStamp) st.onSculpt([p.x, p.y, p.z], [0, 0, 0]);
@@ -614,12 +643,23 @@ export default function Viewport({
       const click = clickRef.current;
       if (click && Math.hypot(e.clientX - click.x, e.clientY - click.y) > 4) clickRef.current = null;
       if (!st.meshObj || !st.camera || !st.renderer || !st.content) return;
+      if (channel.pointerId !== undefined) {
+        if (e.pointerId !== channel.pointerId) return;
+        raycaster.setFromCamera(toNdc(e, renderer), camera);
+        const tilt = channel.move(raycaster);
+        if (tilt) st.onChannelTilt?.(tilt);
+        e.preventDefault();
+        return;
+      }
       const sculpt = sculptRef.current;
       if (sculpt) {
+        if (e.pointerId !== sculpt.pointerId) return;
         raycaster.setFromCamera(toNdc(e, st.renderer), st.camera);
         let next: THREE.Vector3 | null = null;
         let hit: THREE.Intersection | null = null;
-        if (st.crownObj && st.crownObj.visible) {
+        // A local pull stays at the depth where it began. Crossing a cusp
+        // must not introduce a sudden jump along the viewing direction.
+        if (!st.deformBrush && st.crownObj?.visible) {
           hit = picker.pick(st.crownObj, raycaster);
           if (hit) next = hit.point.clone().sub(st.content.position);
         }
@@ -647,7 +687,8 @@ export default function Viewport({
             );
           sculpt.last = [next.x, next.y, next.z];
         }
-        if (hit) updateBrush(hit);
+        if (st.deformBrush) brush.position.copy(next);
+        else updateBrush(hit);
         invalidate();
         e.preventDefault();
         return;
@@ -666,19 +707,35 @@ export default function Viewport({
       invalidate();
     };
 
+    const finishChannel = (cancel: boolean) => {
+      const id = channel.pointerId;
+      if (id === undefined) return;
+      const initial = channel.finish();
+      if (cancel && initial) live.onChannelTilt?.(initial.tilt);
+      controls.enabled = true;
+      if (renderer.domElement.hasPointerCapture(id)) renderer.domElement.releasePointerCapture(id);
+      invalidate();
+    };
+
     const onPointerUp = (e: PointerEvent) => {
       if (!e.isPrimary) return;
       const st = liveRef.current;
+      if (channel.pointerId !== undefined) {
+        if (channel.pointerId === e.pointerId) finishChannel(e.type === 'pointercancel');
+        return;
+      }
       if (e.type === 'pointercancel') {
         clickRef.current = null;
         lastPointer = null;
         pendingHover = false;
       } else if (e.target === renderer.domElement && e.pointerType !== 'touch') lastPointer = e;
       if (sculptRef.current) {
+        if (e.pointerId !== sculptRef.current.pointerId) return;
         sculptRef.current = null;
+        if (renderer.domElement.hasPointerCapture(e.pointerId)) renderer.domElement.releasePointerCapture(e.pointerId);
         if (st.controls) st.controls.enabled = true;
         st.onSculptEnd();
-        if (e.type === 'pointercancel' || e.pointerType === 'touch') hideHover();
+        if (e.type === 'pointercancel' || e.pointerType === 'touch' || !lastPointer) hideHover();
         else queueHover();
         return;
       }
@@ -705,9 +762,9 @@ export default function Viewport({
       raycaster.setFromCamera(toNdc(e, st.renderer), st.camera);
       if (st.onChannelPick && st.crownObj?.visible) {
         const hit = picker.pick(st.crownObj, raycaster);
-        if (hit) {
+        if (hit && !(st.meshObj.visible && picker.blocked(st.meshObj, raycaster, hit.distance - 0.02))) {
           const p = hit.point.clone().sub(st.content.position);
-          st.onChannelPick([p.x, p.y]);
+          st.onChannelPick([p.x, p.y, p.z]);
         }
         return;
       }
@@ -740,10 +797,20 @@ export default function Viewport({
       if (closest) controls.focusAt(closest.point);
     };
 
-    const cancelMarginDrag = (event: Event) => {
+    const cancelDrag = (event: Event) => {
+      if (event instanceof KeyboardEvent && event.key !== 'Escape') return;
+      if (event.type === 'lostpointercapture' && event instanceof PointerEvent &&
+          sculptRef.current?.pointerId === event.pointerId) {
+        sculptRef.current = null;
+        controls.enabled = true;
+        live.onSculptEnd();
+        hideHover();
+      }
+      if (channel.pointerId !== undefined && (!(event instanceof PointerEvent) || event.pointerId === channel.pointerId)) {
+        finishChannel(true);
+      }
       const drag = dragRef.current;
       if (!drag || (event instanceof PointerEvent && event.pointerId !== drag.pointerId)) return;
-      if (event instanceof KeyboardEvent && event.key !== 'Escape') return;
       dragRef.current = null;
       pendingDrag = null;
       hideHover();
@@ -766,7 +833,7 @@ export default function Viewport({
       clickRef.current = null;
       onPointerLeave();
       controls.stopNavigation();
-      cancelMarginDrag(event);
+      cancelDrag(event);
       if (sculptRef.current) {
         sculptRef.current = null;
         controls.enabled = true;
@@ -783,8 +850,8 @@ export default function Viewport({
     window.addEventListener('pointerup', onPointerUp);
     window.addEventListener('pointercancel', onPointerUp);
     window.addEventListener('blur', onBlur);
-    window.addEventListener('keydown', cancelMarginDrag);
-    renderer.domElement.addEventListener('lostpointercapture', cancelMarginDrag);
+    window.addEventListener('keydown', cancelDrag);
+    renderer.domElement.addEventListener('lostpointercapture', cancelDrag);
 
     (window as unknown as Record<string, unknown>).__aierViewport = {
       visibility: () => {
@@ -996,10 +1063,11 @@ export default function Viewport({
       window.removeEventListener('pointerup', onPointerUp);
       window.removeEventListener('pointercancel', onPointerUp);
       window.removeEventListener('blur', onBlur);
-      window.removeEventListener('keydown', cancelMarginDrag);
-      renderer.domElement.removeEventListener('lostpointercapture', cancelMarginDrag);
+      window.removeEventListener('keydown', cancelDrag);
+      renderer.domElement.removeEventListener('lostpointercapture', cancelDrag);
       delete (window as unknown as Record<string, unknown>).__aierViewport;
-      live.invalidate = live.onPrepared = undefined;
+      live.invalidate = live.onPrepared = live.refreshHover = undefined;
+      live.channel = undefined;
       renderer.domElement.removeEventListener('webglcontextrestored', invalidate);
       transformControls.removeEventListener('change', invalidate);
       if (frame !== null) cancelAnimationFrame(frame);
@@ -1201,6 +1269,23 @@ export default function Viewport({
     const live = liveRef.current;
     const content = live.content;
     if (!content) return;
+    // A stroke normally only changes positions and normals. Preserve GPU
+    // buffers, material, and the transform hierarchy until topology changes.
+    const existing = crownRef.current?.geometry;
+    const pivot = new THREE.Vector3(...(crownPivot ?? [0, 0, 0]));
+    if (existing && crown && live.crownPivot?.equals(pivot) &&
+        existing.index?.array === crown.indices &&
+        existing.attributes.position.array.length === crown.positions.length &&
+        existing.attributes.normal.array.length === crown.normals.length) {
+      const position = existing.getAttribute('position') as THREE.BufferAttribute;
+      const normal = existing.getAttribute('normal') as THREE.BufferAttribute;
+      position.array = crown.positions;
+      normal.array = crown.normals;
+      position.needsUpdate = normal.needsUpdate = true;
+      existing.boundingBox = null;
+      existing.computeBoundingSphere();
+      return;
+    }
     if (crownRootRef.current) {
       content.remove(crownRootRef.current);
       disposeObject(crownRootRef.current);
@@ -1219,16 +1304,15 @@ export default function Viewport({
       opacity: crownXray ? 0.42 : 1,
       depthWrite: !crownXray,
     });
+    live.brush?.bind(material);
     const object = makeMeshObject(crown, material);
     object.renderOrder = crownXray ? 3 : 1;
     object.visible = showCrown;
 
-    const p = crownPivot ?? [0, 0, 0];
-    const pivotVec = new THREE.Vector3(p[0], p[1], p[2]);
     const outer = new THREE.Group();
-    outer.position.copy(pivotVec);
+    outer.position.copy(pivot);
     const offset = new THREE.Group();
-    offset.position.copy(pivotVec).negate();
+    offset.position.copy(pivot).negate();
     offset.add(object);
     outer.add(offset);
     content.add(outer);
@@ -1236,7 +1320,7 @@ export default function Viewport({
     crownRootRef.current = outer;
     crownRef.current = object;
     live.crownOuter = outer;
-    live.crownPivot = pivotVec;
+    live.crownPivot = pivot;
     live.crownObj = object;
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [crown, crownPivot]);
@@ -1385,8 +1469,9 @@ export default function Viewport({
     const brush = live.brush;
     if (!brush) return;
     brush.scale.setScalar(Math.max(sculptRadius, 0.05));
+    brush.settings(deformBrush, sculptStrength);
     if (!sculptMode || !crown || !showCrown) brush.visible = false;
-  }, [sculptMode, sculptRadius, crown, showCrown]);
+  }, [sculptMode, sculptRadius, sculptStrength, deformBrush, crown, showCrown]);
 
   // 任务 9：选中目标牙叠加网格（数据修整对象；稍微偏移深度避免与原网格 z-fighting）
   useEffect(() => {
@@ -1599,20 +1684,7 @@ export default function Viewport({
   }, [mesh, opposingSource, colorArch, marginView, sampleArch]);
 
   useEffect(() => {
-    const content = liveRef.current.content;
-    if (!content || !showCrown || !channelPreview) return;
-    const { x, y, bottom, top, radius } = channelPreview;
-    const channel = new THREE.Mesh(
-      new THREE.CylinderGeometry(radius, radius, top - bottom, 48),
-      new THREE.MeshStandardMaterial({ color: 0xffc520, roughness: 0.44 }),
-    );
-    channel.rotation.x = Math.PI / 2;
-    channel.position.set(x, y, (top + bottom) / 2);
-    content.add(channel);
-    return () => {
-      content.remove(channel);
-      disposeObject(channel);
-    };
+    liveRef.current.channel?.updatePreview(showCrown ? channelPreview : null);
   }, [channelPreview, showCrown]);
 
   useEffect(() => {
@@ -1684,14 +1756,7 @@ export default function Viewport({
       controls.frameCrown(crownRef.current, tooth, workingSide, crownPlacement);
       return;
     }
-    const dirs = [
-      [0, -1, 0],
-      [0, 1, 0],
-      [0, 0, 1],
-      [0, 0, -1],
-      [-1, 0, 0],
-      [1, 0, 0],
-    ];
+    const poleUp = id === 3 ? new THREE.Vector3(0, -1, 0) : undefined;
     let dir = camera.position.clone().sub(controls.target).normalize();
     let distance = camera.position.distanceTo(controls.target);
     const center = controls.target.clone();
@@ -1728,8 +1793,21 @@ export default function Viewport({
       dir = multi
         ? new THREE.Vector3(0, -0.08, workingSide).normalize()
         : new THREE.Vector3(0, -0.78, 0.68).normalize();
-    } else if (id < 6) {
-      dir = new THREE.Vector3(...dirs[id]);
+    } else if (standardDirections[id]) {
+      dir = new THREE.Vector3(...standardDirections[id]);
+      const box = visibleBounds([meshObj, focusRef.current, crownRef.current, innerRef.current]);
+      if (channelPreview && showCrown) {
+        const { axis, center: pivot, height, radius } = channelPreview;
+        const half = new THREE.Vector3(...axis).multiplyScalar(height / 2);
+        const shaft = new THREE.Box3().setFromPoints([
+          new THREE.Vector3(...pivot).add(half), new THREE.Vector3(...pivot).sub(half),
+        ]);
+        box.union(shaft.expandByScalar(radius));
+      }
+      if (!box.isEmpty()) {
+        box.getCenter(center);
+        distance = standardDistance(box, camera);
+      }
     } else {
       const target =
         (id === 6 && ((crownRef.current?.visible ? crownRef.current : null) ?? focusRef.current)) ||
@@ -1744,14 +1822,14 @@ export default function Viewport({
     }
     if (view.animate) {
       if (id === 6) controls.focusAt(center, distance);
-      else controls.transitionTo(dir, distance, center);
+      else controls.transitionTo(dir, distance, center, poleUp);
       return;
     }
     controls.target.copy(center);
     if (id === 6) controls.place(distance);
     else {
       camera.position.copy(controls.target).addScaledVector(dir, distance);
-      controls.aim();
+      controls.aim(poleUp);
     }
   }, [view, mesh, workingSide]);
 

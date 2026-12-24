@@ -2,6 +2,7 @@ import { patchColors, readReference, scanColors, type CaseReference } from './li
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { MarginStroke, marginHandles, moveMarginAt, rememberMargin, restoreMargin, type MarginHistory } from './lib/margin';
 import { CoreClient } from './services/coreClient';
+import { makeChannel, throughPoint, type Tilt } from './lib/channel';
 import type {
   AppendResult,
   AxisAnalyzeResult,
@@ -248,7 +249,6 @@ export default function App() {
   const [sampleActive, setSampleActive] = useState(false);
   const [patchFaces, setPatchFaces] = useState<Uint32Array>();
   const [inspectBoth, setInspectBoth] = useState(false);
-  const beforeChannel = useRef<Record<string, number> | null>(null);
   const beforeInspect = useRef<Record<string, number>>({});
   const [example, setExample] = useState(!!demoStage);
   const [draftMode, setDraftMode] = useState<ImportMode>('prep');
@@ -364,8 +364,14 @@ export default function App() {
   // 局部雕刻（笔刷形变）
   const [crownBrush, setCrownBrush] = useState(1);
   const [sculptMode, setSculptMode] = useState(false);
-  const [sculptRadius, setSculptRadius] = useState(1.6);
-  const [sculptStrength, setSculptStrength] = useState(0.6);
+  const [brushSettings, setBrushSettings] = useState(() =>
+    Array.from({length: 5}, () => ({radius: 1.6, strength: 0.6})));
+  const brushIndex = importMode === 'crown' ? (brushKind === 'drag' ? 0 : 3) : crownBrush;
+  const {radius: sculptRadius, strength: sculptStrength} = brushSettings[brushIndex];
+  const updateBrush = (change: Partial<typeof brushSettings[number]>) =>
+    setBrushSettings(all => all.map((b, i) => i === brushIndex ? {...b, ...change} : b));
+  const setSculptRadius = (radius: number) => updateBrush({radius});
+  const setSculptStrength = (strength: number) => updateBrush({strength});
   const [sculptStatus, setSculptStatus] = useState<string | null>(null);
   const [sculptSteps, setSculptSteps] = useState(0);
   const [sculptBusy, setSculptBusy] = useState(false);
@@ -424,7 +430,12 @@ export default function App() {
   const [deformRadius, setDeformRadius] = useState(4.0);
   const [deformAmount, setDeformAmount] = useState(0.2);
   const [channelCenter, setChannelCenter] = useState<[number, number] | null>(null);
-  const [channelRadius, setChannelRadius] = useState(1.0);
+  const [channelTilt, setChannelTilt] = useState<Tilt>([0, 0]);
+  const [channelRadius, setChannelRadius] = useState(0.75);
+  const resetChannel = () => {
+    setChannelCenter(null);
+    setChannelTilt([0, 0]);
+  };
   const [crownOverride, setCrownOverride] = useState<CrownOverride | null>(null);
   const [contactSide,setContactSide]=useState<'mesial'|'distal'>('mesial');
   const [featureIndex,setFeatureIndex]=useState(0);
@@ -762,7 +773,7 @@ export default function App() {
     deformKind: 'bulge',
     deformRadius: 4.0,
     deformAmount: 0.2,
-    channelRadius: 1.0,
+    channelRadius: 0.75,
     crownOverride: null,
     crownEditBusy: false,
     crownEditStatus: null,
@@ -1083,8 +1094,8 @@ export default function App() {
     setDeformKind('bulge');
     setDeformRadius(4.0);
     setDeformAmount(0.2);
-    setChannelRadius(1.0);
-    setChannelCenter(null);
+    setChannelRadius(0.75);
+    resetChannel();
     setCrownOverride(null);
     setCrownEditBusy(false);
     setCrownEditStatus(null);
@@ -2038,33 +2049,21 @@ export default function App() {
     }
   };
 
-  const channelPreview = useMemo(() => {
-    if (tool !== 'channel' || !crownBuffers) return null;
-    const b = boundsOf(crownBuffers.positions);
-    const [x, y] = channelCenter ?? [(b[0] + b[3]) / 2, (b[1] + b[4]) / 2];
-    const mid = (b[2]+b[5])/2;
-    return { x, y, bottom: mid-channelHeight/2, top: mid+channelHeight/2, radius: channelRadius };
-  }, [tool, crownBuffers, channelCenter, channelRadius, channelHeight]);
+  const channelBounds = useMemo(() => tool === 'channel' && crownBuffers
+    ? boundsOf(crownBuffers.positions) : null, [tool, crownBuffers]);
+  const channelPreview = useMemo(() => channelBounds && makeChannel(channelBounds, workingSide,
+    channelCenter, channelTilt, channelRadius, channelHeight),
+    [channelBounds, workingSide, channelCenter, channelTilt, channelRadius, channelHeight]);
 
-  /** 冠编辑：螺丝通道（沿咬合方向贯穿外冠与内壁并缝合圆柱壁，保持水密）。 */
+  /** 以预览轴贯穿外冠与内壁并缝合圆柱壁。 */
   const applyScrewChannel = async () => {
     const client = clientRef.current;
     if (!client || !crownBuffers || crownEditBusy) return;
-    if (!channelPreview) return;
-    const { x, y } = channelPreview;
-    const bounds = boundsOf(crownBuffers.positions);
-    const bottom=bounds[2]-1, top=bounds[5]+1;
-    const upper = design ? design.axis[2] < 0 : isUpperFdi(tooth);
-    const dir = upper ? [0, 0, 1] : [0, 0, -1];
-    const origin = [x, y, upper ? bottom : top];
+    if (!channelPreview || !showCrown) return;
     setCrownEditBusy(true);
     setCrownEditStatus(null);
     try {
-      const res = await client.call<EditResult>('crown_screw_channel', {
-        origin,
-        dir,
-        radius: channelRadius,
-      });
+      const res = await client.call<EditResult>('crown_screw_channel', channelPreview.cut);
       if (editCrown) applyEditResult(res);
       else applyCrownOverride(res, crownBuffers.indices);
       setCrownEditStatus(
@@ -2380,7 +2379,6 @@ export default function App() {
     setReconBrushMode(false);
     setGroup(0);
     setTool(null);
-    beforeChannel.current = null;
     setAlpha(canPair ? { ['source' + oppositeIndex]: 0 } : {});
     setShape(DEFAULT_SHAPE);
     setShapeDraft(DEFAULT_SHAPE);
@@ -3106,7 +3104,7 @@ export default function App() {
   };
   const showPair = () => {
     if (!canPair || inspectBoth || locked || pendingEdit) return;
-    beforeInspect.current = beforeChannel.current ?? alpha;
+    beforeInspect.current = alpha;
     setOverview(false);
     activateCheck(null);
     openTool(null);
@@ -3168,16 +3166,7 @@ export default function App() {
     setCrownEditStatus(null);
     leavePair();
     setError(prev => prev === '请先应用或退出当前编辑，再进行咬合检测。' ? null : prev);
-    if (next !== 'channel') {
-      setChannelCenter(null);
-      if (beforeChannel.current) {
-        setAlpha(beforeChannel.current);
-        beforeChannel.current = null;
-      }
-    } else if (!beforeChannel.current) {
-      beforeChannel.current = alpha;
-      setAlpha({ ...alpha, ...Object.fromEntries(sources.map((_, i) => ['source' + i, 0])), focus: 0 });
-    }
+    if (next !== 'channel') resetChannel();
     if (next !== 'transform' && transformPending) {
       setTransform(IDENTITY_TRANSFORM);
       setTransformStatus(null);
@@ -3278,7 +3267,7 @@ export default function App() {
     leaveSetup();
     setExample(false);
     setInspectBoth(false);
-    setChannelCenter(null);
+    resetChannel();
     if (changingFile) {
       setMesh(null);
       setDesign(null);
@@ -3287,7 +3276,6 @@ export default function App() {
       setMarginMeta(null);
       setSeed(null);
       setAxis(null);
-      beforeChannel.current = null;
       setAlpha({});
       setShowCrown(true);
       setShowInner(false);
@@ -3305,7 +3293,6 @@ export default function App() {
       activateCheck(null);
       setOverview(false);
       if (tooth !== draftTooth) {
-        beforeChannel.current = null;
         setAlpha({});
         startPickTarget();
         setDentition(null);
@@ -3451,29 +3438,33 @@ export default function App() {
     [tool,appliedSink,sinkLayers,preview]);
   const mapLimit=currentHeat?.limit ?? (detection === 'thickness' ? Math.max(1,threshold*2) : Math.max(0.4,threshold));
   const nearLabel = threshold.toFixed(2);
+  const updatingGaps = !gaps || heatBusy || geometryBusy;
+  const compactGaps = editing && group === 1 && toolsOpen && !wide;
+  const gapDetails = !updatingGaps && gaps && <>
+    <div className="gap-count">≤ {nearLabel} mm · {gaps.near.toLocaleString()} / {gaps.valid.toLocaleString()} 个测点</div>
+    {occlusalSamples > 0 && <div className="gap-count">对颌 Z 轴投影 · 覆盖 {(100*gaps.valid/occlusalSamples).toFixed(1)}% · 无读数 {(occlusalSamples-gaps.valid).toLocaleString()} 点</div>}
+    {nearOnly && gaps.near===0 ?
+      <p className="hint">阈值内没有测点，切回“间隙分布”查看距离。</p> :
+      <p className="hint">蓝色表示负间隙，白色为超出显示范围或无读数。悬停查看毫米值。</p>}
+  </>;
   const occlusionSummary = occlusionIssue || heatStatus ? <div className="missing-pair">
     <p role="status">{occlusionIssue || heatStatus}</p>
     <a target="_blank" rel="noopener" href="?demo=occlusion">打开双颌咬合示例 ↗</a>
-  </div> : !gaps || heatBusy || geometryBusy ? <p role="status">正在计算对颌间隙…</p>
-  : gaps.min === null ? <p role="status">未测得有效间隙，请检查对颌模型的位置及方向。</p> : <>
+  </div> : !updatingGaps && gaps?.min === null ? <p role="status">未测得有效间隙，请检查对颌模型的位置及方向。</p> : <>
     <div className="gap-mode" role="group" aria-label="咬合显示范围">
       <button aria-pressed={!nearOnly} onClick={()=>setNearOnly(false)}>间隙分布</button>
       <button aria-pressed={nearOnly} onClick={()=>setNearOnly(true)}>仅看阈值内</button>
     </div>
     <div className="gap-readout" role="status">
       <span>{prepCheck ? '预备体' : tooth+' 号冠'} · 最小间隙</span>
-      <strong>{gaps.min.toFixed(3)} mm</strong>
+      <strong>{updatingGaps ? '更新中…' : gaps?.min?.toFixed(3) + ' mm'}</strong>
     </div>
     <div className={'gap-palette'+(nearOnly?' near-only':'')} aria-hidden="true"/>
     <div className={'gap-ticks'+(nearOnly?' near-only':'')}>
       <span>−0.10</span><span>0</span><span>{nearLabel}</span>
-      {!nearOnly && <span>{gaps.limit.toFixed(2)}</span>}
+      {!nearOnly && !updatingGaps && <span>{gaps?.limit.toFixed(2)}</span>}
     </div>
-    <div className="gap-count">≤ {nearLabel} mm · {gaps.near.toLocaleString()} / {gaps.valid.toLocaleString()} 个测点</div>
-    {occlusalSamples > 0 && <div className="gap-count">对颌 Z 轴投影 · 覆盖 {(100*gaps.valid/occlusalSamples).toFixed(1)}% · 无读数 {(occlusalSamples-gaps.valid).toLocaleString()} 点</div>}
-    {nearOnly && gaps.near===0 ?
-      <p className="hint">阈值内没有测点，切回“间隙分布”查看距离。</p> :
-      <p className="hint">蓝色表示负间隙，白色为超出显示范围或无读数。悬停查看毫米值。</p>}
+    {!compactGaps && gapDetails}
   </>;
   const inspectionPanel=detection==='contacts' ? <ContactPanel report={review} error={reviewError}
       side={contactSide} change={setContactSide} recheck={repeatReview} disabled={locked||!!pendingEdit}
@@ -3515,6 +3506,7 @@ export default function App() {
       </button>}
     {!(detection==='occlusion' && occlusionIssue) &&
     <details><summary>检测阈值与统计</summary>
+      {detection==='occlusion' && compactGaps && gapDetails}
       <Stepper label="阈值" test="heat-threshold" min={detection==='thickness'?0.05:0.01}
         max={detection==='thickness'?5:2} value={threshold}
         change={detection==='thickness'?setHeatThreshold:setOcclusionThreshold}/>
@@ -3531,7 +3523,7 @@ export default function App() {
       <button aria-label="撤销模型编辑" disabled={!reconCanUndo || locked} onClick={()=>void reconOp('undo')}><Icon name="undo"/></button>
       <button aria-label="重置模型" disabled={!reconCanUndo || locked} onClick={()=>void reconOp('reset')}><Icon name="reset"/></button>
     </div> : group === 1 ? <div className="margin-actions">
-      <button aria-label="撤销冠编辑" title="撤销冠编辑" disabled={locked || !(crownOverride?.canUndo || sculptSteps)}
+      <button aria-label="撤销冠编辑" title="撤销冠编辑" disabled={locked || !(direct ? editCanUndo : crownOverride?.canUndo || sculptSteps)}
         onClick={()=>crownOverride ? void undoCrownEdit() : void sculptOp('undo')}><Icon name="undo"/></button>
       <button aria-label="重置雕刻" title="重置雕刻" disabled={locked || !!crownOverride || !sculptSteps}
         onClick={()=>void sculptOp('reset')}><Icon name="reset"/></button>
@@ -3767,11 +3759,14 @@ export default function App() {
               sourceCounts={sources.map((s) => s.triangleCount)}
               selectedPart={selected?.component}
               channelPreview={channelPreview}
-              onChannelPick={channelPreview && !locked ? setChannelCenter : undefined}
+              onChannelPick={channelPreview && !locked ? p => setChannelCenter(throughPoint(channelPreview, p)) : undefined}
+              onChannelTilt={channelPreview && !locked ? setChannelTilt : undefined}
               patchFaces={patchFaces}
               colorArch={!!design && !trimView && !inOverview && !inspectBoth}
               opposingSource={oppositeIndex}
               brushStamp={!direct && crownBrush !== 0}
+              deformBrush={brushIndex === 0}
+              sculptStrength={sculptStrength}
               axisVector={tool === 'axis' ? axis : null}
               survey={(tool === 'axis' || tool === 'margin') && !inOverview && !projectingMargin && alpha.focus > 0
                 ? axisInfo : null}
@@ -3900,7 +3895,7 @@ export default function App() {
                   追加模型
                 </button>
               )}
-              <Views onView={(id) => setView({ id: id === 7 ? 8 : id, animate: true })} />
+              <Views onView={(id) => setView({ id, animate: true })} />
               <details className="view-preferences">
                 <summary>视角设置</summary>
                 <label>旋转方式
@@ -5103,16 +5098,16 @@ export default function App() {
                             {' '}
                             <Stepper label="预览高度" value={channelHeight} min={1} max={40} step={0.5} change={setChannelHeight}/>
                             <Stepper label="直径" value={channelRadius*2} min={1} max={7} step={0.1} change={n=>setChannelRadius(n/2)}/>
-                            <p className="hint">点击牙冠移动通道。高度仅控制预览，实际沿 Z 轴贯穿。</p>
-                            <button type="button" className="btn" onClick={() => setChannelCenter(null)}>
-                              通道居中
+                            <p className="hint">点击冠面定位，拖动橙色端点调节倾角，Esc 取消拖动。应用后沿预览轴贯穿牙冠。</p>
+                            <button type="button" className="btn" disabled={locked} onClick={resetChannel}>
+                              居中并复正 · 当前倾角 {(Math.atan(Math.hypot(...channelTilt)) * 180 / Math.PI).toFixed(1)}°
                             </button>
                             <button
                               type="button"
                               className="btn"
                               data-testid="channel-btn"
                               disabled={
-                                !crownBuffers || crownEditBusy || heatBusy || designBusy || transformBusy
+                                !showCrown || !crownBuffers || locked || heatBusy
                               }
                               onClick={() => void applyScrewChannel()}
                             >
