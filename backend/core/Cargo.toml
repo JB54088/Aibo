@@ -2,7 +2,7 @@
 name = "aier-core"
 version = "0.1.0"
 edition = "2024"
-description = "艾尔牙科 CAD 的算法 WASM 核心：复用 DentCraft 的几何算法 crate"
+description = "艾珀牙科 CAD 的算法 WASM 核心：复用 DentCraft 的几何算法 crate"
 license = "MIT OR Apache-2.0"
 
 [lib]

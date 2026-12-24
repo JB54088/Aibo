@@ -1,4 +1,4 @@
-//! 艾尔牙科 CAD — 算法 WASM 核心。
+//! 艾珀牙科 CAD — 算法 WASM 核心。
 //!
 //! 这一层是 React/Three.js 前端与 DentCraft 几何算法之间的唯一桥。
 //! 前端只看到扁平的 `wasm-bindgen` 导出函数，不关心内部是哪个 crate 做的。

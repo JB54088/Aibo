@@ -3507,7 +3507,7 @@ export default function App() {
           <i>
             <Icon name="tooth" size={22} />
           </i>
-          艾尔<span>齿科设计</span>
+          艾珀<span>齿科设计</span>
         </div>
         {!showSetup && inOverview ? <nav className="case-nav" aria-label="案例工作台">
           <button className={tool==='result'?'chosen':''} disabled={locked} onClick={()=>openTool('result')}>案例详情</button>
