@@ -14,13 +14,13 @@ js-sys = "0.3"
 console_error_panic_hook = "0.1"
 glam = "0.34.1"
 
-# 使用同一上游提交，克隆本项目后无需另行放置 DentCraft 仓库。
-dentcraft-mesh = { git = "https://github.com/elnajar1/DentCraft.git", rev = "cdb0d99386652559407747705df1bcc3b33b0536" }
-dentcraft-io = { git = "https://github.com/elnajar1/DentCraft.git", rev = "cdb0d99386652559407747705df1bcc3b33b0536" }
-dentcraft-case = { git = "https://github.com/elnajar1/DentCraft.git", rev = "cdb0d99386652559407747705df1bcc3b33b0536" }
-dentcraft-design = { git = "https://github.com/elnajar1/DentCraft.git", rev = "cdb0d99386652559407747705df1bcc3b33b0536" }
-dentcraft-anatomy = { git = "https://github.com/elnajar1/DentCraft.git", rev = "cdb0d99386652559407747705df1bcc3b33b0536" }
-dentcraft-workflow = { git = "https://github.com/elnajar1/DentCraft.git", rev = "cdb0d99386652559407747705df1bcc3b33b0536" }
+# 算法源码随仓库提供，来源和许可见 ../vendor/dentcraft/README.md。
+dentcraft-mesh = { path = "../vendor/dentcraft/dentcraft-mesh" }
+dentcraft-io = { path = "../vendor/dentcraft/dentcraft-io" }
+dentcraft-case = { path = "../vendor/dentcraft/dentcraft-case" }
+dentcraft-design = { path = "../vendor/dentcraft/dentcraft-design" }
+dentcraft-anatomy = { path = "../vendor/dentcraft/dentcraft-anatomy" }
+dentcraft-workflow = { path = "../vendor/dentcraft/dentcraft-workflow" }
 
 [profile.release]
 opt-level = 3

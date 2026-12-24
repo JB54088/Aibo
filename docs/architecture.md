@@ -29,6 +29,7 @@ Aibo/
 │   └── tests/            前端与 Worker 测试
 ├── backend/
 │   ├── core/             Rust 算法、原生测试和示例
+│   ├── vendor/dentcraft/ 随仓库提供的六个上游算法库及许可文件
 │   └── server/           预留的服务端目录
 ├── fixtures/             前端示例、Rust 示例和验收脚本共用的模拟模型
 ├── scripts/              构建和验收，旧界面脚本放在 legacy/
@@ -39,7 +40,7 @@ Aibo/
 [App.tsx](../frontend/src/App.tsx) 通过 [CoreClient](../frontend/src/services/coreClient.ts) 把请求发给 [算法 Worker](../frontend/src/workers/worker.ts)。Worker 调用 [aier-core](../backend/core/src/lib.rs) 编译出的 WASM。动态咬合另用 [jawWorker.ts](../frontend/src/workers/jawWorker.ts) 计算。当前版本可以静态部署，无需启动独立的 HTTP API。
 
 ## 复用原则
-- [Cargo.toml](../backend/core/Cargo.toml) 引用固定的 [DentCraft Git 提交](https://github.com/elnajar1/DentCraft/tree/cdb0d99386652559407747705df1bcc3b33b0536)，由 Cargo 获取并在 Cargo.lock 中锁定。
+- [Cargo.toml](../backend/core/Cargo.toml) 用本地路径引用 [DentCraft 源码](../backend/vendor/dentcraft/)。上游提交、保留范围和更新方式见[版本记录](../backend/vendor/dentcraft/README.md)。
 - 复用：dentcraft-mesh / case / io / design / anatomy / workflow。
 - 不复用：dentcraft（egui UI）、dentcraft-render（wgpu）、旧 dentcraft-web 的 JS 近似算法。
 
@@ -47,4 +48,4 @@ Aibo/
 见[模块验收记录](module-acceptance.md)。
 
 ## 已知风险
-- `dentcraft-design` 依赖 `rayon`：wasm32 编译通过，但无多线程环境下 `par_iter` 运行时可能失败。若任务 4 触发，采用 vendored 补丁（wasm 下改串行）而非改原仓。
+- `dentcraft-design` 依赖 `rayon`。升级时需使用浏览器目标重新构建 WASM，并在工作台中验证无多线程环境下的计算路径。

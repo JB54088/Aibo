@@ -8,3 +8,4 @@
 *.stl binary
 *.ply binary
 /fixtures/** linguist-generated=true
+/backend/vendor/dentcraft/** linguist-vendored=true

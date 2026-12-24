@@ -18,4 +18,4 @@ cargo test --manifest-path backend/core/Cargo.toml --release --locked --lib --te
 cargo run --manifest-path backend/core/Cargo.toml --release --locked --example probe_dentition
 ```
 
-[Cargo.toml](core/Cargo.toml) 和 [Cargo.lock](core/Cargo.lock) 固定上游 DentCraft 版本。更新时同步检查六个 crate 的版本，并重新验证 WASM 与前端的调用关系。
+[Cargo.toml](core/Cargo.toml) 通过相对路径引用 [vendor/dentcraft/](vendor/dentcraft/) 中的六个算法库。应用改动放在 `core/`，第三方源码及对应许可保存在 `vendor/`。升级前请查看[版本记录和更新步骤](vendor/dentcraft/README.md)。从仓库根目录执行 `npm run test:vendor` 可独立测试这六个库。

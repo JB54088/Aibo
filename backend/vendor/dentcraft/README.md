@@ -1,0 +1,18 @@
+# DentCraft 算法源码
+
+本目录收录 Aibo 使用的六个 Rust crate。上游为 [elnajar1/DentCraft](https://github.com/elnajar1/DentCraft)，版本为 `0.2.1`，对应提交 [`cdb0d99386652559407747705df1bcc3b33b0536`](https://github.com/elnajar1/DentCraft/tree/cdb0d99386652559407747705df1bcc3b33b0536)。
+
+版权归 Dr. Mahmoud ElNajar 和 DentCraft 贡献者所有。上游采用 [MIT](LICENSE-MIT) 或 [Apache-2.0](LICENSE-APACHE) 许可，原始声明见 [NOTICE](NOTICE)。本目录没有收录上游的品牌素材、桌面应用、渲染器或病例。
+
+## 与上游的差异
+
+- 将 `crates/` 下的 `dentcraft-anatomy`、`dentcraft-case`、`dentcraft-design`、`dentcraft-io`、`dentcraft-mesh` 和 `dentcraft-workflow` 直接放入本目录。保留各模块的算法源码、示例及几何测试。
+- [工作区清单](Cargo.toml) 调整成员和相对路径，移除未引入的 `dentcraft-render` 和 `dentcraft-mcp` 引用。
+- 排除依赖 GPU 的 `dentcraft-anatomy/tests/preview.rs`，并从[对应清单](dentcraft-anatomy/Cargo.toml) 去掉专为该测试使用的 `dentcraft-render` 和 `image` 开发依赖。其余 Rust 文件与上游提交一致。
+- 本目录的 `Cargo.lock` 用于单独测试这六个库。Aibo 构建使用 [backend/core/Cargo.lock](../../core/Cargo.lock)。
+
+## 验证和升级
+
+从 Aibo 根目录运行 `npm run test:vendor` 验证算法库。运行 `npm run test:core`、`npm run build:core` 和 `npm test` 验证应用与这些库的集成。
+
+升级时，在单独分支上选择明确的上游提交，比较上述六个目录、工作区清单和许可文件。按需同步更新，复核新依赖及这里记录的差异，再更新提交号和两份锁文件。使用 `cargo tree --manifest-path backend/core/Cargo.toml --locked` 检查六个模块均来自本目录。应用专用逻辑优先放在 [backend/core](../../core/)，以便后续核对上游变化。

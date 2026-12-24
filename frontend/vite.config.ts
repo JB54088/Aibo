@@ -1,10 +1,28 @@
+import { readFileSync } from 'node:fs';
 import { defineConfig } from 'vite';
 import react from '@vitejs/plugin-react';
 
 export default defineConfig({
   // 相对资源路径：静态部署到任意分享链接子路径下均可加载 JS / CSS / WASM
   base: './',
-  plugins: [react()],
+  plugins: [
+    react(),
+    {
+      name: 'dentcraft-notices',
+      apply: 'build',
+      generateBundle() {
+        // 静态部署时，随 WASM 分发上游的许可和声明。
+        for (const name of ['LICENSE-MIT', 'LICENSE-APACHE', 'NOTICE']) {
+          const file = new URL(`../backend/vendor/dentcraft/${name}`, import.meta.url);
+          this.emitFile({
+            type: 'asset',
+            fileName: `licenses/dentcraft/${name}.txt`,
+            source: readFileSync(file),
+          });
+        }
+      },
+    },
+  ],
   server: {
     port: 5174,
     fs: {

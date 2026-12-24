@@ -1,0 +1,34 @@
+DentCraft
+Copyright (c) 2026 Dr. Mahmoud ElNajar and DentCraft contributors.
+DentCraft is created by Dr. Mahmoud ElNajar and developed with the support of 4K Dental Models
+(https://4kdental.com/DentCraft).
+Licensed under the MIT License or the Apache License, Version 2.0, at your option
+(LICENSE-MIT, LICENSE-APACHE).
+
+Brand assets
+
+The 4K Dental Models logos and marks in crates/dentcraft/assets/brand/ (and
+docs/assets/sponsor-4k-*.png) are not covered by MIT or Apache-2.0. All rights are reserved by
+4K Dental Models; forks must remove them. See crates/dentcraft/assets/brand/LICENSE.md.
+
+Third-party material
+
+Software dependencies are listed in Cargo.lock and keep their own licences.
+
+The application's UI colour tokens, type scale and layout conventions (toolbar, browser
+panels) are adapted from SolidCraft (https://github.com/tangency-labs/solidcraft), Copyright (c)
+2026 SolidCraft contributors, licensed under the Apache License, Version 2.0. Text colours were
+adjusted for contrast. Icons adapted from SolidCraft's icon set (assets/icons/ui/design/svg), its
+icon colour palette (palette.toml: isometric face colours and their dark-theme values) and its SVG
+icon renderer, Apache-2.0; some icons were made monochrome. DentCraft's coloured icons are drawn in
+that palette and style. The icons DentCraft adds are listed in
+crates/dentcraft/assets/icons/README.md.
+
+DentCraft is an independent project. Its behaviour is designed from public dental literature,
+general CAD conventions and user feedback, under the clean-room rules in AGENTS.md. DentCraft is
+not affiliated with, sponsored by or endorsed by exocad, Align Technology, 3Shape, Dentsply
+Sirona, Medit or any other dental CAD vendor. Product names appear only to describe
+compatibility.
+
+DentCraft is research software. It is not a cleared or certified medical device. Designs it
+produces must be reviewed by a qualified dental professional before clinical use.

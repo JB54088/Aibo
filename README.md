@@ -8,13 +8,14 @@ Aibo 是一个在浏览器中运行的单冠设计工作台。可以导入 STL�
 | --- | --- | --- |
 | [frontend/](frontend/) | React、TypeScript、Three.js 界面和 Web Worker | [App.tsx](frontend/src/App.tsx) · [算法客户端](frontend/src/services/coreClient.ts) |
 | [backend/](backend/) · [core/](backend/core/) | Rust 几何算法、WASM 接口、原生测试和示例生成器 | [lib.rs](backend/core/src/lib.rs) · [api.rs](backend/core/src/api.rs) |
+| [backend/vendor/dentcraft/](backend/vendor/dentcraft/) | 随仓库提供的六个 DentCraft 算法库 | [上游版本与许可](backend/vendor/dentcraft/README.md) |
 | [backend/server/](backend/server/) | 预留给后续服务端 API | [当前状态](backend/server/README.md) |
 
 当前版本在浏览器的 Web Worker 内运行 Rust 编译生成的 WASM，无需单独启动 API 服务。开发服务器默认使用 5174 端口。生产构建可以静态部署。
 
 ## 快速开始
 
-准备 Node.js 22.18 或以上版本（推荐 24）、Rust stable、Git 和 `wasm-pack`。首次构建需要联网下载依赖。在 Windows 上还需要可用的 Rust 链接工具。
+准备 Node.js 22.18 或以上版本（推荐 24）、Rust stable 和 `wasm-pack`。可用 Git 克隆项目，也可下载 ZIP 并解压，进入项目根目录后从 `rustup target add` 开始执行。首次构建通常需要联网获取 npm 包和 crates.io 依赖。在 Windows 上还需要可用的 Rust 链接工具。
 
 ```bash
 git clone https://github.com/JB54088/Aibo.git
@@ -26,7 +27,7 @@ npm run build:core
 npm run dev
 ```
 
-已安装 `wasm-pack` 时可跳过安装命令。[Cargo.toml](backend/core/Cargo.toml) 固定了 [DentCraft 的上游版本](https://github.com/elnajar1/DentCraft/tree/cdb0d99386652559407747705df1bcc3b33b0536)，Cargo 会自动获取所需的六个算法库。
+已安装 `wasm-pack` 时可跳过安装命令。[计算核心](backend/core/Cargo.toml) 通过相对路径编译仓库内的 DentCraft 源码。构建时无需单独下载 DentCraft，也无需访问其 Git 仓库。
 
 ## 构建和测试
 
@@ -38,10 +39,11 @@ npm run dev
 | `npm run dev` | 启动前端开发服务 |
 | `npm run build` | 检查 TypeScript 并生成 `frontend/dist/` |
 | `npm run preview -- --host 127.0.0.1` | 在本机预览生产构建，默认端口为 4174 |
-| `npm run test:core` | 运行 Rust 原生测试 |
+| `npm run test:core` | 运行 Aibo 计算核心的 Rust 原生测试 |
+| `npm run test:vendor` | 单独运行六个 DentCraft 算法库的测试 |
 | `npm test` | 使用已生成的 WASM 构建前端，运行前端测试和工作台集成验证 |
 
-Windows 完成首次依赖安装与 WASM 构建后，也可以双击 [启动牙科工作台.cmd](启动牙科工作台.cmd) 预览。脚本会复用已有的生产构建，修改源码后请先重新构建。部署时只需要 `frontend/dist/`。
+Windows 完成首次依赖安装与 WASM 构建后，也可以双击 [启动牙科工作台.cmd](启动牙科工作台.cmd) 预览。脚本会复用已有的生产构建，修改源码后请先重新构建。部署时请保留完整的 `frontend/dist/`，其中 `licenses/dentcraft/` 包含上游许可与声明。
 
 ## 文档和数据
 
