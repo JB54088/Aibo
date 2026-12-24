@@ -188,6 +188,10 @@ assert(slice.length > 0 && slice.length%6 === 0);
 console.log('PASS section segments', slice.length/6);
 const exportStl = () => call('export_crown', {format:'stl'});
 const initial = await exportStl();
+if(process.argv.includes('--review')) {
+  const {checkCrownReview}=await import('./check-crown-review.mjs');
+  await checkCrownReview(call,design,tooth,initial);
+}
 const prepSlice = await call('prep_slice',{origin,normal:[1,0,0]});
 assert(prepSlice.length > 0 && prepSlice.length%6 === 0);
 await previewSink(0.25);
@@ -232,4 +236,8 @@ for (const {format,bytes} of exports) {
   const parsed = await call('open_mesh',{format,bytes});
   assert.equal(parsed.triangleCount,drilled.triangleCount);
   console.log('PASS screw channel, undo and reimport',format,parsed.triangleCount);
+}
+if (process.argv.includes('--review')) {
+  const {checkWallImport}=await import('./check-crown-review.mjs');
+  await checkWallImport(call,initial,tooth);
 }

@@ -1,6 +1,7 @@
 // WASM 算法核心的 Web Worker 封装。
 // 所有对 aier-core（wasm-bindgen 产物）的调用都在 Worker 内进行，避免阻塞 UI。
 
+import {reviewCrown, type ReviewRequest, type Feature} from '../lib/crownReview';
 import init, {
   version,
   ping,
@@ -97,6 +98,7 @@ export interface MeshBuffers {
 }
 
 export interface DesignGenResult {
+  features?:Feature[];
   contactReport?: string;
   inner: MeshBuffers;
   crown: MeshBuffers;
@@ -183,6 +185,7 @@ let sources: ImportedMesh[] = [];
 let reconEditor: CrownEditor | null = null;
 /// 任务 9：已生成牙冠的自由网格编辑器（冠编辑：变形 / 螺丝通道）。为空时检测与导出走 marginTracer。
 let crownEdit9: CrownEditor | null = null;
+let crownRevision=0;
 /// 任务 9：reconEditor 编辑过选中牙网格后置脏，下次识别边缘线 / 就位道分析前同步句柄。
 let toothStale = false;
 // 模型笔刷会改变包围盒。用原始分片编号验证邻牙归属，局部截取不猜测牙号。
@@ -645,7 +648,10 @@ export type CoreRequest =
         scale: number;
       };
     }
-  | { id: number; method: 'export_crown'; args: { format: string } };
+  | { id:number; method:'crown_review'; args:ReviewRequest }
+  | { id:number; method:'edit_feature'; args:{index:number;radius:number;amount:number} }
+  | { id:number; method:'adapt_current'; args:{proximal:number;occlusal:number} }
+  | { id: number; method: 'export_crown'; args: { format: string; revision?:number } };
 
 export type CoreResponse =
   | { id: number; ok: true; result: unknown; transfer?: Transferable[]; fittedTemplate?: Float64Array }
@@ -654,7 +660,8 @@ export type CoreResponse =
 self.onmessage = async (event: MessageEvent<CoreRequest>) => {
   const req = event.data;
   const firstFreeEdit = !crownEditor && !crownEdit9 &&
-    (req.method === 'crown_deform' || req.method === 'crown_screw_channel');
+    (req.method === 'crown_deform' || req.method === 'crown_screw_channel'
+      || req.method === 'edit_feature' || req.method === 'adapt_current');
   try {
     await ensureReady();
     let result: unknown;
@@ -854,6 +861,32 @@ self.onmessage = async (event: MessageEvent<CoreRequest>) => {
         const packed = packMarginResult(margin);
         result = packed.out;
         transfer = packed.transfer;
+        break;
+      }
+      case 'crown_review': {
+        ensureToothFresh();
+        const temporary = !crownEditor && !crownEdit9 ? marginTracer?.fitted_editor() : null;
+        const editor=crownEditor??crownEdit9??temporary;
+        if(!editor)throw Error('没有可复核的牙冠');
+        try {
+          const review=reviewCrown(editor,crownEditor?null:marginTracer,sources,crownRevision,req.args);
+          result=review;
+          for(const side of [review.mesial,review.distal])if(side)transfer.push(side.values.buffer);
+        } finally {temporary?.free()}
+        break;
+      }
+      case 'edit_feature':
+      case 'adapt_current': {
+        if(!marginTracer||crownEditor)throw Error('请先生成带有解剖标志的牙冠');
+        const ed=ensureCrownEdit9();
+        const started=performance.now();
+        const res=req.method==='edit_feature'
+          ? ed.edit_feature(marginTracer,req.args.index,req.args.radius,req.args.amount)
+          : ed.adapt_current(marginTracer,req.args.proximal,req.args.occlusal);
+        const packed=packEditResult(res,performance.now()-started,false);
+        packed.out.outerOffset=ed.outer_offset;
+        result=packed.out;
+        transfer=packed.transfer;
         break;
       }
       case 'crown_deform': {
@@ -1340,6 +1373,8 @@ self.onmessage = async (event: MessageEvent<CoreRequest>) => {
         break;
       }
       case 'export_crown': {
+        if(req.args.revision!==undefined && req.args.revision!==crownRevision)
+          throw Error('牙冠已改变，请重新复核后再导出');
         const format = req.args.format;
         let raw: Uint8Array;
         if (crownEditor) raw = crownEditor.export_mesh(format);
@@ -1354,6 +1389,19 @@ self.onmessage = async (event: MessageEvent<CoreRequest>) => {
       default:
         throw new Error(`unknown method: ${(req as { method: string }).method}`);
     }
+    if(crownEditor && ['crown_editor_open','crown_reset','crown_undo','crown_transform','crown_sculpt','crown_screw_channel','crown_deform'].includes(req.method)){
+      (result as EditResult).outerOffset=crownEditor.outer_offset;
+    }
+    if (['design_crown','shape_crown','transform_crown'].includes(req.method) && marginTracer) {
+      (result as DesignGenResult).features=marginTracer.anatomical_features().split('\n').filter(Boolean).map(row=>{
+        const [name,vertex,axial]=row.split('|');
+        return {name,vertex:Number(vertex),axial:axial==='1'};
+      });
+    }
+    if (['open_stl','open_mesh','append_mesh','select_tooth','extract_component','design_crown',
+      'shape_crown','transform_crown','crown_editor_open','crown_transform','crown_deform',
+      'crown_screw_channel','edit_feature','adapt_current','shell_brush','crown_sculpt',
+      'sculpt_crown','undo_sculpt','reset_sculpt','crown_undo','crown_reset'].includes(req.method)) crownRevision++;
     if (firstFreeEdit && !(result as EditResult).canUndo) dropCrownEdit9();
     if (fittedTemplate) transfer.push(fittedTemplate.buffer);
     self.postMessage({ id: req.id, ok: true, result, transfer, fittedTemplate }, transfer);

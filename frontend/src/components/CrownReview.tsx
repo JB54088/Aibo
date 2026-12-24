@@ -1,0 +1,107 @@
+import {useEffect, useMemo, useState} from 'react';
+import {excursions, type Guidance} from '../lib/jawMotion';
+import type {CoreClient} from '../services/coreClient';
+import type {CrownReview,Feature} from '../lib/crownReview';
+import {Stepper} from './Workbench';
+import '../styles/review.css';
+
+type Input = {client:CoreClient|null; positions?:Float32Array; tooth:number; minimum:number;
+  proximal:number; occlusal:number; opposing?:number; guidance:Guidance; full:boolean;
+  busy:boolean; sources:unknown};
+
+export function useCrownReview(input:Input) {
+  const {client,positions,tooth,minimum,proximal,occlusal,opposing,guidance,full,busy,sources}=input;
+  const [retry,setRetry]=useState(0);
+  // Object identity prevents a late response from crossing an edit, case or parameter change.
+  const key=useMemo(()=>({positions,tooth,minimum,proximal,occlusal,opposing,guidance,sources,retry}),
+    [positions,tooth,minimum,proximal,occlusal,opposing,guidance,sources,retry]);
+  const [state,setState]=useState<{key:typeof key; value?:CrownReview;error?:string;full:boolean}>();
+  const current=state?.key===key && (!full||state.full) ? state : undefined;
+  useEffect(()=>{
+    if(!client||!positions||busy||current)return;
+    let cancelled=false;
+    const timer=window.setTimeout(async()=>{
+      try{
+        const value=await client.call<CrownReview>('crown_review',
+          {tooth,minimum,proximal,occlusal,opposing,guidance,full});
+        if(value.vertices*3!==positions.length)throw Error('网格已更新，请重新检测');
+        if(!cancelled)setState({key,value,full});
+      }catch(e){if(!cancelled)setState({key,error:e instanceof Error?e.message:String(e),full})}
+    },full?0:180);
+    return ()=>{cancelled=true;window.clearTimeout(timer)};
+  },[key,client,busy,full,current]);
+  return {review:busy?undefined:current?.value,error:current?.error,recheck:()=>setRetry(n=>n+1)};
+}
+
+export const mm=(d:number|null|undefined)=>d==null?'未测':d.toFixed(3)+' mm';
+
+export function ContactPanel({report,error,side,change,recheck,adapt,disabled,status}:{
+  report?:CrownReview;error?:string;side:'mesial'|'distal';change:(side:'mesial'|'distal')=>void;
+  recheck:()=>void;adapt:()=>void;disabled:boolean;status:string|null
+}) {
+  const item=report?.[side];
+  return <div className="inspect-body review">
+    <div className="mode-row">{(['mesial','distal'] as const).map(s=>
+      <button key={s} onClick={()=>change(s)} aria-pressed={s===side}>{s==='mesial'?'近中':'远中'}<br/>
+        <strong>{mm(report?.[s]?.minimum)}</strong></button>)}</div>
+    {!report?<p role="status">{error||'正在复测当前牙冠…'}</p>:item?<><div className="map-label">
+      <span>目标 {mm(report.target.proximal)}</span><span>相交约 {item.area.toFixed(2)} mm²</span></div>
+      <div className="contact-key"><span>偏紧</span><span>目标 ±0.02</span><span>偏松</span></div>
+      <small>三维有符号距离，负值表示相交。远处不着色，悬停查看顶点值。</small></>:
+      <p className="hint">{side==='distal'&&report.tooth%10===8?'末端牙无远中邻牙':'缺少可靠的邻牙分片，无法量化这一侧。'}</p>}
+    <button className="line-action" disabled={disabled||!(report?.mesial||report?.distal)}
+      onClick={adapt}>按设计目标适配当前冠</button>
+    <small>按已识别的邻牙和对颌局部调整，保护内壁，可撤销。</small>
+    <button className="line-action" onClick={recheck} disabled={disabled}>重新检测邻接</button>
+    {status&&<p role="status">{status}</p>}
+  </div>;
+}
+
+const labels:Record<string,string>={
+  mesiobuccal:'近中颊尖', distobuccal:'远中颊尖', mesiolingual:'近中舌尖', distolingual:'远中舌尖',
+  cusp:'牙尖', buccal:'颊尖', lingual:'舌尖', distal:'远中尖', fossa:'中央窝',
+  incisal_mesial:'近中切角', incisal_distal:'远中切角', mesial_contact:'近中接触区',
+  distal_contact:'远中接触区', facial_contour:'颊唇侧轮廓', lingual_contour:'舌侧轮廓'
+};
+export function AnatomyPanel({features,disabled,status,index,setIndex,apply}:{
+  features:Feature[];disabled:boolean;status:string|null; index:number; setIndex:(i:number)=>void;
+  apply:(radius:number,amount:number)=>void
+}){
+  const [radius,setRadius]=useState(2);
+  const [amount,setAmount]=useState(0.10);
+  const f=features[index];
+  if(!f)return <p className="hint">当前网格无法可靠定位解剖标志，请先撤销通道或重新生成。</p>;
+  return <div className="inspect-body review">
+    <div className="feature-grid">{features.map((item,i)=><button type="button" key={i}
+       disabled={disabled} aria-pressed={i===index} onClick={()=>setIndex(i)}>{labels[item.name]??item.name}</button>)}</div>
+    <Stepper label="表面半径" min={0.5} max={5} step={0.25} value={radius} change={setRadius}/>
+    <Stepper label="每次位移" min={0.01} max={0.5} step={0.05} value={amount} change={setAmount}/>
+    <div className="mode-row"><button disabled={disabled} onClick={()=>apply(radius,-amount)}>
+      {f.name==='fossa'?'加深':f.axial?'降低':'内收'}</button>
+      <button disabled={disabled} onClick={()=>apply(radius,amount)}>{f.name==='fossa'?'填浅':f.axial?'抬高':'外扩'}</button></div>
+    <small>沿牙冠表面衰减，保护其他标志点、内壁和边缘。受壁厚限制时实际位移会减小。</small>
+    {status&&<p role="status">{status}</p>}
+  </div>;
+}
+
+export function ReviewPanel({r,error,retry}:{r?:CrownReview;error?:string;retry:()=>void}) {
+  if(!r?.complete)return <div className="review" role="status">{error||'正在检查当前网格、壁厚、邻接与咬合…'}
+    {error&&<button className="line-action" onClick={retry}>重新复核</button>}</div>;
+  const w=r.wall!,s=r.staticGap,g=r.guidance;
+  return <div className="review" data-testid="export-review">
+    <strong>导出复核 · 版本 {r.revision}</strong>
+    <div className="map-label"><span>最低厚度</span><b>{mm(w.min)}</b></div>
+    <small>{w.zoned?'按边缘过渡及局部下限':'独立冠法线测厚'} · 低于要求 {w.failed} 点 · 有效 {w.valid}/{w.total}</small>
+    <div className="map-label"><span>近中 / 远中</span><span>{mm(r.mesial?.minimum)} / {mm(r.distal?.minimum)}</span></div>
+    <div className="map-label"><span>对颌三维距离</span><span>{mm(r.antagonist)}</span></div>
+    <div className="map-label"><span>静态 Z 向间隙</span><span>{mm(s?.min)}</span></div>
+    {s&&<small>静态覆盖 {s.valid}/{s.total}</small>}
+    {g&&<small>模拟引导角 {g.angle}° · 抬高 {g.lift} mm{g.reverse?' · 已反向':''}</small>}
+    {r.paths?.map(p=><div className="map-label" key={p.motion}>
+      <span>{excursions[p.motion].label} {p.at?.toFixed(2)} mm</span>
+      <b className={p.negatives?'negative':''}>{mm(p.min)}{p.negatives?' · '+p.negatives+' 点':''}</b></div>)}
+    {r.issues.length>0?<p className="warn-box" role="status">{r.issues.join('、')}。仅导出待复核草稿。</p>:
+      <p className="hint">自动检查完成，请人工确认。</p>}
+    <button className="line-action" onClick={retry}>重新复核</button>
+  </div>;
+}

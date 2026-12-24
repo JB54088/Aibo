@@ -9,13 +9,14 @@ import '../styles/motion.css';
 const modes=Object.keys(excursions) as Excursion[];
 const views={front:'正面',side:'侧面',close:'牙位特写'};
 type Viewer=ReturnType<typeof jawScene>;
-type Props={model:JawCase; threshold:number; back:()=>void; overview:()=>void; download:()=>void};
+type Props={model:JawCase; threshold:number; back:()=>void; overview:()=>void; download:()=>void;
+  guidance:typeof initialGuidance; onGuidance:(next:typeof initialGuidance)=>void};
 
 export default function JawSimulator(props:Props) {
   // The simulator owns a read-only snapshot for the duration of this session.
   const [data]=useState(props.model);
   const [motion,setMotion]=useState<Excursion>(data.sample && data.tooth===46?'forward':'open');
-  const [guidance,setGuidance]=useState(initialGuidance);
+  const {guidance,onGuidance:setGuidance}=props;
   const [threshold,setThreshold]=useState(Math.min(2,Math.max(0.01,props.threshold)));
   const [angle,setAngle]=useState<ViewAngle>('front');
   const [playing,setPlaying]=useState(true);

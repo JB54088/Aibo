@@ -32,6 +32,9 @@ import { occlusionMap } from './lib/occlusion';
 import { displayMap, Profile, type SectionPlane } from './components/Inspection';
 import { Layer, Views, ToolPanel, MarginHelp, Stepper, BrushControls, BrushIcon, type Detector, type Tool } from './components/Workbench';
 import { defaults, type Plan, exportPlan, calculationKey } from './lib/prescription';
+import {initialGuidance} from './lib/jawMotion';
+import {contactOverlay,reviewTicket} from './lib/crownReview';
+import {AnatomyPanel,ContactPanel,ReviewPanel,mm,useCrownReview} from './components/CrownReview';
 
 /** 牙冠解剖形态参数（DentCraft anatomy 模板倍率）。 */
 interface CrownShape {
@@ -88,6 +91,7 @@ type BrushKind = 'drag' | 'smooth';
 
 /** 正在直接编辑的导入牙冠网格（坐标保持导入时的模型坐标系，毫米）。 */
 interface EditCrown {
+  outerOffset?:number;
   positions: Float32Array;
   indices: Uint32Array;
   normals: Float32Array;
@@ -420,6 +424,10 @@ export default function App() {
   const [channelCenter, setChannelCenter] = useState<[number, number] | null>(null);
   const [channelRadius, setChannelRadius] = useState(1.0);
   const [crownOverride, setCrownOverride] = useState<CrownOverride | null>(null);
+  const [contactSide,setContactSide]=useState<'mesial'|'distal'>('mesial');
+  const [featureIndex,setFeatureIndex]=useState(0);
+  const [guidance,setGuidance]=useState(initialGuidance);
+  useEffect(()=>{setFeatureIndex(0);setGuidance(initialGuidance);setContactSide('mesial')},[tooth,sources]);
   const [crownEditBusy, setCrownEditBusy] = useState(false);
   const [crownEditStatus, setCrownEditStatus] = useState<string | null>(null);
 
@@ -1319,6 +1327,7 @@ export default function App() {
         ? {
             ...prev,
             indices: res.indices ?? prev.indices,
+            outerOffset:res.outerOffset ?? prev.outerOffset,
             triangleCount: res.triangleCount,
             vertexCount: res.vertexCount,
             closed: res.closed,
@@ -1336,6 +1345,7 @@ export default function App() {
   const applyEditOpen = (res: EditOpenResult, keepArch=false) => {
     const b = res.bounds;
     setEditCrown({
+      outerOffset:res.outerOffset,
       positions: res.positions,
       indices: res.indices,
       normals: res.normals,
@@ -2044,7 +2054,7 @@ export default function App() {
   const zCenters = sources.map((p) => (p.bounds[2] + p.bounds[5]) / 2);
   const alignedJaws = sources.length === 2 && Math.abs(zCenters[0] - zCenters[1]) > 3;
   const oppositeIndex = zCenters[0] > zCenters[1] === isUpperFdi(tooth) ? 1 : 0;
-  const occlusionIssue = importMode === 'crown' && !pairedCrown ? '已有牙冠文件没有对颌数据。请从单冠设计导入同坐标系的上下颌。'
+  const occlusionIssue = importMode === 'crown' && !pairedCrown ? '缺少对颌。在已有牙冠编辑中同时选择单冠 STL 和配准的上下颌 PLY。'
     : sources.length < 2 ? '缺少对颌模型。请用左侧的“追加模型”导入已对齐的另一颌，或选择双颌示例。'
     : sources.length > 2 ? '请分别导入上下颌两份模型，当前无法自动区分多个来源。'
     : !alignedJaws ? '未能区分上下颌，请检查模型的方向和配准。' : '';
@@ -2053,7 +2063,26 @@ export default function App() {
   const prepCheck = tool === 'model' || (tool === 'margin' && detection === 'occlusion');
   const measured = prepCheck ? focus?.positions : crownBuffers?.positions;
   const threshold = detection === 'thickness' ? heatThreshold : occlusionThreshold;
-  const geometryBusy = sculptBusy || reconBusy || designBusy || crownEditBusy || transformBusy || shapeBusy;
+  const geometryBusy = sculptBusy || reconBusy || designBusy || crownEditBusy || transformBusy || shapeBusy || editBusy;
+  const {review,error:reviewError,recheck:repeatReview}=useCrownReview({
+    client:clientRef.current,positions:crownBuffers?.positions,tooth,sources,guidance,
+    minimum:design?+plan.minimum:heatThreshold,proximal:+plan.proximal,occlusal:+plan.occlusal,
+    opposing:occlusionIssue?undefined:oppositeIndex,full:tool==='export',
+    busy:geometryBusy||!!pendingEdit||busy||page==='setup',
+  });
+  const applyLocalEdit=async (feature?:{radius:number;amount:number})=>{
+    const client=clientRef.current;
+    if(!client||!design||!crownBuffers||locked||pendingEdit)return;
+    setCrownEditBusy(true);
+    setCrownEditStatus(feature?'正在调整解剖区域…':'正在适配当前冠…');
+    try {
+      const res=feature?await client.call<EditResult>('edit_feature',{index:featureIndex,...feature})
+        :await client.call<EditResult>('adapt_current',{proximal:+plan.proximal,occlusal:+plan.occlusal});
+      applyCrownOverride(res,crownBuffers.indices);
+      setCrownEditStatus(feature?'已调整选区，可撤销。':'已适配，请核对两侧实测值。');
+    }catch(e){setCrownEditStatus(e instanceof Error?e.message:String(e))}
+    finally{setCrownEditBusy(false)}
+  };
   useEffect(() => {
     let cancelled = false;
     const client = clientRef.current;
@@ -2063,7 +2092,7 @@ export default function App() {
     setPrepSegments(null);
     setSliceStatus(null);
     setHeatStatus(null);
-    if (!client || !measured || !detection || page !== 'editor' ||
+    if (!client || !measured || !detection || detection==='contacts' || page !== 'editor' ||
         (detection === 'occlusion' && occlusionIssue)) {
       setHeat(null);
       return;
@@ -2452,11 +2481,11 @@ export default function App() {
   /** 任务 8：导出当前牙冠（已生成或导入编辑后）为 STL / PLY / OBJ 并触发下载。 */
   const exportCrown = async (format: 'stl' | 'ply' | 'obj') => {
     const client = clientRef.current;
-    if (!client || exportBusy || pendingEdit) return;
+    if (!client || locked || pendingEdit || !review?.complete || !review.closed) return;
     setExportBusy(true);
     setExportStatus(null);
     try {
-      const bytes = await client.call<Uint8Array>('export_crown', { format });
+      const bytes = await client.call<Uint8Array>('export_crown', { format,revision:review.revision });
       const data = bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes as ArrayBuffer);
       const blob = new Blob([data as unknown as BlobPart], {
         type:
@@ -2465,7 +2494,7 @@ export default function App() {
       const url = URL.createObjectURL(blob);
       const link = document.createElement('a');
       link.href = url;
-      link.download = `aier-crown-${toothRef.current}.${format}`;
+      link.download = `aier-crown-${toothRef.current}${review.issues.length?'-draft':''}.${format}`;
       document.body.appendChild(link);
       link.click();
       link.remove();
@@ -3064,6 +3093,8 @@ export default function App() {
   };
   const openTool = (next: Tool | null) => {
     if (locked) return;
+    if(next==='anatomy')activateCheck(null);
+    setCrownEditStatus(null);
     leavePair();
     setError(prev => prev === '请先应用或退出当前编辑，再进行咬合检测。' ? null : prev);
     if (next !== 'channel') {
@@ -3265,11 +3296,28 @@ export default function App() {
     );
   };
   const blocked = !!crownBuffers && !(editCrown?.closed ?? crownOverride?.closed ?? design?.crownClosed);
-  const needsContactReview = /目标未全部满足|低于|偏离|失败|受壁厚限制|无读数|缺少/.test(design?.contactReport ?? '');
-  const contactSummary =
-    design?.contactReport && (sculptSteps > 0 || crownOverride)
-      ? '牙冠已编辑，请重新检测。编辑前的装配测距仅供参考。' + design.contactReport
-      : design?.contactReport;
+  const needsContactReview = !!crownBuffers && (!review || !!review.issues.length);
+  const contactSummary = !crownBuffers?undefined:review?
+    '近中 '+mm(review.mesial?.minimum)+' · 远中 '+mm(review.distal?.minimum)
+      +(review.antagonist!=null?' · 对颌三维 '+mm(review.antagonist):'')
+      +(review.issues.length?'。待复核 · '+review.issues.join('、'):'')
+    :reviewError||'当前网格尚未复核';
+  const downloadTicket=()=>exportPlan(plan,tooth,contactSummary,review?reviewTicket(review):undefined);
+  const currentSide=detection==='contacts'?review?.[contactSide]:null;
+  const neighborColors=useMemo(()=>contactOverlay(currentSide??null,+plan.proximal),[currentSide,plan.proximal]);
+  const features=design && crownBuffers?.indices.length===design.crown.indices.length?
+    design.features??[]:[];
+  const featureColors=useMemo(()=>{
+    const mark=features[featureIndex];
+    if(tool!=='anatomy'||!mark||!crownBuffers||detection)return null;
+    const p=crownBuffers.positions, k=mark.vertex*3;
+    const colors=new Float32Array(p.length);
+    for(let i=0;i<p.length;i+=3) {
+      const d=Math.hypot(p[i]-p[k],p[i+1]-p[k+1],p[i+2]-p[k+2]);
+      colors.set(d<0.45?[0.04,0.42,1]:[1,0.95,0.8],i);
+    }
+    return colors;
+  },[tool,features,featureIndex,crownBuffers,detection]);
   const trimView = !overview && group === 0 && tool !== 'result' && tool !== 'export' && !inspectBoth;
   const needTarget = !selected && group === 0;
   const inOverview = overview && !inspectBoth;
@@ -3280,7 +3328,7 @@ export default function App() {
   const gaps = useMemo(() => currentHeat?.mode === 'occlusion' ?
     occlusionMap(currentHeat.values,currentHeat.threshold,nearOnly) : null,[currentHeat,nearOnly]);
   const occlusalSamples = currentHeat ? currentHeat.vertexCount -
-    (prepCheck || direct ? 0 : crownOverride?.outerOffset ?? design?.innerVertexCount ?? 0) : 0;
+    (prepCheck ? 0 : editCrown?.outerOffset ?? crownOverride?.outerOffset ?? design?.innerVertexCount ?? 0) : 0;
   const heatColors = gaps?.colors ?? currentHeat?.colors;
   const checkOcclusion = () => {
     if (locked) return;
@@ -3323,9 +3371,9 @@ export default function App() {
       setView({id:9});
     }
   };
-  const readings = useMemo(() => currentHeat && currentHeat.positions === measured ?
+  const readings = useMemo(() => currentSide?{values:currentSide.values,prep:false,checkFront:inOverview && multiTooth}:currentHeat && currentHeat.positions === measured ?
     {values:currentHeat.values,prep:prepCheck,checkFront:inOverview && multiTooth} : null,
-    [currentHeat,measured,prepCheck,inOverview,multiTooth]);
+    [currentSide,currentHeat,measured,prepCheck,inOverview,multiTooth]);
   const sinkLine = useMemo(() => tool !== 'sink' ? null :
     appliedSink && sinkLayers[2] ? {points:appliedSink.after,applied:true} :
     preview && sinkLayers[1] ? {points:preview.points,applied:false} : null,
@@ -3356,7 +3404,10 @@ export default function App() {
       <p className="hint">阈值内没有测点，切回“间隙分布”查看距离。</p> :
       <p className="hint">蓝色表示负间隙，白色为超出显示范围或无读数。悬停查看毫米值。</p>}
   </>;
-  const inspectionPanel=detection==='slice' ? <div className="inspect-body">
+  const inspectionPanel=detection==='contacts' ? <ContactPanel report={review} error={reviewError}
+      side={contactSide} change={setContactSide} recheck={repeatReview} disabled={locked||!!pendingEdit}
+      adapt={()=>void applyLocalEdit()} status={crownEditStatus}/>
+    :detection==='slice' ? <div className="inspect-body">
     <div className="section-tools">
       <button aria-pressed={drawing} onClick={()=>setDrawing(!drawing)}>
         <Icon name="edit" size={16}/> {drawing ? '取消画线' : '绘制剖面'}
@@ -3439,9 +3490,9 @@ export default function App() {
     return <JawSimulator model={{scan:mesh, lowerIndex, split:sources[0].triangleCount*3,
       upper:isUpperFdi(tooth),sample:sampleActive,tooth,placement:design?.placement,
       crown:crownBuffers,focus,part:selected?.component,patch:patchFaces,
-      outerOffset:crownOverride?.outerOffset ?? design?.innerVertexCount ?? 0,
+      outerOffset:editCrown?.outerOffset ?? crownOverride?.outerOffset ?? design?.innerVertexCount ?? 0,
       lowerBounds:sources[lowerIndex].bounds}}
-      threshold={occlusionThreshold}
+      threshold={occlusionThreshold} guidance={guidance} onGuidance={setGuidance}
       back={()=>chooseGroup(1)} overview={()=>showOverview()} download={()=>openTool('export')}/>;
   }
 
@@ -3578,7 +3629,8 @@ export default function App() {
               <button
                 title="下载设计单"
                 aria-label="下载设计单"
-                onClick={() => exportPlan(plan, tooth, contactSummary)}
+                disabled={locked||!!pendingEdit}
+                onClick={() => crownBuffers?openTool('export'):downloadTicket()}
               >
                 <Icon name="file" />
               </button>
@@ -3695,7 +3747,7 @@ export default function App() {
               sculptRadius={sculptRadius}
               focus={focus}
               focusColors={currentHeat?.prep ? heatColors ?? null : focusColors ?? focus?.scanColors}
-              crownColors={currentHeat && !currentHeat.prep ? heatColors ?? null : null}
+              crownColors={neighborColors??featureColors??(currentHeat && !currentHeat.prep ? heatColors ?? null : null)}
               sectionSegments={detection === 'slice' ? sliceSegments : null}
               reconBrushMode={reconBrushMode}
               onReconBrush={(p) => void handleReconBrush(p)}
@@ -3792,9 +3844,10 @@ export default function App() {
                   {blocked ? '网格未封闭' : needsContactReview ? '装配待复核' : '封闭网格'}　{resultCount?.toLocaleString()} 面
                 </p>
               )}
-              {contactSummary && <details className="check-info" key={String(needsContactReview)} open={needsContactReview || undefined}><summary>装配测距与复核提示</summary>
+              {contactSummary && <details className="check-info" key={String(needsContactReview)} open={needsContactReview || undefined}><summary>当前冠测距与复核提示</summary>
                 <p className={/复核|重新检测/.test(contactSummary) ? 'warn-box' : 'hint'}>
-                  装配测距 · {contactSummary}
+                  {contactSummary}
+                  {design?.contactReport&&<small style={{display:'block'}}>生成时三维测距（历史） · {design.contactReport}</small>}
                 </p>
               </details>}
               {textureWarning && <p className="warn-box">{textureWarning}</p>}
@@ -4012,10 +4065,13 @@ export default function App() {
                       </button>
                     </section>
                   )}
+                  {tool==='anatomy' && <AnatomyPanel features={features} index={featureIndex} setIndex={setFeatureIndex}
+                    apply={(radius,amount)=>void applyLocalEdit({radius,amount})}
+                    disabled={locked||!!pendingEdit} status={crownEditStatus}/>}
                   {tool === 'export' && (
                     <section className="panel">
                       <h3>{tooth} 号牙 · 单冠</h3>
-                      {contactSummary && <p className="warn-box">{contactSummary}</p>}
+                      {crownBuffers && <ReviewPanel r={review} error={reviewError} retry={repeatReview}/>}
                       {blocked ? (
                         <div className="warn-box">网格未封闭，请修复后再导出。</div>
                       ) : crownBuffers ? (
@@ -4026,40 +4082,33 @@ export default function App() {
                           </p>
                           <div className="transform-box" data-testid="export-panel">
                             <h3>{needsContactReview ? '导出待复核草稿' : '导出牙冠模型'}</h3>
-                            {needsContactReview && <p className="warn-box" role="status">装配测距未通过或不完整。请复核邻接、厚度和动态咬合。</p>}
                             <div className="row-actions">
                               <button
                                 type="button"
                                 className="btn"
                                 data-testid="export-stl"
-                                disabled={
-                                  !!pendingEdit || exportBusy || designBusy || transformBusy || shapeBusy || sculptBusy
-                                }
+                                disabled={!review?.complete || !review.closed || locked || !!pendingEdit}
                                 onClick={() => void exportCrown('stl')}
                               >
-                                导出 STL
+                                {needsContactReview?'草稿':'导出'} STL
                               </button>
                               <button
                                 type="button"
                                 className="btn"
                                 data-testid="export-ply"
-                                disabled={
-                                  !!pendingEdit || exportBusy || designBusy || transformBusy || shapeBusy || sculptBusy
-                                }
+                                disabled={!review?.complete || !review.closed || locked || !!pendingEdit}
                                 onClick={() => void exportCrown('ply')}
                               >
-                                导出 PLY
+                                {needsContactReview?'草稿':'导出'} PLY
                               </button>
                               <button
                                 type="button"
                                 className="btn"
                                 data-testid="export-obj"
-                                disabled={
-                                  !!pendingEdit || exportBusy || designBusy || transformBusy || shapeBusy || sculptBusy
-                                }
+                                disabled={!review?.complete || !review.closed || locked || !!pendingEdit}
                                 onClick={() => void exportCrown('obj')}
                               >
-                                导出 OBJ
+                                {needsContactReview?'草稿':'导出'} OBJ
                               </button>
                             </div>
                             {exportStatus ? (
@@ -4079,9 +4128,9 @@ export default function App() {
                       ) : (
                         <p className="hint">尚未生成牙冠</p>
                       )}
-                      {!direct && (
-                        <button className="btn" onClick={() => exportPlan(plan, tooth, contactSummary)}>
-                          下载设计及加工单 · JSON
+                      {crownBuffers && (
+                        <button className="btn" disabled={!review?.complete||locked} onClick={downloadTicket}>
+                          {direct?'下载复核报告':'下载设计及复核单'} · JSON
                         </button>
                       )}
                     </section>
@@ -5033,7 +5082,7 @@ export default function App() {
           <div />
           {editing && !trimView && !pendingEdit && !locked && needsContactReview &&
             <aside className="pending-edit" role="status">
-              {sculptSteps || crownOverride ? '牙冠已编辑，请重新检测' : '装配未达标，请复核间距'}
+              {review?.issues[0] ?? (reviewError?'复测失败':'正在复测邻接…')}
             </aside>}
           {placementJob && <aside className="placement-job" role="status">
             <progress aria-label="就位进度" value={placementJob.step-1} max={placementJob.count}/>

@@ -6,7 +6,7 @@
     "build": "npm --prefix frontend run build",
     "preview": "npm --prefix frontend run preview --",
     "build:core": "cd backend/core && wasm-pack build --target web --release --out-dir ../../frontend/src/wasm --out-name aier_core",
-    "test": "npm run build && npm --prefix frontend test && node scripts/verify-prescription.mjs && node scripts/verify-target.mjs && node scripts/verify-workbench.mjs",
+    "test": "npm run build && npm --prefix frontend test && node scripts/verify-prescription.mjs && node scripts/verify-target.mjs && node scripts/verify-workbench.mjs --review",
     "test:vendor": "cargo test --manifest-path backend/vendor/dentcraft/Cargo.toml --release --workspace --locked",
     "test:core": "cargo test --manifest-path backend/core/Cargo.toml --release --locked --lib --tests"
   }

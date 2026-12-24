@@ -202,7 +202,7 @@ export const calculationKey = (p: Plan) =>
     .filter((f) => !f.ticket)
     .map((f) => Number(p[f.key]))
     .join('|');
-export function exportPlan(p: Plan, tooth: number, report?: string) {
+export function exportPlan(p: Plan, tooth: number, report?: string, review?:unknown) {
   const ticket = Object.fromEntries(
     fields.map((f) => [
       f.label,
@@ -219,6 +219,7 @@ export function exportPlan(p: Plan, tooth: number, report?: string) {
             设计需求: ticket,
             加工单字段: fields.filter((f) => f.ticket).map((f) => f.label),
             接触复核: report,
+            导出复核: review,
             备注: '边缘角度通过厚度过渡长度近似。加工单字段不改变冠网格。',
           },
           null,

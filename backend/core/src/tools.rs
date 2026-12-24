@@ -5,6 +5,9 @@
 
 use std::collections::{HashMap, HashSet};
 
+#[path = "review.rs"]
+mod review;
+
 use dentcraft_mesh::{Bvh, TriMesh};
 use glam::DVec3;
 use js_sys::Float32Array;
@@ -30,13 +33,14 @@ pub(crate) enum CrownUndo {
 pub fn merge_mesh(a: &ImportedMesh, b: &ImportedMesh) -> ImportedMesh {
     let mut mesh = a.mesh.clone();
     mesh.merge(&b.mesh);
-    ImportedMesh { mesh }
+    ImportedMesh { mesh, partition:None }
 }
 
 /// 复制一份网格句柄（叠加导入时保留每个源文件分片用于对颌检测）。
 #[wasm_bindgen]
 pub fn clone_mesh(mesh: &ImportedMesh) -> ImportedMesh {
     ImportedMesh {
+        partition:mesh.partition,
         mesh: mesh.mesh.clone(),
     }
 }
@@ -941,24 +945,14 @@ fn thickness_heatmap(mesh: &TriMesh, threshold: f64) -> Result<HeatmapResult, Js
     }
     let bvh = Bvh::build(mesh);
     let normals = mesh.vertex_normals();
+    let orientation = if mesh.signed_volume() < 0. { -1. } else { 1. };
     let n = mesh.positions.len();
     let mut values = vec![-1.0f32; n];
     let mut colors = vec![0.0f32; n * 3];
     let mut valid = vec![false; n];
     let (mut min_v, mut max_v, mut sum_v, mut count) = (f64::INFINITY, 0.0f64, 0.0f64, 0u32);
     for i in 0..n {
-        let p = mesh.positions[i];
-        let nrm = normals[i].normalize_or_zero();
-        let mut t = -1.0f64;
-        if nrm.length_squared() > 0.5 {
-            let eps = 2e-3;
-            if let Some(hit) = bvh.raycast(mesh, p - nrm * eps, -nrm) {
-                let d = hit.t + eps;
-                if d > 1e-4 {
-                    t = d;
-                }
-            }
-        }
+        let t = review::wall_exit(mesh, &bvh, i, normals[i], orientation).unwrap_or(-1.);
         if t > 0.0 {
             values[i] = t as f32;
             valid[i] = true;
@@ -1566,6 +1560,7 @@ impl CrownEditor {
     /// 导出当前网格句柄（供切换到其他流程 / 叠加场景使用）。
     pub fn to_mesh(&self) -> ImportedMesh {
         ImportedMesh {
+            partition:None,
             mesh: self.mesh.clone(),
         }
     }
@@ -1946,7 +1941,8 @@ impl CrownEditor {
         if !(0.05..=5.0).contains(&threshold) {
             return Err(JsValue::from_str("厚度阈值超出允许范围（0.05–5.0 mm）"));
         }
-        if let Some(g) = &self.shell {
+        let reconstructed=self.imported_shell();
+        if let Some(g) = self.shell.as_ref().or(reconstructed.as_ref()) {
             let distances = self.mesh.positions[self.outer_offset..]
                 .iter()
                 .map(|&p| {
@@ -2208,6 +2204,7 @@ impl MarginTracerHandle {
             .as_ref()
             .ok_or_else(|| JsValue::from_str("请先生成内表面与牙冠"))?;
         Ok(ImportedMesh {
+            partition:None,
             mesh: cache.built.mesh.clone(),
         })
     }

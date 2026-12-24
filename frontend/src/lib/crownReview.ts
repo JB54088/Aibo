@@ -1,0 +1,148 @@
+import {excursions, indexOpposition, jawPose, steps, type Excursion, type Guidance, type Surface} from './jawMotion.ts';
+import type {CrownEditor, ImportedMesh, MarginTracerHandle} from '../wasm/aier_core.js';
+
+export type Feature = {name:string; vertex:number; axial:boolean};
+export type ReviewRequest = {
+  tooth:number; proximal:number; occlusal:number; minimum:number;
+  full:boolean; opposing?:number; guidance:Guidance;
+};
+type Neighbor = {minimum:number; area:number; values:Float32Array};
+type MotionResult = {motion:Excursion; min:number|null; at:number|null; negatives:number; coverage:number};
+export type CrownReview = {
+  revision:number; tooth:number; closed:boolean; faces:number; vertices:number;
+  mesial:Neighbor|null; distal:Neighbor|null; antagonist:number|null;
+  target:Pick<ReviewRequest,'proximal'|'occlusal'|'minimum'>;
+  wall?:{min:number|null; failed:number; valid:number; total:number; zoned:boolean; belowRatio:number};
+  staticGap?:{min:number|null; valid:number; total:number};
+  guidance?:Guidance; paths?:MotionResult[]; issues:string[]; complete:boolean;
+};
+
+// Use the same signed distances as the design solver. The minimum includes
+// face samples. Contact area is a triangle-mean estimate at the zero contour.
+function neighbor(raw:Float32Array, offset:number):Neighbor|null {
+  if(!raw.length || !Number.isFinite(raw[0])) return null;
+  const values=new Float32Array(offset+raw.length-1).fill(NaN);
+  values.set(raw.subarray(1),offset);
+  return {minimum:raw[0],area:0,values};
+}
+
+function contactArea(values:Float32Array, indices:Uint32Array, p:Float32Array) {
+  let area=0;
+  for(let i=0;i<indices.length;i+=3) {
+    const a=indices[i],b=indices[i+1],c=indices[i+2];
+    if(!(values[a]+values[b]+values[c]<=0)) continue;
+    const u=3*a,v=3*b,w=3*c;
+    const ax=p[v]-p[u],ay=p[v+1]-p[u+1],az=p[v+2]-p[u+2];
+    const bx=p[w]-p[u],by=p[w+1]-p[u+1],bz=p[w+2]-p[u+2];
+    area+=0.5*Math.hypot(ay*bz-az*by,az*bx-ax*bz,ax*by-ay*bx);
+  }
+  return area;
+}
+
+export function simulateReview(surface:Surface,lowerBounds:number[],guidance:Guidance) {
+  const sample=indexOpposition(surface);
+  const paths:MotionResult[]=[];
+  for(const motion of Object.keys(excursions) as Excursion[]){
+    const record:MotionResult={motion,min:null,at:null,negatives:0,coverage:1};
+    for(let i=0;i<=steps;i++){
+      const frame=sample(jawPose({motion,guidance,lowerBounds},i),i);
+      let valid=0,negative=0;
+      for(const x of frame.values) if(Number.isFinite(x)){valid++; if(x<0)negative++}
+      record.coverage=Math.min(record.coverage,valid/frame.values.length);
+      if(frame.minimum!==null && (record.min===null || frame.minimum<record.min)){
+        record.min=frame.minimum;
+        record.at=i*excursions[motion].mm/steps;
+        record.negatives=negative;
+      }
+    }
+    paths.push(record);
+  }
+  return paths;
+}
+
+export function reviewCrown(editor:CrownEditor,tracer:MarginTracerHandle|null,
+  sources:ImportedMesh[],revision:number,request:ReviewRequest):CrownReview {
+  const {tooth,proximal,occlusal,minimum,full,opposing,guidance}=request;
+  const result=editor.result();
+  const positions=result.positions(),indices=result.indices(),closed=result.closed;
+  result.free();
+  const offset=editor.outer_offset,total=positions.length/3-offset;
+  const samples=(slot:number)=>tracer?editor.contact_samples(tracer,slot):new Float32Array();
+  const mesial=neighbor(samples(0),offset),distal=neighbor(samples(1),offset);
+  const issues:string[]=[];
+  const report:CrownReview={revision,tooth,closed,faces:indices.length/3,vertices:positions.length/3,
+    mesial,distal,antagonist:null,target:{proximal,occlusal,minimum},issues,complete:false};
+  if(!closed)issues.push('网格未封闭');
+  for(const [label,side] of [['近中',mesial],['远中',distal]] as const) {
+    if(!side) {
+      if(label==='近中'||tooth%10!==8)issues.push(label+'无可靠邻牙分片');
+      continue;
+    }
+    side.area=contactArea(side.values,indices,positions);
+    if(Math.abs(side.minimum-proximal)>=0.0005)issues.push(label+'偏离目标');
+  }
+  if(!full) return report;
+
+  const thickness=editor.thickness_map(minimum);
+  const limits=editor.required_walls();
+  const measured=thickness.values();
+  const zoned=limits.length===total;
+  let failed=0,valid=0,min=Infinity;
+  for(let i=0;i<total;i++){
+    const t=measured[offset+i],limit=zoned?limits[i]:minimum;
+    if(!Number.isFinite(t)||t<=0||!Number.isFinite(limit))continue;
+    valid++;
+    min=Math.min(min,t);
+    // DentCraft's builder permits 1 micrometre of numerical residual.
+    if(t<limit-(zoned?0.001:0))failed++;
+  }
+  report.wall={min:valid?min:null,valid,total,failed,zoned,belowRatio:thickness.below_ratio};
+  thickness.free();
+  if(!valid || valid<total)issues.push('存在无法测厚区域');
+  if(failed)issues.push('低于局部厚度要求');
+  if(!zoned)issues.push('独立牙冠缺少内外壁分区');
+  if(tracer && !editor.matches_template(tracer))
+    issues.push('切割后需人工检查通道及边缘');
+  const opposite=opposing===undefined?undefined:sources[opposing];
+  if(!opposite || sources.length!==2) {
+    issues.push('未配准双颌，缺少静态和动态咬合');
+  } else {
+    const upper=tooth<30;
+    report.antagonist=samples(2)[0]??null;
+    const heat=editor.occlusion_map(opposite,0,0,upper?-1:1,Math.min(2,Math.max(0.01,occlusal)));
+    report.staticGap={min:heat.count?heat.min_value:null,valid:heat.count,total};
+    heat.free();
+    if(report.staticGap.valid<total||!report.staticGap.valid)issues.push('静态投影覆盖不完整');
+    if(report.staticGap.min!==null&&report.staticGap.min<occlusal-0.0005)issues.push('静态间隙不足');
+    if(report.antagonist!==null&&report.antagonist<occlusal-0.0005)issues.push('对颌三维距离不足');
+    report.guidance=guidance;
+    report.paths=simulateReview({upper,xyz:opposite.positions(),triangles:opposite.indices(),
+      points:positions.subarray(offset*3)},Array.from(sources[upper?opposing!:1-opposing!].bounds()),guidance);
+    for(const path of report.paths){
+      const label=excursions[path.motion].label;
+      if(path.min===null||path.coverage<1)issues.push(label+'覆盖不完整');
+      if(path.negatives)issues.push(label+'有负间隙');
+    }
+    if(guidance.lift!==0)issues.push('使用了试验抬高量');
+  }
+  report.complete=true;
+  return report;
+}
+
+export function reviewTicket(r:CrownReview) {
+  const compact=(side:Neighbor|null)=>side?{minimum:side.minimum,area:side.area}:null;
+  return {...r,mesial:compact(r.mesial),distal:compact(r.distal),unit:'mm',areaUnit:'mm²',
+    status:r.complete&&!r.issues.length?'自动检查完成':'待复核草稿'};
+}
+
+export function contactOverlay(side:Neighbor|null,target:number) {
+  if(!side)return null;
+  const colors=new Float32Array(side.values.length*3);
+  for(let i=0;i<side.values.length;i++){
+    const d=side.values[i];
+    const color=!Number.isFinite(d)||d>Math.max(0.4,target+0.20)?[1,0.95,0.8]:
+      d<target-0.02?[0.90,0.08,0.04]:d>target+0.02?[0.08,0.48,1]:[0.04,0.78,0.32];
+    colors.set(color,i*3);
+  }
+  return colors;
+}

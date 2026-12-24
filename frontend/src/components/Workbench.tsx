@@ -7,6 +7,8 @@ export const tools = {
   axis: '就位道编辑',
   sink: '边缘线下沉',
   thickness: '厚度检测',
+  contacts: '邻接检测',
+  anatomy: '解剖编辑',
   occlusion: '咬合检测',
   slice: '剖面图解',
   sculpt: '雕刻',
@@ -30,7 +32,7 @@ export const groups: { name: string; icon: IconName; hint: string; sections: [st
     icon: 'tooth',
     hint: '雕刻 · 变形 · 螺丝通道',
     sections: [
-      ['检测工具', ['thickness', 'occlusion', 'slice']],
+      ['检测工具', ['thickness', 'contacts', 'occlusion', 'slice']],
       ['冠编辑', ['sculpt', 'deform', 'channel', 'shape', 'transform']],
     ],
   },
@@ -41,6 +43,8 @@ const icons: Record<Tool, IconName> = {
   axis: 'axis',
   sink: 'layers',
   thickness: 'layers',
+  contacts: 'inspect',
+  anatomy: 'tooth',
   occlusion: 'inspect',
   slice: 'cut',
   sculpt: 'edit',
@@ -51,7 +55,7 @@ const icons: Record<Tool, IconName> = {
   result: 'file',
   export: 'download',
 };
-export type Detector = 'thickness' | 'occlusion' | 'slice';
+export type Detector = 'thickness' | 'occlusion' | 'slice' | 'contacts';
 export function ToolPanel({
   group, tool, select, open, children, direct, hasCrown, actions, collapse,
   overview, detection, detect, detectionBody, undercut, groove, pendingTransform,
@@ -107,7 +111,8 @@ export function ToolPanel({
       {active && <div className="trim-content">{body}</div>}
     </div>
   );
-  const detectors: Detector[] = trim ? ['occlusion'] : ['thickness', 'occlusion', 'slice'];
+  const detectors: Detector[] = trim ? ['occlusion'] : direct ? ['thickness', 'occlusion', 'slice']
+    : ['thickness', 'contacts', 'occlusion', 'slice'];
   const checks = (
     <section ref={checksRef} className="float-card tool-body check-card" aria-label="检测工具">
       {heading('检测工具')}
@@ -151,6 +156,7 @@ export function ToolPanel({
           {heading(groups[group].name, actions)}
           {folded !== groups[group].name && <>
             {(trim ? groups[0].sections[0][1] : groups[1].sections[1][1].slice(0, 3)).map(editRow)}
+            {!trim && !direct && editRow('anatomy')}
             {!trim && <details className="extra-edit" open={tool === 'shape' || tool === 'transform' || undefined}>
               <summary>高级调整</summary>
               {!direct && editRow('shape')}{editRow('transform')}

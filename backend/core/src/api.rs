@@ -59,12 +59,16 @@ pub fn demo_jaw(tooth: u8, upper: bool) -> Result<Vec<u8>, JsValue> {
 
 #[path = "tools.rs"]
 mod tools;
+#[path = "partition.rs"]
+mod partition;
+use partition::WallPartition;
 pub use tools::*;
 
 /// 一个已导入的三角网格（持有 DentCraft 的 `TriMesh`，供后续任务复用）。
 #[wasm_bindgen]
 pub struct ImportedMesh {
     mesh: TriMesh,
+    partition: Option<WallPartition>,
 }
 
 #[wasm_bindgen]
@@ -193,6 +197,7 @@ impl ImportedMesh {
             return Err(JsValue::from_str("点击位置所在分片为空，请重新点击目标牙"));
         }
         Ok(ImportedMesh {
+            partition: None,
             mesh: TriMesh::new(positions, triangles),
         })
     }
@@ -204,7 +209,7 @@ impl ImportedMesh {
 
     /// 提取指定编号的连通分片（原始坐标，毫米）。
     pub fn extract_component(&self, component: u32) -> Result<ImportedMesh, JsValue> {
-        tools::extract_component(&self.mesh, component).map(|mesh| ImportedMesh { mesh })
+        tools::extract_component(&self.mesh, component).map(|mesh| ImportedMesh { mesh, partition:None })
     }
 
     /// 牙列分析：自动识别牙齿分片并按 FDI 编号划分（返回 JSON 字符串）。
@@ -258,7 +263,7 @@ impl ImportedMesh {
             });
             patch.triangles.push(ids);
         }
-        Ok(ImportedMesh { mesh: patch })
+        Ok(ImportedMesh { mesh: patch, partition:None })
     }
 }
 
@@ -382,7 +387,7 @@ fn encode_mesh(mesh: &TriMesh, format: &str) -> Result<Vec<u8>, JsValue> {
 #[wasm_bindgen]
 pub fn open_stl(bytes: &[u8]) -> Result<ImportedMesh, JsValue> {
     let mesh = parse_mesh(bytes, "stl")?;
-    Ok(ImportedMesh { mesh })
+    Ok(ImportedMesh { partition:WallPartition::read(bytes,&mesh), mesh })
 }
 
 /// 解析模型文件字节流：`format` 为 `stl` / `ply` / `obj`（或 `auto` 按文件头识别）。
@@ -392,7 +397,7 @@ pub fn open_stl(bytes: &[u8]) -> Result<ImportedMesh, JsValue> {
 #[wasm_bindgen]
 pub fn open_mesh(bytes: &[u8], format: &str) -> Result<ImportedMesh, JsValue> {
     let mesh = parse_mesh(bytes, format)?;
-    Ok(ImportedMesh { mesh })
+    Ok(ImportedMesh { partition:WallPartition::read(bytes,&mesh), mesh })
 }
 
 // ---------------------------------------------------------------------------
@@ -506,6 +511,7 @@ struct CrownBuildCache {
     /// 内表面边界（颈缘）折线：`required_thickness` 的厚度过渡距离基准。
     inner_margin: Vec<DVec3>,
     template_mesh: TriMesh,
+    landmarks: dentcraft_anatomy::CrownLandmarks,
     template_cervical: Vec<u32>,
     /// `auto_placement` 得到的自动就位（变换的基准，也是形态调整后的新基准）。
     base_placement: CrownPlacement,
@@ -1428,6 +1434,7 @@ impl MarginTracerHandle {
         fdi: Fdi,
         inner: InnerSurface,
         template_mesh: TriMesh,
+        landmarks: dentcraft_anatomy::CrownLandmarks,
         template_cervical: Vec<u32>,
         base_placement: CrownPlacement,
         placement: CrownPlacement,
@@ -1446,6 +1453,7 @@ impl MarginTracerHandle {
             inner_bvh,
             inner_margin,
             template_mesh,
+            landmarks,
             template_cervical,
             base_placement,
             placement,
@@ -1733,6 +1741,7 @@ impl MarginTracerHandle {
                     fdi,
                     inner,
                     mesh,
+                    template.landmarks,
                     template.cervical,
                     pose,
                     pose,
@@ -1771,6 +1780,7 @@ impl MarginTracerHandle {
                 fdi,
                 inner,
                 template.mesh,
+                template.landmarks,
                 template.cervical,
                 placement,
                 placement,
@@ -1961,6 +1971,7 @@ impl MarginTracerHandle {
         {
             let cache = self.crown_cache.as_mut().unwrap();
             cache.template_mesh = template.mesh;
+            cache.landmarks = template.landmarks;
             cache.template_cervical = template.cervical;
             cache.base_placement = auto;
             cache.placement = auto;
@@ -2318,7 +2329,9 @@ impl MarginTracerHandle {
             .crown_cache
             .as_ref()
             .ok_or_else(|| JsValue::from_str("请先生成牙冠，再导出"))?;
-        encode_mesh(&cache.built.mesh, format)
+        let mut bytes=encode_mesh(&cache.built.mesh, format)?;
+        WallPartition::from_inner(&cache.inner.mesh, cache.build_params).write(&mut bytes,format);
+        Ok(bytes)
     }
 }
 
@@ -2421,6 +2434,7 @@ struct ShellGuard {
 
 #[wasm_bindgen]
 pub struct CrownEditor {
+    partition: Option<WallPartition>,
     shell: Option<ShellGuard>,
     outer_offset: usize,
     mesh: TriMesh,
@@ -2443,8 +2457,9 @@ pub fn make_crown_editor(mesh: &ImportedMesh) -> Result<CrownEditor, JsValue> {
     let original_mesh = mesh.mesh.clone();
     let closed = mesh.mesh.is_closed();
     Ok(CrownEditor {
+        partition:mesh.partition,
         shell: None,
-        outer_offset: 0,
+        outer_offset: mesh.partition.map_or(0, |p|p.offset),
         mesh: mesh.mesh.clone(),
         original_mesh,
         undo: Vec::new(),
@@ -2752,7 +2767,7 @@ impl CrownEditor {
     /// 重置为导入时的原始网格（清空全部编辑与撤销历史，恢复原始拓扑）。
     pub fn reset(&mut self) -> EditMeshResult {
         self.mesh = self.original_mesh.clone();
-        self.outer_offset = self.shell.as_ref().map_or(0, |g| g.inner.positions.len());
+        self.outer_offset = self.shell.as_ref().map_or_else(||self.partition.map_or(0,|p|p.offset), |g| g.inner.positions.len());
         self.closed = self.mesh.is_closed();
         self.adjacency = None;
         self.undo.clear();
@@ -2763,6 +2778,14 @@ impl CrownEditor {
 
     /// 导出当前编辑后的牙冠网格为 STL / PLY / OBJ 字节流。
     pub fn export_mesh(&self, format: &str) -> Result<Vec<u8>, JsValue> {
-        encode_mesh(&self.mesh, format)
+        let mut bytes=encode_mesh(&self.mesh, format)?;
+        if self.mesh.triangles==self.original_mesh.triangles {
+            if let Some(g)=&self.shell {
+                WallPartition::from_inner(&g.inner,g.params).write(&mut bytes,format);
+            } else if let Some(p)=self.partition {
+                p.write(&mut bytes,format);
+            }
+        }
+        Ok(bytes)
     }
 }
