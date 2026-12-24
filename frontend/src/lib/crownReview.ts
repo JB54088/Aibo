@@ -10,6 +10,7 @@ type Neighbor = {minimum:number; area:number; values:Float32Array};
 type MotionResult = {motion:Excursion; min:number|null; at:number|null; negatives:number; coverage:number};
 export type CrownReview = {
   revision:number; tooth:number; closed:boolean; faces:number; vertices:number;
+  selfIntersection?:[number,number];
   mesial:Neighbor|null; distal:Neighbor|null; antagonist:number|null;
   target:Pick<ReviewRequest,'proximal'|'occlusal'|'minimum'>;
   wall?:{min:number|null; failed:number; valid:number; total:number; zoned:boolean; belowRatio:number};
@@ -83,6 +84,11 @@ export function reviewCrown(editor:CrownEditor,tracer:MarginTracerHandle|null,
   }
   if(!full) return report;
 
+  const crossing=editor.self_intersection();
+  if(crossing.length===2) {
+    report.selfIntersection=[crossing[0],crossing[1]];
+    issues.push('牙冠网格自交（面 '+crossing[0]+' 与 '+crossing[1]+'）');
+  }
   const thickness=editor.thickness_map(minimum);
   const limits=editor.required_walls();
   const measured=thickness.values();
@@ -132,14 +138,19 @@ export function reviewCrown(editor:CrownEditor,tracer:MarginTracerHandle|null,
 export function reviewTicket(r:CrownReview) {
   const compact=(side:Neighbor|null)=>side?{minimum:side.minimum,area:side.area}:null;
   return {...r,mesial:compact(r.mesial),distal:compact(r.distal),unit:'mm',areaUnit:'mm²',
-    status:r.complete&&!r.issues.length?'自动检查完成':'待复核草稿'};
+    status:r.selfIntersection||!r.closed?'禁止导出':r.complete&&!r.issues.length?'自动检查完成':'待复核草稿'};
 }
 
 export function contactOverlay(side:Neighbor|null,target:number) {
-  if(!side)return null;
-  const colors=new Float32Array(side.values.length*3);
-  for(let i=0;i<side.values.length;i++){
-    const d=side.values[i];
+  return side?contactColors(side.values,target):null;
+}
+
+export function contactColors(values:Float32Array,target:number,previous?:{values:Float32Array;colors:Float32Array}) {
+  const cached=previous?.values.length===values.length ? previous : null;
+  const colors=cached?cached.colors.slice():new Float32Array(values.length*3);
+  for(let i=0;i<values.length;i++){
+    const d=values[i];
+    if(cached && Object.is(cached.values[i],d))continue;
     const color=!Number.isFinite(d)||d>Math.max(0.4,target+0.20)?[1,0.95,0.8]:
       d<target-0.02?[0.90,0.08,0.04]:d>target+0.02?[0.08,0.48,1]:[0.04,0.78,0.32];
     colors.set(color,i*3);

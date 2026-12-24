@@ -9,51 +9,98 @@ export class MarginSurface {
   readonly positions;
   readonly indices;
   private readonly blocks: Block[] = [];
+  private readonly groups;
+  private readonly positionVersion;
+  private readonly indexVersion;
+  private group = 0;
+  private offset = 0;
 
-  constructor(geometry: BufferGeometry) {
+  constructor(geometry: BufferGeometry, deferred = false) {
     this.positions = geometry.getAttribute('position');
     if (!geometry.index) throw Error('边缘线编辑需要带索引的牙面');
     this.indices = geometry.index;
-    const groups = geometry.groups.length ? geometry.groups :
+    this.positionVersion = 'data' in this.positions ? this.positions.data.version : this.positions.version;
+    this.indexVersion = this.indices.version;
+    this.groups = geometry.groups.length ? geometry.groups.map(g => ({ ...g })) :
       [{ start: 0, count: this.indices.count, materialIndex: 0 }];
+    if (!deferred) this.buildNext();
+  }
+
+  matches(geometry: BufferGeometry) {
+    const pos = geometry.getAttribute('position');
+    if (pos !== this.positions || this.indices !== geometry.index ||
+        ('data' in pos ? pos.data.version : pos.version) !== this.positionVersion ||
+        this.indices.version !== this.indexVersion) return false;
+    const groups = geometry.groups;
+    if (!groups.length) return this.groups.length === 1 && this.groups[0].start === 0 &&
+      this.groups[0].count === this.indices.count && this.groups[0].materialIndex === 0;
+    return this.groups.length === groups.length && groups.every((g, i) =>
+      g.start === this.groups[i].start && g.count === this.groups[i].count &&
+      g.materialIndex === this.groups[i].materialIndex);
+  }
+
+  get ready() { return this.group === this.groups.length; }
+
+  // Only fully built surfaces may answer queries. An actual edit can finish a
+  // partially prepared index synchronously instead of missing a triangle.
+  buildNext(limit = Infinity) {
+    if (this.ready) return true;
     const p = new Vector3();
-    for (const group of groups) {
-      for (let start = group.start; start < group.start + group.count; start += 96 * 3) {
+    while (!this.ready) {
+      const group = this.groups[this.group];
+      while (this.offset < group.count) {
+        if (limit-- <= 0) return false;
+        const start = group.start + this.offset;
         const end = Math.min(start + 96 * 3, group.start + group.count);
         const bounds = new Box3();
         for (let i = start; i < end; i++) {
           bounds.expandByPoint(p.fromBufferAttribute(this.positions, this.indices.getX(i)));
         }
         this.blocks.push({ bounds, start, end, material: group.materialIndex ?? 0 });
+        this.offset += 96 * 3;
       }
+      this.group++;
+      this.offset = 0;
     }
+    return true;
   }
 
   hit(ray: Ray, visible?: (material: number) => boolean, maxDistance = Infinity) {
-    const a = new Vector3(), b = new Vector3(), c = new Vector3(), intersection = new Vector3();
     const closest = new Vector3();
     let found = false;
     let distance = maxDistance ** 2;
+    this.visitHits(ray, point => {
+      const d = ray.origin.distanceToSquared(point);
+      if (d < distance) {
+        closest.copy(point);
+        found = true;
+        distance = d;
+      }
+      return false;
+    }, visible);
+    return found ? closest : null;
+  }
+
+  /** Local front-facing hits in index order. The point is reused. Return true to stop at a blocker. */
+  visitHits(ray: Ray, visit: (point: Vector3, offset: number, material: number) => boolean,
+            visible?: (material: number) => boolean) {
+    this.buildNext();
+    const a = new Vector3(), b = new Vector3(), c = new Vector3(), intersection = new Vector3();
     for (const block of this.blocks) {
       if ((visible && !visible(block.material)) || !ray.intersectsBox(block.bounds)) continue;
       for (let i = block.start; i < block.end; i += 3) {
         a.fromBufferAttribute(this.positions, this.indices.getX(i));
         b.fromBufferAttribute(this.positions, this.indices.getX(i+1));
         c.fromBufferAttribute(this.positions, this.indices.getX(i+2));
-        if (!ray.intersectTriangle(a, b, c, true, intersection)) continue;
-        const d = ray.origin.distanceToSquared(intersection);
-        if (d >= distance) continue;
-        closest.copy(intersection);
-        found = true;
-        distance = d;
+        if (ray.intersectTriangle(a, b, c, true, intersection) && visit(intersection, i, block.material)) return;
       }
     }
-    return found ? closest : null;
   }
 
   // Intersect the actual triangles, then follow just the connected surface
   // through the picked location. A nearby wall across a gap is a separate curve.
   section(hit: Vector3, normal: Vector3, radius: number) {
+    this.buildNext();
     const segments: Segment[] = [];
     const vertices = [new Vector3(), new Vector3(), new Vector3()];
     const distances = [0, 0, 0];
@@ -80,6 +127,51 @@ export class MarginSurface {
     }
     return connectedSection(segments, hit, radius);
   }
+}
+
+const surfaces = new WeakMap<BufferGeometry, MarginSurface>();
+
+export function cachedSurface(geometry: BufferGeometry) {
+  const cached = surfaces.get(geometry);
+  return cached?.ready && cached.matches(geometry) ? cached : undefined;
+}
+
+function surfaceFor(geometry: BufferGeometry) {
+  let surface = surfaces.get(geometry);
+  if (!surface?.matches(geometry)) {
+    surface = new MarginSurface(geometry, true);
+    surfaces.set(geometry, surface);
+  }
+  return surface;
+}
+
+export function getSurface(geometry: BufferGeometry) {
+  const surface = surfaceFor(geometry);
+  surface.buildNext();
+  return surface;
+}
+
+/** Slice index construction into idle periods. A replaced mesh cancels its own work. */
+export function prepareSurface(geometry: BufferGeometry, onReady?: () => void) {
+  if (!geometry.index || cachedSurface(geometry)) return () => {};
+  const idle = typeof requestIdleCallback === 'function';
+  let id: number;
+  function schedule() {
+    id = idle ? requestIdleCallback(step, { timeout: 80 }) : requestAnimationFrame(() => step());
+  }
+  function step(deadline?: IdleDeadline) {
+    const surface = surfaceFor(geometry);
+    const until = performance.now() + (deadline ? Math.min(3, deadline.timeRemaining()) : 1);
+    do {
+      if (surface.buildNext(32)) {
+        onReady?.();
+        return;
+      }
+    } while (performance.now() < until);
+    schedule();
+  }
+  schedule();
+  return () => idle ? cancelIdleCallback(id) : cancelAnimationFrame(id);
 }
 
 function connectedSection(segments: Segment[], hit: Vector3, length: number) {

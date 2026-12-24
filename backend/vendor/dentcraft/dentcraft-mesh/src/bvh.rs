@@ -35,11 +35,20 @@ struct Node {
 }
 
 /// Axis-aligned box tree over the triangles of one mesh. Queries must pass that same mesh,
-/// unmodified; rebuild after editing it.
+/// unmodified or refitted after moving vertices. Rebuild after topology changes.
 #[derive(Clone, Debug, Default)]
 pub struct Bvh {
     nodes: Vec<Node>,
     order: Vec<u32>,
+    refit: Option<Box<RefitIndex>>,
+}
+
+// Aibo extension: only editable meshes allocate the reverse traversal index.
+#[derive(Clone, Debug)]
+struct RefitIndex {
+    parent: Vec<u32>,
+    leaf: Vec<u32>,
+    dirty: Vec<bool>,
 }
 
 impl Bvh {
@@ -95,11 +104,99 @@ impl Bvh {
             node.bounds.min -= pad;
             node.bounds.max += pad;
         }
-        Self { nodes, order }
+        Self {
+            nodes,
+            order,
+            refit: None,
+        }
     }
 
     fn leaf(&self, node: &Node) -> &[u32] {
         &self.order[node.first as usize..(node.first + node.count) as usize]
+    }
+
+    /// Visit candidate triangles in leaves overlapping an axis-aligned box.
+    /// Return true from the callback to stop early. Touching boxes count.
+    pub fn visit_aabb(&self, bounds: &Aabb, mut visit: impl FnMut(u32) -> bool) {
+        if self.nodes.is_empty() {
+            return;
+        }
+        // The median split halves a subtree of at most u32::MAX faces.
+        // Keep at most one sibling per level without allocating per query.
+        let mut stack = [0u32; 33];
+        let mut len = 1;
+        while len > 0 {
+            len -= 1;
+            let node = &self.nodes[stack[len] as usize];
+            if node.bounds.max.cmplt(bounds.min).any() || node.bounds.min.cmpgt(bounds.max).any() {
+                continue;
+            }
+            if node.count == 0 {
+                stack[len] = node.first;
+                stack[len + 1] = node.first + 1;
+                len += 2;
+            } else if self.leaf(node).iter().copied().any(&mut visit) {
+                break;
+            }
+        }
+    }
+
+    /// Update touched leaves and ancestors after a local deformation. Supply
+    /// *all* faces incident to moved vertices. Connectivity must be unchanged.
+    pub fn refit(&mut self, mesh: &TriMesh, faces: impl IntoIterator<Item = u32>) {
+        assert_eq!(mesh.triangle_count(), self.order.len());
+        if self.nodes.is_empty() {
+            return;
+        }
+        let index = self.refit.get_or_insert_with(|| {
+            let mut parent = vec![0; self.nodes.len()];
+            let mut leaf = vec![0; self.order.len()];
+            for (i, n) in self.nodes.iter().enumerate() {
+                if n.count == 0 {
+                    parent[n.first as usize..n.first as usize + 2].fill(i as u32);
+                } else {
+                    for &f in &self.order[n.first as usize..(n.first + n.count) as usize] {
+                        leaf[f as usize] = i as u32;
+                    }
+                }
+            }
+            Box::new(RefitIndex {
+                parent,
+                leaf,
+                dirty: vec![false; self.nodes.len()],
+            })
+        });
+        let mut dirty = Vec::new();
+        for face in faces {
+            let mut i = index.leaf[face as usize] as usize;
+            while !index.dirty[i] {
+                dirty.push(i);
+                index.dirty[i] = true;
+                i = index.parent[i] as usize;
+            }
+        }
+        // Children were allocated after their parent. Resolve bottom-up.
+        dirty.sort_unstable();
+        let pad = DVec3::splat(self.nodes[0].bounds.diagonal() * 1e-9 + f64::MIN_POSITIVE);
+        for i in dirty.into_iter().rev() {
+            let n = self.nodes[i];
+            self.nodes[i].bounds = if n.count == 0 {
+                union(
+                    self.nodes[n.first as usize].bounds,
+                    self.nodes[n.first as usize + 1].bounds,
+                )
+            } else {
+                let mut bounds = self.order[n.first as usize..(n.first + n.count) as usize]
+                    .iter()
+                    .map(|&f| triangle_bounds(mesh.triangle(f as usize)))
+                    .reduce(union)
+                    .unwrap();
+                bounds.min -= pad;
+                bounds.max += pad;
+                bounds
+            };
+            index.dirty[i] = false;
+        }
     }
 
     /// Nearest hit of the ray `origin + t·dir`, `t ≥ 0`, on either side of a triangle.
@@ -375,6 +472,40 @@ mod tests {
         (0..mesh.triangle_count())
             .map(|t| closest_on_triangle(mesh.triangle(t), p).distance(p))
             .fold(f64::INFINITY, f64::min)
+    }
+
+    #[test]
+    fn refitting_local_patches_matches_a_fresh_bvh_and_updates_box_queries() {
+        let mut mesh = sphere();
+        let mut tree = Bvh::build(&mesh);
+        let adj = mesh.vertex_adjacency();
+        let p = mesh.positions[0];
+        for scale in [1.5, 0.9, 1.2, 1.] {
+            mesh.positions[0] = p * scale;
+            tree.refit(&mesh, adj.faces(0).iter().copied());
+            let fresh = Bvh::build(&mesh);
+            for q in [p * 1.7, p, p * 0.8, DVec3::new(0.1, -0.5, 12.)] {
+                let expected = fresh.closest_point(&mesh, q).unwrap();
+                let actual = tree.closest_point(&mesh, q).unwrap();
+                assert!((actual.distance - expected.distance).abs() < 1e-10);
+            }
+            let mut candidates = Vec::new();
+            let bounds = Aabb {
+                min: p * scale,
+                max: p * scale,
+            };
+            tree.visit_aabb(&bounds, |f| {
+                candidates.push(f);
+                false
+            });
+            assert!(adj.faces(0).iter().all(|f| candidates.contains(f)));
+            let mut calls = 0;
+            tree.visit_aabb(&bounds, |_| {
+                calls += 1;
+                true
+            });
+            assert_eq!(calls, 1);
+        }
     }
 
     #[test]

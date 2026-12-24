@@ -1,0 +1,341 @@
+// Drive the real Viewport effects, controls and ray queries with a deterministic
+// frame queue. Only the DOM, mount-time hooks and WebGL drawing are simulated.
+import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+import { createRequire } from 'node:module';
+import { compileFunction } from 'node:vm';
+import ts from 'typescript';
+import * as THREE from 'three';
+import { MarginProbe } from '../src/viewer/MarginProbe.ts';
+import { makeChannel, throughPoint } from '../src/lib/channel.ts';
+import { ChannelHandle } from '../src/viewer/ChannelHandle.ts';
+import { visibleBounds } from '../src/viewer/standardView.ts';
+
+const frames = new Map();
+let frameId = 0, time = 0, renderer, rays = 0, profiles = 0;
+performance.now = () => time;
+globalThis.requestAnimationFrame = fn => { frames.set(++frameId,fn); return frameId; };
+globalThis.cancelAnimationFrame = id => frames.delete(id);
+globalThis.ResizeObserver = class { observe(){} disconnect(){} };
+globalThis.KeyboardEvent = class extends Event {};
+globalThis.PointerEvent = class extends Event {};
+globalThis.document = {
+  createElement: () => ({
+    style:{}, appendChild(){}, remove(){}, setAttribute(){},
+    getContext:()=>new Proxy({}, {get:()=>()=>{}}),
+  }),
+};
+const element = () => Object.assign(new EventTarget(), {
+  clientWidth:1000, clientHeight:600, style:{}, ownerDocument:document,
+  appendChild(child){ child.parentElement=this; }, removeChild(child){ child.parentElement=null; },
+  setPointerCapture(){}, releasePointerCapture(){}, hasPointerCapture:()=>true,
+  getBoundingClientRect:()=>({left:0,top:0,right:1000,bottom:600,width:1000,height:600}),
+  closest:()=>null,
+});
+class WebGLRenderer {
+  constructor(){ renderer=this; }
+  domElement = element();
+  draws = 0;
+  setSize(){} setPixelRatio(){} dispose(){}
+  setAnimationLoop(fn){ this.loop=fn; }
+  render(scene){ this.draws++; scene.updateMatrixWorld(true); this.scene=scene; }
+}
+function frame() {
+  time+=16;
+  for (const [id,fn] of [...frames]) if(frames.delete(id)) fn(time);
+  renderer.loop?.(time);
+}
+class Raycaster extends THREE.Raycaster {
+  setFromCamera(...args){ rays++; return super.setFromCamera(...args); }
+}
+class Probe extends MarginProbe {
+  inspect(...args){ profiles++; return super.inspect(...args); }
+}
+
+// Node loads the TypeScript dependencies directly. Compile only the TSX entry
+// so the component's native event listeners and effect cleanup run unchanged.
+const path = new URL('../src/components/Viewport.tsx',import.meta.url);
+const require = createRequire(path);
+const {outputText} = ts.transpileModule(readFileSync(path,'utf8'), {
+  fileName:'Viewport.tsx',
+  compilerOptions:{module:ts.ModuleKind.CommonJS,target:ts.ScriptTarget.ES2022,jsx:ts.JsxEmit.ReactJSX},
+});
+let effects;
+const modules = {
+  react:{useRef:current=>({current}),useEffect:fn=>effects.push(fn)},
+  three:{...THREE,WebGLRenderer,Raycaster},
+  '../viewer/MarginProbe':{MarginProbe:Probe},
+};
+const exports = {};
+const load = compileFunction(outputText,['require','exports'],{filename:path.pathname});
+load(id=>modules[id]??require(id.startsWith('.')?id+'.ts':id),exports);
+
+function box(size){
+  const g=new THREE.BoxGeometry(size,size,2);
+  return {positions:g.attributes.position.array,normals:g.attributes.normal.array,
+    indices:g.index.array,triangleCount:g.index.count/3,bounds:[-size/2,-size/2,-1,size/2,size/2,1]};
+}
+function mount(options) {
+  globalThis.window=Object.assign(new EventTarget(),{devicePixelRatio:1,requestAnimationFrame,cancelAnimationFrame});
+  const host=element(), directionRef={};
+  effects=[];
+  const root=exports.default({
+    directionRef, mesh:box(14), sourceCounts:[], alpha:{}, view:{id:9}, tooth:46, workingSide:1,
+    marginHandles:[], sculptRadius:.5, transformMode:'translate', crownXray:false,
+    crownTransform:{tx:0,ty:0,tz:0,rx:0,ry:0,rz:0,scale:1},
+    ...options,
+  });
+  root.props.ref.current=host;
+  const label=element();
+  root.props.children.find(child=>child?.type==='output').props.ref.current=label;
+  const cleanup=effects.map(fn=>fn());
+  frame();
+  assert(renderer.draws>0,'initial scene missing');
+  const canvas=renderer.domElement;
+  function send(type,x=500,y=300,extra={}) {
+    const EventClass=type.startsWith('pointer')?PointerEvent:Event;
+    const event=Object.assign(new EventClass(type,{cancelable:true}),{
+      clientX:x,clientY:y,isPrimary:true,pointerType:'mouse',pointerId:1,button:0,buttons:0,...extra,
+    });
+    Object.defineProperty(event,'target',{value:canvas});
+    // Viewport captures pointerdown before the canvas. Moves bubble to window.
+    const route=type==='pointerdown'?[host,canvas,window]:[canvas,host,window];
+    for(const node of route){ node.dispatchEvent(event); if(event.cancelBubble) break; }
+  }
+  function unmount(){
+    cleanup.forEach(fn=>fn?.());
+    assert.equal(frames.size,0,'frame left queued after unmount');
+    assert(!renderer.loop);
+  }
+  return {send,unmount,label,api:window.__aierViewport,direction:directionRef.current};
+}
+
+{
+  const strokes=[], crown=box(6);
+  const {send,api,label,direction,unmount}=mount({
+    crown,showCrown:true,sculptMode:true,localOrbit:true,
+    readings:{prep:false,checkFront:false,values:new Float32Array(crown.positions.length/3).fill(.25)},
+    onSculptStart:()=>strokes.push('start'),onSculpt:()=>strokes.push('sample'),onSculptEnd:()=>strokes.push('end'),
+  });
+  renderer.domElement.dispatchEvent(new Event('webglcontextrestored'));
+  const first=renderer.draws;
+  frame();
+  assert.equal(renderer.draws,first+1,'redraw the scene once after restoring a WebGL context');
+  const initial=renderer.draws;
+  frame(); frame();
+  assert.equal(renderer.draws,initial,'idle viewport should not redraw');
+  rays=0;
+  for(let i=0;i<30;i++) send('pointermove',500+i);
+  assert.equal(rays,0,'hover must wait for the next frame');
+  frame();
+  assert.equal(rays,1,'hover should use only the last position in the frame');
+  assert(api.sculptInfo().cursorVisible);
+  assert(!label.hidden && label.textContent==='0.25 mm','heat value should use the hovered face');
+  const before=direction();
+  send('pointermove'); // queue another hover just before navigation
+  send('pointerdown',500,300,{altKey:true,buttons:1});
+  for(let i=1;i<=5;i++){
+    send('pointermove',500+i*3,300,{altKey:true,buttons:1});
+    frame();
+  }
+  assert(direction()[2] < before[2]-.001,'horizontal local orbit should reveal the crown wall');
+  assert(renderer.draws>initial+1,'camera moves must repaint the scene');
+  assert.equal(rays,1,'no brush ray queries during camera movement');
+  assert(!api.sculptInfo().cursorVisible);
+  assert(label.hidden);
+  send('pointerup',515,300);
+  frame();
+  assert(api.sculptInfo().cursorVisible,'restore preview when rotation ends');
+  assert(!label.hidden);
+  assert.deepEqual(strokes,[]);
+  send('pointerdown',500,300,{buttons:1});
+  assert(label.hidden,'hide stale reading while sculpting');
+  send('pointermove',515,300,{buttons:1});
+  send('pointermove',530,300,{buttons:1});
+  send('pointerup',530,300);
+  assert.deepEqual(strokes,['start','sample','sample','end'],'real strokes retain all samples');
+  frame();
+  assert(!label.hidden,'refresh the reading after the stroke');
+  unmount();
+}
+{
+  const edits=[];
+  const {send,api,unmount}=mount({
+    focus:box(6),marginView:true,marginEditMode:true,marginAxis:[0,0,1],marginTool:'point',
+    marginPoints:Float32Array.of(2,0,1, 0,2,1, -2,0,1, 0,-2,1),marginHandles:[0,1,2,3],
+    onMoveHandle:i=>edits.push(i),onMarginEnd:cancelled=>edits.push(cancelled),
+  });
+  profiles=0;
+  send('pointermove');
+  send('pointerdown',500,300,{button:2,buttons:2});
+  send('pointermove',510,310,{buttons:2});
+  frame();
+  assert.equal(profiles,0,'no margin preview during pan');
+  send('pointerup',510,310,{button:2});
+  frame();
+  assert.equal(profiles,1,'restore margin preview after pan');
+  send('wheel',510,310,{deltaY:-120,deltaMode:0});
+  frame(); frame();
+  assert.equal(profiles,1,'wheel navigation should not inspect a moving surface');
+  // A handle drag should interrupt the ongoing zoom and retain its final sample.
+  const [[x,y]]=api.handleScreenPositions();
+  send('pointerdown',x,y,{buttons:1});
+  send('pointermove',x+8,y,{buttons:1});
+  frame();
+  send('pointermove',x+16,y,{buttons:1});
+  send('pointerup',x+16,y);
+  assert.deepEqual(edits,[0,0,false],'flush the final handle position before committing the edit');
+  send('pointerdown',x,y,{buttons:1});
+  send('pointermove',x+10,y,{buttons:1});
+  window.dispatchEvent(new Event('blur'));
+  frame();
+  assert.deepEqual(edits,[0,0,false,true],'focus loss should cancel the pending handle edit');
+  unmount();
+}
+{
+  const seeds=[];
+  const {send,unmount}=mount({focus:box(6),showModel:true,onPickSeed:p=>seeds.push(p)});
+  let archQueries=0,arch;
+  renderer.scene.traverse(obj=>{
+    if(obj.isMesh && Array.isArray(obj.material)) arch=obj;
+  });
+  assert(arch,'full arch mesh missing');
+  arch.raycast=()=>{archQueries++};
+  send('pointerdown',500,300,{buttons:1});
+  send('pointerup');
+  assert.equal(seeds.length,1);
+  assert.equal(archQueries,0,'do not traverse the arch when the focused tooth is available');
+  unmount();
+}
+{
+  const file = new URL('../src/components/Workbench.tsx',import.meta.url);
+  const {outputText} = ts.transpileModule(readFileSync(file,'utf8'), {
+    fileName:'Workbench.tsx',
+    compilerOptions:{module:ts.ModuleKind.CommonJS,target:ts.ScriptTarget.ES2022,jsx:ts.JsxEmit.ReactJSX},
+  });
+  const workbench = {}, ids = [];
+  compileFunction(outputText,['require','exports'])(id=>id==='./Icon'?{}:require(id),workbench);
+  const buttons = workbench.Views({onView:id=>ids.push(id)}).props.children;
+  assert.deepEqual(buttons.map(b=>b.props['aria-label']),['正视图','后视图','顶视图','低视图','左视图','右视图']);
+  buttons.forEach(b=>b.props.onClick());
+  assert.deepEqual(ids,[0,1,2,3,4,5]);
+}
+{
+  const geometry=new THREE.BufferGeometry();
+  geometry.setAttribute('position',new THREE.Float32BufferAttribute([
+    -2,-1,0, 0,1,0, 2,-1,0, 10,0,1, 12,1,1, 11,0,2,
+  ],3));
+  geometry.setIndex([0,1,2,3,4,5]);
+  geometry.addGroup(0,3,0);
+  geometry.addGroup(3,3,1);
+  const layers=[new THREE.MeshBasicMaterial(),new THREE.MeshBasicMaterial()];
+  const scan=new THREE.Mesh(geometry,layers);
+  scan.position.set(1,2,3);
+  layers[1].visible=false;
+  assert.deepEqual(visibleBounds([scan]).getCenter(new THREE.Vector3()).toArray(),[1,2,3]);
+  layers[1].visible=true;
+  assert.equal(visibleBounds([scan]).max.x,13);
+  geometry.setIndex([0,1,2,3,3,3]);
+  assert.equal(visibleBounds([scan]).max.x,3,'masked faces must no longer contribute to the bounds');
+}
+const directions = [[0,-1,0],[0,1,0],[0,0,1],[0,0,-1],[-1,0,0],[1,0,0]];
+let presetDistance;
+for(const [id,expected] of directions.entries()) {
+  const crown=box(6);
+  for(let i=0;i<crown.positions.length;i+=3) crown.positions[i]+=4;
+  const {direction,api,unmount}=mount({view:{id,animate:true},showModel:true,alpha:{source0:0},crown,showCrown:true});
+  for(let i=0;i<12;i++) frame();
+  assert(new THREE.Vector3(...direction()).distanceTo(new THREE.Vector3(...expected))<1e-8);
+  const [x,y]=api.modelScreenPoint([4,0,0]);
+  assert(Math.hypot(x-500,y-300)<1e-6,'hidden scan should not contribute to framing');
+  const camera=renderer.scene.children.find(obj=>obj.isCamera);
+  const distance=camera.position.distanceTo(new THREE.Vector3(4,0,0));
+  presetDistance ??= distance;
+  assert(Math.abs(distance-presetDistance)<1e-6,'presets should share a scale');
+  for(let i=0;i<crown.positions.length;i+=3) {
+    const [sx,sy]=api.modelScreenPoint(crown.positions.subarray(i,i+3));
+    assert(sx>1 && sx<999 && sy>1 && sy<599,'fit the entire visible model');
+  }
+  const anterior=api.modelScreenPoint([4,-2,0]);
+  if(id===2) assert(anterior[1]>300);
+  if(id===3) assert(anterior[1]<300);
+  if(id===4) assert(anterior[0]>500);
+  if(id===5) assert(anterior[0]<500);
+  unmount();
+}
+{
+  const samples=[];
+  const {send,api,direction,unmount}=mount({
+    crown:box(6),showCrown:true,sculptMode:true,deformBrush:true,sculptStrength:.35,
+    onSculptStart:()=>{},onSculpt:(_,delta)=>samples.push(delta),onSculptEnd:()=>samples.push('end'),
+  });
+  send('pointermove'); frame();
+  const cursor=api.sculptInfo().cursorPosition;
+  send('pointerdown',500,300,{buttons:1});
+  send('pointermove',526,305,{buttons:1}); frame();
+  assert.notDeepEqual(api.sculptInfo().cursorPosition,cursor);
+  assert(Math.abs(new THREE.Vector3(...samples[0]).dot(new THREE.Vector3(...direction())))<1e-7);
+  send('pointercancel');
+  assert.equal(samples.at(-1),'end');
+  assert(!api.sculptInfo().cursorVisible);
+  unmount();
+}
+for(const side of [-1,1]) {
+  const crown = box(6);
+  const preview=makeChannel(crown.bounds,side,null,[0,0],.75,4);
+  const tilts=[],hits=[];
+  const {send,api,direction,unmount}=mount({
+    view:{id:side<0?3:2},workingSide:side,crown,showCrown:true,channelPreview:preview,
+    onChannelPick:p=>hits.push(p),onChannelTilt:p=>tilts.push(p),
+  });
+  const before=direction();
+  let handle;
+  renderer.scene.traverse(obj=>{if(obj instanceof ChannelHandle) handle=obj});
+  const initialColor=handle.children[0].material.color.getHex();
+  send('pointerdown',500,300,{buttons:1});
+  assert.notEqual(handle.children[0].material.color.getHex(),initialColor);
+  send('pointermove',533,321,{buttons:1});
+  assert(Math.hypot(...tilts[0])>0);
+  send('pointercancel');
+  assert.deepEqual(tilts.at(-1),[0,0]);
+  send('pointerdown',500,300,{buttons:1});
+  send('pointermove',526,318,{buttons:1});
+  window.dispatchEvent(Object.assign(new KeyboardEvent('keydown'),{key:'Escape'}));
+  send('pointerup',526,318);
+  assert.deepEqual(tilts.at(-1),[0,0],'Escape rolls back the preview');
+  send('pointerdown',500,300,{buttons:1});
+  send('pointermove',530,318,{buttons:1});
+  send('pointerup',530,318);
+  assert.deepEqual(direction(),before,'tilting cannot rotate the camera');
+  assert.equal(handle.children[0].material.color.getHex(),initialColor);
+  assert.equal(hits.length,0);
+  const tilted=makeChannel(crown.bounds,side,null,tilts.at(-1),.75,4);
+  handle.updatePreview(tilted);
+  const axis=new THREE.Vector3(...tilted.axis);
+  assert(axis.z*side>0);
+  assert(axis.clone().add(new THREE.Vector3(...tilted.cut.dir)).length()<1e-9);
+  const tip=handle.children[1].getWorldPosition(new THREE.Vector3());
+  assert(tip.distanceTo(axis.clone().multiplyScalar(2))<1e-6);
+  const p=api.modelScreenPoint([-2,1,side]);
+  send('pointerdown',...p,{buttons:1}); send('pointerup',...p);
+  assert.equal(hits.length,1);
+  const moved=makeChannel(crown.bounds,side,throughPoint(tilted,hits[0]),tilted.tilt,.75,12);
+  const line=new THREE.Ray(new THREE.Vector3(...moved.cut.origin),new THREE.Vector3(...moved.cut.dir));
+  assert(line.distanceToPoint(new THREE.Vector3(...hits[0]))<1e-6,'tilted axis must pass through the picked surface');
+  assert.deepEqual(tilted.cut,makeChannel(crown.bounds,side,null,tilted.tilt,.75,10).cut);
+  unmount();
+}
+for (const picking of [false,true]) {
+  const {send,api,unmount}=mount({
+    crown:box(6),showCrown:true,localOrbit:true,onPickSeed:picking?()=>{}:undefined,
+  });
+  const point=[1,0,1], initial=api.modelScreenPoint(point);
+  assert(Math.hypot(initial[0]-500,initial[1]-300)>10);
+  send('dblclick',...initial);
+  for(let i=0;i<15;i++) frame();
+  const [x,y]=api.modelScreenPoint(point);
+  const [u,v]=picking?initial:[500,300];
+  assert(Math.hypot(x-u,y-v)<.01,picking?'double-click must respect seed mode':'double-click should center the hit');
+  unmount();
+}
+console.log('PASS six views, scan masks, hover, idle drawing, strokes, local pull, channel tilt/cancel, margin drag and focus');

@@ -59,6 +59,14 @@ export async function checkWallImport(call,initial,tooth) {
   unmarked.fill(0,0,80);
   const fallback=await read(unmarked);
   assert(!fallback.wall.zoned && fallback.wall.min>0.1);
+  if (tooth===16) {
+    // At vertex 8138 the unlabelled normal ray grazes two adjacent inner
+    // faces. It must not be certified as a measured wall, even though a
+    // farther outer surface exists along the same ray.
+    const map=await call('crown_thickness_map',{threshold:0.5});
+    assert(map.values[8138]<0 && fallback.wall.valid<fallback.wall.total);
+    assert(fallback.issues.includes('存在无法测厚区域'));
+  }
   const changed=initial.slice();
   changed[8]^=1;
   assert(!(await read(changed)).wall.zoned);

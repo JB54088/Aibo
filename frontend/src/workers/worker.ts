@@ -2,6 +2,7 @@
 // 所有对 aier-core（wasm-bindgen 产物）的调用都在 Worker 内进行，避免阻塞 UI。
 
 import {reviewCrown, type ReviewRequest, type Feature} from '../lib/crownReview';
+import type {LiveRequest, LiveSamples} from '../lib/liveContacts';
 import init, {
   version,
   ping,
@@ -21,6 +22,7 @@ import init, {
   type ImportedMesh,
   type MarginTracerHandle,
   type CrownEditor,
+  type LiveContactMap,
   type AxisUndercutResult,
   type HeatmapResult,
 } from '../wasm/aier_core.js';
@@ -163,6 +165,7 @@ export interface CrownPlacementData {
 
 /// 局部雕刻 / 撤销 / 重置后返回的主线程数据：几何索引不变，只需更新顶点坐标与法线。
 export interface SculptResult {
+  live?: LiveSamples;
   crownPositions: Float32Array;
   crownNormals: Float32Array;
   minThicknessMm: number;
@@ -174,6 +177,7 @@ export interface SculptResult {
 
 /// 导入牙冠模型（直接编辑）的结果：打开 / 雕刻 / 变换 / 撤销 / 重置共用。
 export interface EditResult {
+  live?: LiveSamples;
   outerOffset?: number;
   positions: Float32Array;
   normals: Float32Array;
@@ -218,6 +222,46 @@ let reconEditor: CrownEditor | null = null;
 /// 任务 9：已生成牙冠的自由网格编辑器（冠编辑：变形 / 螺丝通道）。为空时检测与导出走 marginTracer。
 let crownEdit9: CrownEditor | null = null;
 let crownRevision=0;
+// Keep only the selected measurement's immutable scan/BVH in WASM. Any
+// change of case, tooth or prescription replaces it, even at equal mesh size.
+let liveProbe: {key:string; map:LiveContactMap} | undefined;
+function clearLiveProbe() {
+  liveProbe?.map.free();
+  liveProbe = undefined;
+}
+
+function getProbe({side,tooth,opposing}:Pick<LiveRequest,'side'|'tooth'|'opposing'>) {
+  const key = [side,tooth,opposing].join(':');
+  if (liveProbe?.key === key) return liveProbe.map;
+  clearLiveProbe();
+  const map = side === 'occlusion'
+    ? sources.length === 2 && opposing !== undefined
+      ? sources[opposing]?.live_opposition(isUpperTooth(tooth)) : undefined
+    : !crownEditor ? marginTracer?.live_neighbor(side === 'mesial' ? 0 : 1) : undefined;
+  if (map) liveProbe = {key,map};
+  return map;
+}
+
+function attachLive(out:EditResult|SculptResult, request:LiveRequest|undefined, transfer:Transferable[]) {
+  if (!request) {
+    clearLiveProbe();
+    return;
+  }
+  // The brush is already committed. A missing measurement must not turn a
+  // valid geometry result into a failed stroke or an apparent zero gap.
+  try {
+    const map = getProbe(request);
+    if (!map) return;
+    const ed = crownEditor ?? crownEdit9;
+    const values = ed ? map.edited(ed) : marginTracer ? map.generated(marginTracer) : undefined;
+    if (!values?.length) return;
+    out.live = {values,sampled:map.sampled};
+    transfer.push(values.buffer);
+  } catch (error) {
+    clearLiveProbe();
+    console.warn('接触预览不可用，将在笔画完成后复核', error);
+  }
+}
 /// 任务 9：reconEditor 编辑过选中牙网格后置脏，下次识别边缘线 / 就位道分析前同步句柄。
 let toothStale = false;
 // 模型笔刷会改变包围盒。用原始分片编号验证邻牙归属，局部截取不猜测牙号。
@@ -637,6 +681,7 @@ export type CoreRequest =
       id: number;
       method: 'sculpt_crown';
       args: {
+        live?: LiveRequest;
         mode: number;
         hit: number[];
         delta: number[];
@@ -644,7 +689,7 @@ export type CoreRequest =
         strength: number;
       };
     }
-  | { id: number; method: 'shell_brush'; args: { mode:number; hit:number[]; delta:number[]; radius:number; strength:number } }
+  | { id: number; method: 'shell_brush'; args: { live?:LiveRequest; mode:number; hit:number[]; delta:number[]; radius:number; strength:number } }
   | { id: number; method: 'undo_sculpt' }
   | { id: number; method: 'reset_sculpt' }
   | { id: number; method: 'sculpt_begin_stroke' }
@@ -654,6 +699,7 @@ export type CoreRequest =
       id: number;
       method: 'crown_sculpt';
       args: {
+        live?: LiveRequest;
         hit: number[];
         delta: number[];
         radius: number;
@@ -699,6 +745,10 @@ self.onmessage = async (event: MessageEvent<CoreRequest>) => {
     let result: unknown;
     let fittedTemplate: Float64Array | undefined;
     let transfer: Transferable[] = [];
+    if (['open_stl','open_mesh','append_mesh','select_tooth','select_shell','extract_component','design_crown',
+      'recon_edit','recon_reset','recon_undo','crown_editor_open','crown_screw_channel'].includes(req.method)) {
+      clearLiveProbe();
+    }
     switch (req.method) {
       case 'version':
         result = version();
@@ -986,7 +1036,11 @@ self.onmessage = async (event: MessageEvent<CoreRequest>) => {
             ? sources[a.opposing]
             : pickOpposing(a.tooth);
         const dz = isUpperTooth(a.tooth) ? -1 : 1;
-        const heat = target.occlusion_map(opp, 0, 0, dz, a.threshold);
+        const probe = !a.prep && getProbe({side:'occlusion',tooth:a.tooth,opposing:a.opposing});
+        const ed = crownEditor ?? crownEdit9;
+        const heat = probe && ed ? probe.measure_edited(ed,a.threshold)
+          : probe && marginTracer ? probe.measure_generated(marginTracer,a.threshold)
+          : target.occlusion_map(opp, 0, 0, dz, a.threshold);
         const packed = packHeatmap(heat);
         result = packed.out;
         transfer = packed.transfer;
@@ -1424,6 +1478,9 @@ self.onmessage = async (event: MessageEvent<CoreRequest>) => {
       }
       default:
         throw new Error(`unknown method: ${(req as { method: string }).method}`);
+    }
+    if (req.method==='sculpt_crown' || req.method==='shell_brush' || req.method==='crown_sculpt') {
+      attachLive(result as SculptResult|EditResult,req.args.live,transfer);
     }
     if(crownEditor && ['crown_editor_open','crown_reset','crown_undo','crown_transform','crown_sculpt','crown_screw_channel','crown_deform'].includes(req.method)){
       (result as EditResult).outerOffset=crownEditor.outer_offset;

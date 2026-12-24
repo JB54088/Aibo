@@ -7,6 +7,7 @@ use std::collections::{HashMap, HashSet};
 
 #[path = "review.rs"]
 mod review;
+pub(super) use review::anatomical_vertices;
 
 use dentcraft_mesh::{Bvh, TriMesh};
 use glam::DVec3;
@@ -21,7 +22,7 @@ use super::{
 /// 编辑历史记录：顶点改动用坐标快照，拓扑改动用整网格快照。
 pub(crate) enum CrownUndo {
     Verts(Vec<(u32, DVec3)>),
-    Mesh(TriMesh, usize),
+    Mesh(TriMesh, usize, Vec<usize>),
 }
 
 // ===========================================================================
@@ -474,7 +475,7 @@ fn orthonormal_basis(d: DVec3) -> (DVec3, DVec3) {
 #[wasm_bindgen]
 pub struct HeatmapResult {
     colors: Vec<f32>,
-    values: Vec<f32>,
+    pub(super) values: Vec<f32>,
     min: f64,
     max: f64,
     mean: f64,
@@ -715,8 +716,10 @@ fn thickness_heatmap(mesh: &TriMesh, threshold: f64) -> Result<HeatmapResult, Js
     let mut colors = vec![0.0f32; n * 3];
     let mut valid = vec![false; n];
     let (mut min_v, mut max_v, mut sum_v, mut count) = (f64::INFINITY, 0.0f64, 0.0f64, 0u32);
+    let adjacency = mesh.vertex_adjacency();
     for i in 0..n {
-        let t = review::wall_exit(mesh, &bvh, i, normals[i], orientation).unwrap_or(-1.);
+        let t = review::wall_exit(mesh, &bvh, adjacency.neighbors(i as u32), i, normals[i], orientation)
+            .unwrap_or(-1.);
         if t > 0.0 {
             values[i] = t as f32;
             valid[i] = true;
@@ -775,13 +778,13 @@ fn thickness_heatmap(mesh: &TriMesh, threshold: f64) -> Result<HeatmapResult, Js
 
 /// 咬合热力图：沿 `dir` 向对颌投射，返回逐顶点间隙 + 颜色 + 接触 / 穿透统计。
 ///
-/// `indices` 为参与检测的顶点（牙冠外表面），`outer_offset` 之前的内表面顶点保持中性色。
-fn occlusion_heatmap(
+/// 只检测外表面，`outer_offset` 之前的内表面顶点保持中性色。
+pub(super) fn occlusion_heatmap(
     mesh: &TriMesh,
     opposing: &TriMesh,
     dir: DVec3,
     threshold: f64,
-    indices: &[usize],
+    bvh: &Bvh,
     outer_offset: usize,
 ) -> Result<HeatmapResult, JsValue> {
     if mesh.is_empty() {
@@ -792,7 +795,6 @@ fn occlusion_heatmap(
             "未找到对颌模型：请通过「叠加导入」加入对颌（同一坐标系）后重试",
         ));
     }
-    let bvh = Bvh::build(opposing);
     let n = mesh.positions.len();
     let mut values = vec![f32::NAN; n];
     let mut colors = vec![0.0f32; n * 3];
@@ -812,7 +814,7 @@ fn occlusion_heatmap(
         .map(|p| p.dot(dir))
         .fold(f64::INFINITY, f64::min)
         - 1.0;
-    for &vi in indices {
+    for vi in outer_offset..n {
         let p = mesh.positions[vi];
         let back = p.dot(dir) - origin_plane;
         let Some(hit) = bvh.raycast(opposing, p - dir * back, dir) else {
@@ -975,7 +977,7 @@ fn limit_deformation(mesh: &TriMesh, moved: &mut Vec<(u32, DVec3, DVec3)>) {
 }
 
 /// 几何折叠检查：被移动顶点涉及的所有三角面，法线不得翻转或退化。
-fn check_no_fold(mesh: &TriMesh, moved: &[(u32, DVec3, DVec3)]) -> Result<(), JsValue> {
+pub(super) fn check_no_fold(mesh: &TriMesh, moved: &[(u32, DVec3, DVec3)]) -> Result<(), JsValue> {
     if moved.is_empty() {
         return Ok(());
     }
@@ -1002,7 +1004,7 @@ fn check_no_fold(mesh: &TriMesh, moved: &[(u32, DVec3, DVec3)]) -> Result<(), Js
             ));
         }
     }
-    Ok(())
+    super::crown_quality::check_moves(mesh, moved)
 }
 
 impl CrownEditor {
@@ -1020,17 +1022,57 @@ impl CrownEditor {
         locked
     }
 
+    pub(super) fn brush_moves(&mut self, stamp: super::brush::Stamp) -> Vec<(u32, DVec3, DVec3)> {
+        if self.brush_surface.is_none() {
+            if self.shell.is_none() {
+                self.imported_guard = self.imported_shell();
+            }
+            let guard = self.shell.as_ref().or(self.imported_guard.as_ref());
+            self.brush_surface = Some(super::brush::Surface::new(
+                &self.mesh,
+                self.outer_offset,
+                guard.map_or(&[][..], |g| g.margin.as_slice()),
+                &self.anchors,
+            ));
+        }
+        let surface = self.brush_surface.as_mut().unwrap();
+        let mut moved = surface.proposals(&self.mesh, stamp);
+        if let Some(g) = self.shell.as_ref().or(self.imported_guard.as_ref()) {
+            // Proposals already exclude the lining and seams. Re-evaluate the
+            // thickness with current normals only where the brush will move.
+            Self::guard_wall(&mut moved, g, |i| surface.normal(&self.mesh, i));
+        }
+        moved
+    }
+
     fn constrain_shell(&self, moved: &mut Vec<(u32, DVec3, DVec3)>) {
-        let Some(g) = &self.shell else { return };
+        let reconstructed = if self.shell.is_none() && self.imported_guard.is_none() {
+            self.imported_shell()
+        } else {
+            None
+        };
+        let Some(g) = self.shell.as_ref()
+            .or(self.imported_guard.as_ref())
+            .or(reconstructed.as_ref())
+        else {
+            return;
+        };
         let locked = self.protected();
         let normals = self.mesh.vertex_normals();
+        moved.retain(|(i, _, _)| !locked[*i as usize]);
+        Self::guard_wall(moved, g, |i| normals[i as usize]);
+    }
+
+    fn guard_wall(
+        moved: &mut Vec<(u32, DVec3, DVec3)>,
+        g: &super::ShellGuard,
+        normal: impl Fn(u32) -> DVec3,
+    ) {
         moved.retain_mut(|(i, p, q)| {
-            let k = *i as usize;
-            if locked[k]
-                || super::point_polyline_distance(*p, &g.margin) < super::SCULPT_LOCK_DISTANCE_MM
-            {
+            if super::point_polyline_distance(*p, &g.margin) < super::SCULPT_LOCK_DISTANCE_MM {
                 return false;
             }
+            let n = normal(*i);
             let Some(start) = g.bvh.closest_point(&g.inner, *p) else {
                 return false;
             };
@@ -1042,7 +1084,7 @@ impl CrownEditor {
                 if let Some(h) = g.bvh.closest_point(&g.inner, *q) {
                     let min = g
                         .params
-                        .required_thickness(h.point, normals[k], g.axis, &g.margin);
+                        .required_thickness(h.point, n, g.axis, &g.margin);
                     if h.distance >= min.min(start.distance) {
                         return (*q - *p).length() > 1e-7;
                     }
@@ -1066,6 +1108,7 @@ impl CrownEditor {
             self.mesh.positions[i as usize] = target;
             entry.push((i, old));
         }
+        self.brush_surface = None;
         self.record_undo(CrownUndo::Verts(entry));
         self.stroke_active = false;
         self.stroke_entry_open = false;
@@ -1096,7 +1139,7 @@ fn cut_screw_channel(
     origin: DVec3,
     dir: DVec3,
     radius: f64,
-) -> Result<(TriMesh, usize), JsValue> {
+) -> Result<(TriMesh, usize, Vec<u32>), JsValue> {
     let radial = |p: DVec3| -> (f64, f64) {
         let w = p - origin;
         let t = w.dot(dir);
@@ -1316,7 +1359,7 @@ fn cut_screw_channel(
             "螺丝通道切割后网格未能保持水密，请调整通道位置或半径后重试",
         ));
     }
-    Ok((out, remaining))
+    Ok((out, remaining, map))
 }
 
 #[wasm_bindgen]
@@ -1613,41 +1656,13 @@ impl CrownEditor {
         {
             return Err(JsValue::from_str("雕刻参数无效"));
         }
-        let pos = &self.mesh.positions;
-        let normals = self.mesh.vertex_normals();
-        let near = (self.outer_offset..pos.len())
-            .min_by(|&a, &b| {
-                pos[a]
-                    .distance_squared(hit)
-                    .total_cmp(&pos[b].distance_squared(hit))
-            })
-            .ok_or_else(|| JsValue::from_str("外表面缺失"))?;
-        let plane = normals[near];
-        let adj = self
-            .adjacency
-            .get_or_insert_with(|| build_vertex_adjacency(&self.mesh));
-        let mut moved = Vec::new();
-        for i in self.outer_offset..pos.len() {
-            let p = pos[i];
-            let fall = 1. - p.distance_squared(hit) / radius.powi(2);
-            if fall <= 0. {
-                continue;
-            }
-            let normal = normals[i];
-            let motion = match mode {
-                1 => normal * 0.055,
-                2 => -normal * 0.055,
-                3 if !adj[i].is_empty() => {
-                    let mean = adj[i].iter().map(|&v| pos[v as usize]).sum::<DVec3>()
-                        / adj[i].len() as f64;
-                    normal * (mean - p).dot(normal)
-                }
-                4 => plane * (hit - p).dot(plane).clamp(-0.08, 0.08),
-                _ => delta,
-            };
-            moved.push((i as u32, p, p + motion * (strength * fall * fall)));
-        }
-        self.constrain_shell(&mut moved);
+        let mut moved = self.brush_moves(super::brush::Stamp {
+            hit,
+            delta,
+            radius,
+            strength,
+            mode,
+        });
         limit_deformation(&self.mesh, &mut moved);
         if moved.is_empty() {
             return Err(JsValue::from_str("此处为受保护区域或没有有效位移"));
@@ -1689,12 +1704,20 @@ impl CrownEditor {
         let origin = DVec3::new(ox, oy, oz);
         let old = self.mesh.clone();
         let offset = self.outer_offset;
-        let (next, remaining) = cut_screw_channel(&self.mesh, offset, origin, dir, radius)?;
+        let (next, remaining, map) = cut_screw_channel(&self.mesh, offset, origin, dir, radius)?;
+        super::crown_quality::check_surface(&next)?;
+        let anchors = std::mem::take(&mut self.anchors);
+        self.anchors = anchors
+            .iter()
+            .filter_map(|&i| (map[i] != u32::MAX).then_some(map[i] as usize))
+            .collect();
         self.outer_offset = remaining;
         self.mesh = next;
         self.closed = self.mesh.is_closed();
         self.adjacency = None;
-        self.record_undo(CrownUndo::Mesh(old, offset));
+        self.brush_surface = None;
+        self.imported_guard = None;
+        self.record_undo(CrownUndo::Mesh(old, offset, anchors));
         self.stroke_active = false;
         self.stroke_entry_open = false;
         Ok(self.result())
@@ -1740,13 +1763,12 @@ impl CrownEditor {
         if dir.length_squared() < 1e-18 {
             return Err(JsValue::from_str("咬合方向无效"));
         }
-        let indices: Vec<usize> = (self.outer_offset..self.mesh.positions.len()).collect();
         occlusion_heatmap(
             &self.mesh,
             &opposing.mesh,
             dir.normalize(),
             threshold,
-            &indices,
+            &Bvh::build(&opposing.mesh),
             self.outer_offset,
         )
     }
@@ -1952,6 +1974,8 @@ impl MarginTracerHandle {
         let cache = self.crown_cache.as_ref().unwrap();
         let inner = cache.inner.mesh.clone();
         editor.outer_offset = cache.outer_offset;
+        editor.anchors = anatomical_vertices(cache);
+        editor.original_anchors.clone_from(&editor.anchors);
         editor.shell = Some(super::ShellGuard {
             bvh: Bvh::build(&inner),
             inner,
@@ -2013,13 +2037,12 @@ impl MarginTracerHandle {
             .as_ref()
             .ok_or_else(|| JsValue::from_str("请先生成内表面与牙冠，再检测咬合"))?;
         let offset = cache.outer_offset;
-        let indices: Vec<usize> = (offset..cache.built.mesh.positions.len()).collect();
         occlusion_heatmap(
             &cache.built.mesh,
             &opposing.mesh,
             dir.normalize(),
             threshold,
-            &indices,
+            &Bvh::build(&opposing.mesh),
             offset,
         )
     }

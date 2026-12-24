@@ -2,6 +2,7 @@ import {useEffect, useMemo, useState} from 'react';
 import {excursions, type Guidance} from '../lib/jawMotion';
 import type {CoreClient} from '../services/coreClient';
 import type {CrownReview,Feature} from '../lib/crownReview';
+import type {LiveOverlay} from '../lib/liveContacts';
 import {Stepper} from './Workbench';
 import '../styles/review.css';
 
@@ -33,18 +34,21 @@ export function useCrownReview(input:Input) {
   return {review:busy?undefined:current?.value,error:current?.error,recheck:()=>setRetry(n=>n+1)};
 }
 
-export const mm=(d:number|null|undefined)=>d==null?'未测':d.toFixed(3)+' mm';
+export const mm=(d:number|null|undefined)=>d==null||!Number.isFinite(d)?'未测':d.toFixed(3)+' mm';
 
-export function ContactPanel({report,error,side,change,recheck,adapt,disabled,status}:{
+export function ContactPanel({report,error,side,change,recheck,adapt,disabled,status,preview}:{
   report?:CrownReview;error?:string;side:'mesial'|'distal';change:(side:'mesial'|'distal')=>void;
+  preview?:LiveOverlay;
   recheck:()=>void;adapt:()=>void;disabled:boolean;status:string|null
 }) {
   const item=report?.[side];
   return <div className="inspect-body review">
     <div className="mode-row">{(['mesial','distal'] as const).map(s=>
       <button key={s} onClick={()=>change(s)} aria-pressed={s===side}>{s==='mesial'?'近中':'远中'}<br/>
-        <strong>{mm(report?.[s]?.minimum)}</strong></button>)}</div>
-    {!report?<p role="status">{error||'正在复测当前牙冠…'}</p>:item?<><div className="map-label">
+        <strong>{mm(preview?.request.side===s?preview.min:report?.[s]?.minimum)}</strong></button>)}</div>
+    {preview?<><p role="status">{preview.valid?'顶点距离预览，松开后复测接触面':'未测得有效距离，松开后重新检测'}</p>
+      <div className="contact-key"><span>偏紧</span><span>目标 ±0.02</span><span>偏松</span></div></>:
+      !report?<p role="status">{error||'正在复测当前牙冠…'}</p>:item?<><div className="map-label">
       <span>目标 {mm(report.target.proximal)}</span><span>相交约 {item.area.toFixed(2)} mm²</span></div>
       <div className="contact-key"><span>偏紧</span><span>目标 ±0.02</span><span>偏松</span></div>
       <small>三维有符号距离，负值表示相交。远处不着色，悬停查看顶点值。</small></>:
@@ -100,7 +104,8 @@ export function ReviewPanel({r,error,retry}:{r?:CrownReview;error?:string;retry:
     {r.paths?.map(p=><div className="map-label" key={p.motion}>
       <span>{excursions[p.motion].label} {p.at?.toFixed(2)} mm</span>
       <b className={p.negatives?'negative':''}>{mm(p.min)}{p.negatives?' · '+p.negatives+' 点':''}</b></div>)}
-    {r.issues.length>0?<p className="warn-box" role="status">{r.issues.join('、')}。仅导出待复核草稿。</p>:
+    {r.issues.length>0?<p className="warn-box" role="status">{r.issues.join('、')}。{r.selfIntersection||!r.closed?
+      '请撤销或修复后重新复核，当前网格无法导出。':'仅导出待复核草稿。'}</p>:
       <p className="hint">自动检查完成，请人工确认。</p>}
     <button className="line-action" onClick={retry}>重新复核</button>
   </div>;

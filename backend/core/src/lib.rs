@@ -4,6 +4,7 @@
 //! 前端只看到扁平的 `wasm-bindgen` 导出函数，不关心内部是哪个 crate 做的。
 
 mod api;
+mod intersections;
 
 use wasm_bindgen::prelude::*;
 

@@ -1,5 +1,5 @@
 import * as THREE from 'three';
-import { MarginSurface, sectionFrame, snapShoulder } from '../lib/marginSection.ts';
+import { getSurface, sectionFrame, snapShoulder } from '../lib/marginSection.ts';
 
 export type MarginScene = {
   focusObj: THREE.Mesh | null;
@@ -16,7 +16,6 @@ export type MarginScene = {
 /** The local trace and its enlarged, axis-aligned 2D view share the same polyline. */
 export class MarginProbe {
   private readonly raycaster = new THREE.Raycaster();
-  private readonly surfaces = new WeakMap<THREE.BufferGeometry, MarginSurface>();
   private readonly trace = new THREE.Line(new THREE.BufferGeometry(),
     new THREE.LineBasicMaterial({ color: 0xef1015, transparent: true, depthTest: false, depthWrite: false }));
   private readonly arcGrip = new THREE.Mesh(new THREE.SphereGeometry(1,20,14),
@@ -60,13 +59,7 @@ export class MarginProbe {
   }
 
   private surface(object: THREE.Mesh) {
-    const geometry = object.geometry;
-    let surface = this.surfaces.get(geometry);
-    if (!surface || surface.indices !== geometry.index || surface.positions !== geometry.getAttribute('position')) {
-      surface = new MarginSurface(geometry);
-      this.surfaces.set(geometry, surface);
-    }
-    return surface;
+    return getSurface(object.geometry);
   }
 
   private modelRay(cursor: THREE.Vector2) {

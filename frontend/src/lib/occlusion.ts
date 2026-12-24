@@ -1,6 +1,7 @@
 // The colour range is a display choice. It never changes the contact threshold,
 // direction of measurement, solver inputs or the crown itself.
-export function occlusionMap(values: Float32Array, threshold: number, nearOnly: boolean, fixedLimit?:number) {
+export function occlusionMap(values: Float32Array, threshold: number, nearOnly: boolean, fixedLimit?:number,
+  previous?:{values:Float32Array; colors:Float32Array; limit:number}) {
   let min = Infinity;
   let valid = 0;
   let near = 0;
@@ -16,9 +17,13 @@ export function occlusionMap(values: Float32Array, threshold: number, nearOnly: 
   const limit = nearOnly ? threshold : fixedLimit ?? Math.ceil(Math.max(
     1, threshold + 0.5, (valid ? min : 0) + 1.5
   ) * 10) / 10;
-  const colors = new Float32Array(values.length * 3);
+  // The caller supplies the prior frame only for the same threshold and
+  // visibility mode. A changed automatic scale invalidates every colour.
+  const cached = previous?.limit===limit && previous.values.length===values.length ? previous : null;
+  const colors = cached ? cached.colors.slice() : new Float32Array(values.length * 3);
   for (let i=0; i<values.length; i++) {
     const v = values[i];
+    if (cached && Object.is(cached.values[i],v)) continue;
     let r = 1, g = 0.95, b = 0.8;
     if (Number.isFinite(v) && v < 99) {
       if (v < 0) {
