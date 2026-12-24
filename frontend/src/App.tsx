@@ -281,7 +281,10 @@ export default function App() {
   const directionRef=useRef<(() => number[] | undefined) | null>(null);
   const [tool, setTool] = useState<Tool | null>(null);
   const [group, setGroup] = useState(0);
-  const [view, setView] = useState({ id: 8 });
+  const [view, setView] = useState<{ id: number; animate?: boolean }>({ id: 8 });
+  const [orbitMode, setOrbitMode] = useState('auto');
+  const [rotationSpeed, setRotationSpeed] = useState(1);
+  const [zoomSpeed, setZoomSpeed] = useState(1);
   const [workingSide, setWorkingSide] = useState(-1);
   const [alpha, setAlpha] = useState<Record<string, number>>({});
   const [layerOpen, setLayerOpen] = useState(window.innerWidth > 760);
@@ -490,10 +493,13 @@ export default function App() {
           client.call<string>('ping', { ms: 42 }),
           client.call<string>('algorithm_stack'),
         ]);
+        if (clientRef.current !== client) return;
         setCoreVersion(version);
         setCorePing(ping);
         setCoreStack(stack);
       } catch (err) {
+        // StrictMode can dispose the first worker before its startup RPCs finish.
+        if (clientRef.current !== client) return;
         setError(err instanceof Error ? err.message : String(err));
       }
     })();
@@ -3789,6 +3795,9 @@ export default function App() {
               marginHandles={handles}
               marginAxis={axis}
               marginView={tool === 'margin' || tool === 'sink'}
+              localOrbit={orbitMode === 'auto' ? editing || tool === 'margin' || tool === 'sink' : orbitMode === 'free'}
+              rotationSpeed={rotationSpeed}
+              zoomSpeed={zoomSpeed}
               sampleArch={sampleActive}
               onMarginEnd={finishMarginDrag}
               marginEditMode={(!locked || projectingMargin) && marginEditMode && tool === 'margin'}
@@ -3818,7 +3827,9 @@ export default function App() {
               sectionSegments={detection === 'slice' ? sliceSegments : null}
               reconBrushMode={reconBrushMode}
               onReconBrush={(p) => void handleReconBrush(p)}
-              onPickSeed={handlePickSeed}
+              onPickSeed={!locked && !inspectBoth && (awaitingPick ||
+                (importMode !== 'crown' && tool === 'margin' && !!selected && (!marginPoints || marginExtras)))
+                ? handlePickSeed : undefined}
               onMoveHandle={handleMoveHandle}
               onTransformChange={handleTransformChange}
               onSculpt={handleSculpt}
@@ -3889,7 +3900,28 @@ export default function App() {
                   追加模型
                 </button>
               )}
-              <Views onView={(id) => setView({ id: id === 7 ? 8 : id })} />
+              <Views onView={(id) => setView({ id: id === 7 ? 8 : id, animate: true })} />
+              <details className="view-preferences">
+                <summary>视角设置</summary>
+                <label>旋转方式
+                  <select value={orbitMode} onChange={event => setOrbitMode(event.target.value)}>
+                    <option value="auto">自动</option>
+                    <option value="free">自由翻转</option>
+                    <option value="jaw">绕牙弓轴</option>
+                  </select>
+                </label>
+                <label>旋转速度
+                  <select value={rotationSpeed} onChange={event => setRotationSpeed(Number(event.target.value))}>
+                    <option value={0.5}>精细</option><option value={1}>标准</option><option value={1.5}>快速</option>
+                  </select>
+                </label>
+                <label>滚轮缩放
+                  <select value={zoomSpeed} onChange={event => setZoomSpeed(Number(event.target.value))}>
+                    <option value={0.5}>精细</option><option value={1}>标准</option><option value={1.5}>快速</option>
+                  </select>
+                </label>
+                <p>自动模式下，编辑单牙时可自由翻转，总览时绕牙弓轴旋转。浏览时双击牙面可设为旋转中心。</p>
+              </details>
               <div className="dock-title">
                 设计结果
                 <button

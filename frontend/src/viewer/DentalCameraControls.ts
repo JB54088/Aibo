@@ -33,6 +33,11 @@ const radiansPerPixel = 0.008;
 /** 网格在世界坐标中保持不动。相机的局部 +Z 指向观察者，+Y 始终朝屏幕上方。 */
 export class DentalCameraControls {
   marginOrbit = false;
+  smoothZoom = false;
+  rotationSpeed = 1;
+  zoomSpeed = 1;
+  onChange?: () => void;
+  onNavigationChange?: (active: boolean) => void;
   readonly target = new Vector3();
   minDistance = 0.01;
   maxDistance = Infinity;
@@ -42,6 +47,11 @@ export class DentalCameraControls {
   private readonly listeners = new AbortController();
   private active = true;
   private panning = false;
+  private navigating = false;
+  private motionFrame: number | null = null;
+  private wheelStop: ReturnType<typeof setTimeout> | null = null;
+  private zoomGoal?: number;
+  private lastFrameTime = 0;
 
   constructor(camera: PerspectiveCamera, canvas: HTMLCanvasElement) {
     this.camera = camera;
@@ -60,17 +70,100 @@ export class DentalCameraControls {
 
   set enabled(value: boolean) {
     this.active = value;
-    if (!value) this.pointers.clear();
+    if (!value) this.stopNavigation();
   }
 
   get enabled() {
     return this.active;
   }
 
+  get isNavigating() {
+    return this.navigating;
+  }
+
+  private notifyNavigation() {
+    const moving = !!this.pointers.size || this.motionFrame !== null || this.wheelStop !== null;
+    if (moving === this.navigating) return;
+    this.navigating = moving;
+    this.onNavigationChange?.(moving);
+  }
+
+  private cancelMotion(keepWheel = false) {
+    if (this.motionFrame !== null) cancelAnimationFrame(this.motionFrame);
+    this.motionFrame = null;
+    this.zoomGoal = undefined;
+    if (!keepWheel && this.wheelStop !== null) {
+      clearTimeout(this.wheelStop);
+      this.wheelStop = null;
+    }
+  }
+
+  stopNavigation() {
+    this.pointers.clear();
+    this.cancelMotion();
+    this.notifyNavigation();
+  }
+
   dispose() {
     this.listeners.abort();
-    this.pointers.clear();
+    this.onNavigationChange = this.onChange = undefined;
+    this.stopNavigation();
     this.canvas.style.touchAction = '';
+  }
+
+  private canAnimate() {
+    return typeof requestAnimationFrame === 'function' &&
+      !(typeof window !== 'undefined' && window.matchMedia?.('(prefers-reduced-motion: reduce)').matches);
+  }
+
+  private animate(start: number, duration: number, apply: (fraction: number) => void) {
+    const step = () => {
+      this.lastFrameTime = performance.now();
+      const progress = MathUtils.clamp((this.lastFrameTime - start) / duration, 0, 1);
+      this.motionFrame = progress < 1 ? requestAnimationFrame(step) : null;
+      if (progress === 1) this.zoomGoal = undefined;
+      apply(progress);
+      this.notifyNavigation();
+    };
+    this.lastFrameTime = start;
+    this.motionFrame = requestAnimationFrame(step);
+    this.notifyNavigation();
+  }
+
+  /** 直接操作始终从屏幕上的当前姿态接管。 */
+  transitionTo(direction: Vector3, distance: number, target = this.target) {
+    if (!direction.lengthSq()) return;
+    const up = direction.x === 0 && direction.y === 0 ? localUp : jawAxis;
+    const to = new Quaternion().setFromRotationMatrix(new Matrix4().lookAt(direction, new Vector3(), up));
+    this.transitionPose(target, distance, to);
+  }
+
+  /** 双击时保留命中点的视深和朝向。聚焦按钮可指定完整取景距离。 */
+  focusAt(point: Vector3, distance?: number) {
+    const forward = this.camera.getWorldDirection(new Vector3());
+    const depth = distance ?? point.clone().sub(this.camera.position).dot(forward);
+    if (depth > 0) this.transitionPose(point, depth);
+  }
+
+  private transitionPose(target: Vector3, distance: number, orientation?: Quaternion) {
+    this.cancelMotion();
+    this.pointers.clear();
+    const cam = this.camera;
+    const origin = this.target.clone(), end = target.clone();
+    const startDistance = cam.position.distanceTo(origin);
+    const endDistance = MathUtils.clamp(distance, this.minDistance, this.maxDistance);
+    const from = cam.quaternion.clone();
+    const apply = (progress: number) => {
+      const t = MathUtils.smoothstep(progress, 0, 1);
+      if (orientation) cam.quaternion.slerpQuaternions(from, orientation, t);
+      this.target.lerpVectors(origin, end, t);
+      this.applyDistance(MathUtils.lerp(startDistance, endDistance, t));
+    };
+    if (this.active && this.canAnimate()) this.animate(performance.now(), 150, apply);
+    else {
+      apply(1);
+      this.notifyNavigation();
+    }
   }
 
   /** 仅在明确切换标准视图时定向，极点使用 +Y 消除上方向歧义。 */
@@ -146,23 +239,30 @@ export class DentalCameraControls {
 
   /** 聚焦、平移和缩放只改变距离或中心，保留翻转后的朝向。 */
   place(distance: number) {
+    this.stopNavigation();
+    this.applyDistance(distance);
+  }
+
+  private applyDistance(distance: number) {
     const cam = this.camera;
     cam.up.set(0, 1, 0).applyQuaternion(cam.quaternion);
     cam.position.set(0, 0, distance).applyQuaternion(cam.quaternion).add(this.target);
     cam.updateMatrixWorld();
+    this.onChange?.();
   }
 
   private orbit(dx: number, dy: number) {
     const cam = this.camera;
     const distance = cam.position.distanceTo(this.target);
     // At the occlusal pole a jaw-axis spin can't reveal either wall of the
-    // preparation. In margin view tilt around both screen axes instead.
-    const yaw = new Quaternion().setFromAxisAngle(this.marginOrbit ? localUp : jawAxis, -dx * radiansPerPixel);
-    const pitch = new Quaternion().setFromAxisAngle(localRight, -dy * radiansPerPixel);
+    // preparation. In local editing tilt around both screen axes instead.
+    const sensitivity = radiansPerPixel * this.rotationSpeed;
+    const yaw = new Quaternion().setFromAxisAngle(this.marginOrbit ? localUp : jawAxis, -dx * sensitivity);
+    const pitch = new Quaternion().setFromAxisAngle(localRight, -dy * sensitivity);
     if (this.marginOrbit) cam.quaternion.multiply(yaw);
     else cam.quaternion.premultiply(yaw);
     cam.quaternion.multiply(pitch).normalize();
-    this.place(distance);
+    this.applyDistance(distance);
   }
 
   private screenOffset(x: number, y: number, distance: number) {
@@ -174,30 +274,57 @@ export class DentalCameraControls {
   private pan(dx: number, dy: number) {
     const distance = this.camera.position.distanceTo(this.target);
     this.target.sub(this.screenOffset(dx, dy, distance));
-    this.place(distance);
+    this.applyDistance(distance);
   }
 
-  private zoomAt(x: number, y: number, factor: number) {
+  private zoomAt(x: number, y: number, factor: number, smooth = false) {
     const rect = this.canvas.getBoundingClientRect();
     const distance = this.camera.position.distanceTo(this.target);
-    const next = MathUtils.clamp(distance * factor, this.minDistance, this.maxDistance);
-    this.target.add(this.screenOffset(x - rect.left - rect.width / 2,
-      y - rect.top - rect.height / 2, distance - next));
-    this.place(next);
+    const next = MathUtils.clamp((this.zoomGoal ?? distance) * factor, this.minDistance, this.maxDistance);
+    // 高频滚轮在相邻帧之间累加目标距离，避免反复重置起点使动画停住。
+    const start = this.zoomGoal === undefined ? performance.now() : this.lastFrameTime;
+    this.cancelMotion(true);
+    if (distance === next) return;
+    const offset = this.screenOffset(x - rect.left - rect.width / 2,
+      y - rect.top - rect.height / 2, distance - next);
+    if (smooth && this.canAnimate()) {
+      const origin = this.target.clone();
+      this.zoomGoal = next;
+      this.animate(start, 65, progress => {
+        const t = 1 - (1 - progress) ** 3;
+        this.target.copy(origin).addScaledVector(offset, t);
+        this.applyDistance(MathUtils.lerp(distance, next, t));
+      });
+    } else {
+      this.target.add(offset);
+      this.applyDistance(next);
+    }
   }
 
   private wheel = (e: WheelEvent) => {
     if (!this.active) return;
     e.preventDefault();
+    if (!e.deltaY) return;
     const unit = e.deltaMode === 1 ? 16 : e.deltaMode === 2 ? this.canvas.clientHeight : 1;
-    this.zoomAt(e.clientX, e.clientY, Math.exp(e.deltaY * unit * 0.0015));
+    const delta = e.deltaY * unit;
+    // 触控板小步输入与按住鼠标时的缩放立即生效。
+    const smooth = this.smoothZoom && !this.pointers.size && (e.deltaMode !== 0 || Math.abs(delta) >= 40);
+    if (this.wheelStop !== null) clearTimeout(this.wheelStop);
+    this.wheelStop = setTimeout(() => {
+      this.wheelStop = null;
+      this.notifyNavigation();
+    }, 80);
+    this.notifyNavigation();
+    this.zoomAt(e.clientX, e.clientY, Math.exp(delta * this.zoomSpeed * (this.smoothZoom ? 0.0011 : 0.0015)), smooth);
   };
 
   private down = (e: PointerEvent) => {
     if (!this.active || e.button > 2 || this.pointers.size >= 2) return;
+    this.cancelMotion();
     if (!this.pointers.size) this.panning = e.button !== 0 || e.ctrlKey || e.metaKey || e.shiftKey;
     this.pointers.set(e.pointerId, new Vector2(e.clientX, e.clientY));
     this.canvas.setPointerCapture(e.pointerId);
+    this.notifyNavigation();
     if (e.altKey || this.panning) {
       e.preventDefault();
       e.stopImmediatePropagation(); // 不让变换手柄同时接管相机手势
@@ -223,5 +350,6 @@ export class DentalCameraControls {
 
   private end = (e: PointerEvent) => {
     this.pointers.delete(e.pointerId);
+    this.notifyNavigation();
   };
 }

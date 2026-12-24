@@ -2,6 +2,8 @@ import { useEffect, useRef } from 'react';
 import * as THREE from 'three';
 import { MarginProbe, type MarginScene } from '../viewer/MarginProbe';
 import { DentalCameraControls } from '../viewer/DentalCameraControls';
+import { SurfacePicker } from '../viewer/SurfacePicker';
+import { cachedSurface, prepareSurface } from '../lib/marginSection';
 import { TransformControls } from 'three/examples/jsm/controls/TransformControls.js';
 import type { AxisAnalyzeResult, CrownPlacementData, MeshBuffers, OpenStlResult } from '../workers/worker';
 import type { CrownTransform, TransformMode } from '../lib/transform';
@@ -24,7 +26,7 @@ interface ViewportProps {
   tooth: number;
   crownPlacement?: CrownPlacementData;
   alpha: Record<string, number>;
-  view: { id: number };
+  view: { id: number; animate?: boolean };
   mesh: OpenStlResult | null;
   inner: MeshBuffers | null;
   crown: MeshBuffers | null;
@@ -38,6 +40,9 @@ interface ViewportProps {
   marginHandles: number[];
   marginAxis: number[] | null;
   marginView: boolean;
+  localOrbit: boolean;
+  rotationSpeed: number;
+  zoomSpeed: number;
   marginTool: 'point' | 'line';
   marginSnap: boolean;
   marginPending: boolean;
@@ -68,7 +73,7 @@ interface ViewportProps {
   reconBrushMode?: boolean;
   onReconBrush?: (point: [number, number, number]) => void;
   onChannelPick?: (p: [number, number]) => void;
-  onPickSeed: (point: [number, number, number]) => void;
+  onPickSeed?: (point: [number, number, number]) => void;
   onMoveHandle: (pointIndex: number, point: [number, number, number]) => void;
   onTransformChange: (t: CrownTransform) => void;
   onSculpt: (hit: [number, number, number], delta: [number, number, number]) => void;
@@ -78,6 +83,11 @@ interface ViewportProps {
 }
 
 interface Live extends MarginScene {
+  invalidate?: () => void;
+  preparing: number;
+  onPrepared?: () => void;
+  readings: ViewportProps['readings'];
+  marginView: boolean;
   marginPending: boolean;
   camera: THREE.PerspectiveCamera | null;
   renderer: THREE.WebGLRenderer | null;
@@ -101,7 +111,7 @@ interface Live extends MarginScene {
   sculptRadius: number;
   showModel: boolean;
   onChannelPick?: (p: [number, number]) => void;
-  onPickSeed: (point: [number, number, number]) => void;
+  onPickSeed?: ViewportProps['onPickSeed'];
   onMoveHandle: (pointIndex: number, point: [number, number, number]) => void;
   onTransformChange: (t: CrownTransform) => void;
   onSculpt: (hit: [number, number, number], delta: [number, number, number]) => void;
@@ -165,6 +175,9 @@ export default function Viewport({
   marginHandles,
   marginAxis,
   marginView,
+  localOrbit = marginView,
+  rotationSpeed = 1,
+  zoomSpeed = 1,
   marginTool,
   marginSnap,
   marginPending,
@@ -193,7 +206,11 @@ export default function Viewport({
   onSculptEnd,
 }: ViewportProps) {
   const hostRef = useRef<HTMLDivElement>(null);
+  const readingRef = useRef<HTMLOutputElement>(null);
   const liveRef = useRef<Live>({
+    readings: null,
+    preparing: 0,
+    marginView: false,
     camera: null,
     renderer: null,
     controls: null,
@@ -220,7 +237,6 @@ export default function Viewport({
     sculptMode: false,
     sculptRadius: 1.5,
     showModel: true,
-    onPickSeed: () => {},
     onMoveHandle: () => {},
     onTransformChange: () => {},
     onSculpt: () => {},
@@ -254,7 +270,14 @@ export default function Viewport({
     live.marginTool = marginTool;
     live.marginSnap = marginSnap;
     live.marginPending = marginPending;
-    if (live.controls) live.controls.marginOrbit = marginView;
+    live.marginView = marginView;
+    if (live.controls) {
+      live.controls.marginOrbit = localOrbit;
+      live.controls.rotationSpeed = rotationSpeed;
+      live.controls.zoomSpeed = zoomSpeed;
+    }
+    if (live.readings !== readings && readingRef.current) readingRef.current.hidden = true;
+    live.readings = readings;
     if (!marginEditMode || !marginPoints) probeRef.current?.hide();
     live.onMarginEnd = onMarginEnd;
     live.onPickSeed = onPickSeed;
@@ -289,7 +312,11 @@ export default function Viewport({
     host.appendChild(renderer.domElement);
 
     const controls = new DentalCameraControls(camera, renderer.domElement);
-    controls.marginOrbit = marginView;
+    controls.marginOrbit = localOrbit;
+    controls.rotationSpeed = rotationSpeed;
+    controls.zoomSpeed = zoomSpeed;
+    controls.smoothZoom = true;
+    const picker = new SurfacePicker();
 
     scene.add(new THREE.HemisphereLight(0xffffff, 0xc3c9d2, 1.23));
     const key = new THREE.DirectionalLight(0xffffff, 2.0);
@@ -369,6 +396,17 @@ export default function Viewport({
     });
     scene.add(transformControls.getHelper());
 
+    // React updates, camera input and transform handles share one frame request.
+    // No render loop is needed while the viewport is stationary.
+    let frame: number | null = null;
+    const invalidate = () => {
+      if (frame === null) frame = requestAnimationFrame(draw);
+    };
+    live.invalidate = invalidate;
+    controls.onChange = invalidate;
+    transformControls.addEventListener('change', invalidate);
+    renderer.domElement.addEventListener('webglcontextrestored', invalidate);
+
     const resize = () => {
       const w = host.clientWidth || 1;
       const h = host.clientHeight || 1;
@@ -376,6 +414,7 @@ export default function Viewport({
       renderer.setSize(w, h, false);
       camera.aspect = w / h;
       camera.updateProjectionMatrix();
+      invalidate();
     };
     resize();
     const ro = new ResizeObserver(resize);
@@ -383,7 +422,9 @@ export default function Viewport({
 
     const probe = new MarginProbe(live, content, camera, renderer.domElement);
     probeRef.current = probe;
-    let pendingHover: THREE.Vector2 | null = null;
+    let lastPointer: MouseEvent | null = null;
+    let pendingHover = false;
+    live.onPrepared = () => { if (pendingHover) invalidate(); };
     let pendingDrag: THREE.Vector2 | null = null;
     const flushDrag = () => {
       const drag = dragRef.current;
@@ -392,15 +433,16 @@ export default function Viewport({
       pendingDrag = null;
       if (p) live.onMoveHandle(drag.sample, [p.x, p.y, p.z]);
     };
-    renderer.setAnimationLoop(() => {
+    function draw() {
+      frame = null;
       flushDrag();
-      if (pendingHover) {
-        probe.inspect(pendingHover);
-        pendingHover = null;
+      if (pendingHover && lastPointer && !controls.isNavigating && controls.enabled) {
+        pendingHover = false;
+        inspectHover(lastPointer);
       }
-      inspectionLight.visible = controls.marginOrbit;
+      inspectionLight.visible = live.marginView;
       renderer.render(scene, camera);
-    });
+    }
 
     live.camera = camera;
     live.renderer = renderer;
@@ -449,8 +491,69 @@ export default function Viewport({
       b.visible = true;
     };
 
+    const hideHover = () => {
+      pendingHover = false;
+      if (readingRef.current) readingRef.current.hidden = true;
+      if (!dragRef.current) probe.hide();
+      if (!sculptRef.current) updateBrush(null);
+      invalidate();
+    };
+    const queueHover = () => {
+      if (!lastPointer || !controls.enabled || controls.isNavigating ||
+          (!live.sculptMode && !probe.enabled && !live.readings)) return;
+      pendingHover = true;
+      invalidate();
+    };
+    controls.onNavigationChange = moving => {
+      if (moving) hideHover();
+      else queueHover();
+    };
+
+    // Sample a single cursor position per frame. Never decimate actual edits.
+    function inspectHover(event: MouseEvent) {
+      const cursor = toNdc(event, renderer);
+      if (Math.abs(cursor.x) > 1 || Math.abs(cursor.y) > 1) return;
+      const { crownObj, focusObj, meshObj, readings, sculptMode } = live;
+      const label = readingRef.current;
+      if (label) label.hidden = true;
+      // Hover can wait for the remaining index slices. Presses and drags use
+      // the complete geometry immediately, even during warmup.
+      if (probe.enabled && !sculptMode) {
+        if (live.preparing && (!cachedSurface(focusObj!.geometry) ||
+            (meshObj?.visible && !cachedSurface(meshObj.geometry)))) pendingHover = true;
+        else probe.inspect(cursor);
+      }
+      if (!sculptMode && !readings) return;
+      raycaster.setFromCamera(cursor, camera);
+      const brushHit = sculptMode && crownObj ? picker.pick(crownObj, raycaster) : null;
+      if (sculptMode) updateBrush(brushHit);
+      if (!readings || !label) return;
+      const obj = readings.prep ? focusObj : crownObj;
+      if (!obj?.visible) return;
+      const hit = sculptMode && obj === crownObj ? brushHit : picker.pick(obj, raycaster);
+      if (!hit?.face || !hit.barycoord) return;
+      if (readings.checkFront && meshObj?.visible) {
+        if (live.preparing && !cachedSurface(meshObj.geometry)) {
+          pendingHover = true;
+          return;
+        }
+        if (picker.blocked(meshObj, raycaster, hit.distance - 0.02)) return;
+      }
+      const { a, b, c } = hit.face, weights = hit.barycoord, values = readings.values;
+      const mm = weights.x * values[a] + weights.y * values[b] + weights.z * values[c];
+      if (!Number.isFinite(mm)) return;
+      const box = host.getBoundingClientRect();
+      label.textContent = mm.toFixed(2) + ' mm';
+      label.style.left = Math.min(box.width - 90, event.clientX - box.left + 18) + 'px';
+      label.style.top = Math.max(4, event.clientY - box.top - 39) + 'px';
+      label.hidden = false;
+    }
+
     const onPointerDown = (e: PointerEvent) => {
       if (e.target !== renderer.domElement) return;
+      lastPointer = e.pointerType === 'touch' ? null : e;
+      pendingHover = false;
+      if (readingRef.current) readingRef.current.hidden = true;
       const st = liveRef.current;
       if (!st.meshObj || !st.camera || !st.renderer || !st.controls) return;
       clickRef.current = null;
@@ -465,18 +568,19 @@ export default function Viewport({
       if (st.sculptMode) {
         if (!st.crownObj || !st.crownObj.visible || !st.content) return;
         raycaster.setFromCamera(toNdc(e, st.renderer), st.camera);
-        const hits = raycaster.intersectObject(st.crownObj, false);
-        if (hits.length === 0) return;
-        const p = hits[0].point.clone().sub(st.content.position);
+        const hit = picker.pick(st.crownObj, raycaster);
+        if (!hit) return;
+        const p = hit.point.clone().sub(st.content.position);
         const normal = st.camera.getWorldDirection(camDir).clone().negate();
-        const plane = new THREE.Plane().setFromNormalAndCoplanarPoint(normal, hits[0].point.clone());
+        const plane = new THREE.Plane().setFromNormalAndCoplanarPoint(normal, hit.point);
         sculptRef.current = { last: [p.x, p.y, p.z], plane };
         e.preventDefault();
         e.stopPropagation();
         st.controls.enabled = false;
         st.onSculptStart();
         if (st.brushStamp) st.onSculpt([p.x, p.y, p.z], [0, 0, 0]);
-        updateBrush(hits[0]);
+        updateBrush(hit);
+        invalidate();
         return;
       }
       // 变换手柄正在交互（悬停命中坐标轴或拖动中）时不触发控制点拖动/种子点选择
@@ -488,11 +592,12 @@ export default function Viewport({
         const touch = e.pointerType === 'touch';
         const pick = probe.pick(cursor, touch);
         if (pick) {
-          pendingHover = null;
+          pendingHover = false;
           dragRef.current = { sample: pick.sample, start: pick.point, offset: pick.offset,
             pointerId: e.pointerId, loop: st.marginPoints!,
             origin: new THREE.Vector2(e.clientX, e.clientY), moved: false };
           probe.inspect(cursor, undefined, touch);
+          invalidate();
           e.preventDefault();
           e.stopPropagation();
           st.renderer.domElement.setPointerCapture(e.pointerId);
@@ -515,11 +620,8 @@ export default function Viewport({
         let next: THREE.Vector3 | null = null;
         let hit: THREE.Intersection | null = null;
         if (st.crownObj && st.crownObj.visible) {
-          const hits = raycaster.intersectObject(st.crownObj, false);
-          if (hits.length > 0) {
-            hit = hits[0];
-            next = hits[0].point.clone().sub(st.content.position);
-          }
+          hit = picker.pick(st.crownObj, raycaster);
+          if (hit) next = hit.point.clone().sub(st.content.position);
         }
         if (!next) {
           // 拖出牙冠轮廓时在过起始点的相机朝向平面上继续移动
@@ -546,44 +648,38 @@ export default function Viewport({
           sculpt.last = [next.x, next.y, next.z];
         }
         if (hit) updateBrush(hit);
+        invalidate();
         e.preventDefault();
-        return;
-      }
-      if (st.sculptMode) {
-        // 悬停：笔刷光标跟随牙冠表面
-        raycaster.setFromCamera(toNdc(e, st.renderer), st.camera);
-        if (st.crownObj && st.crownObj.visible) {
-          const hits = raycaster.intersectObject(st.crownObj, false);
-          updateBrush(hits.length > 0 ? hits[0] : null);
-        } else {
-          updateBrush(null);
-        }
         return;
       }
       const drag = dragRef.current;
       if (!drag) {
-        if (probe.enabled && e.target === st.renderer.domElement) {
-          pendingHover = toNdc(e, st.renderer);
-        } else {
-          pendingHover = null;
-          probe.hide();
-        }
+        if (e.target !== renderer.domElement || e.pointerType === 'touch') return;
+        lastPointer = e;
+        if (!e.buttons) queueHover();
         return;
       }
       if (drag.pointerId !== e.pointerId) return;
       if (!drag.moved && Math.hypot(e.clientX - drag.origin.x, e.clientY - drag.origin.y) < 2) return;
       drag.moved = true;
       pendingDrag = toNdc(e, st.renderer).add(drag.offset);
+      invalidate();
     };
 
     const onPointerUp = (e: PointerEvent) => {
       if (!e.isPrimary) return;
       const st = liveRef.current;
-      if (e.type === 'pointercancel') clickRef.current = null;
+      if (e.type === 'pointercancel') {
+        clickRef.current = null;
+        lastPointer = null;
+        pendingHover = false;
+      } else if (e.target === renderer.domElement && e.pointerType !== 'touch') lastPointer = e;
       if (sculptRef.current) {
         sculptRef.current = null;
         if (st.controls) st.controls.enabled = true;
         st.onSculptEnd();
+        if (e.type === 'pointercancel' || e.pointerType === 'touch') hideHover();
+        else queueHover();
         return;
       }
       const drag = dragRef.current;
@@ -595,9 +691,9 @@ export default function Viewport({
         pendingDrag = null;
         dragRef.current = null;
         st.onMarginEnd(cancel);
-        if (cancel || e.pointerType === 'touch') probe.hide();
-        else pendingHover = end;
         if (st.controls) st.controls.enabled = true;
+        if (cancel || e.pointerType === 'touch') hideHover();
+        else queueHover();
         return;
       }
       if (st.sculptMode) return;
@@ -605,9 +701,10 @@ export default function Viewport({
       clickRef.current = null;
       if (!click || !st.meshObj || !st.camera || !st.renderer || !st.content) return;
       if (Math.hypot(e.clientX - click.x, e.clientY - click.y) > 4) return;
+      if (!st.onChannelPick && !st.reconBrushMode && !st.onPickSeed) return;
       raycaster.setFromCamera(toNdc(e, st.renderer), st.camera);
       if (st.onChannelPick && st.crownObj?.visible) {
-        const hit = raycaster.intersectObject(st.crownObj, false)[0];
+        const hit = picker.pick(st.crownObj, raycaster);
         if (hit) {
           const p = hit.point.clone().sub(st.content.position);
           st.onChannelPick([p.x, p.y]);
@@ -617,27 +714,30 @@ export default function Viewport({
       // 任务 9：模型编辑笔刷命中选中牙（叠加网格优先）后回调笔刷中心点
       if (st.reconBrushMode) {
         if (!st.focusObj?.visible) return;
-        const targetObj = st.focusObj;
-        const fhits = raycaster.intersectObject(targetObj, false);
-        if (fhits.length === 0) return;
-        const fp = fhits[0].point.clone().sub(st.content.position);
+        const hit = picker.pick(st.focusObj, raycaster);
+        if (!hit) return;
+        const fp = hit.point.clone().sub(st.content.position);
         st.onReconBrush([fp.x, fp.y, fp.z]);
         return;
       }
-      const hits = raycaster.intersectObject(st.meshObj, false).filter((h) => {
-        const materials = st.meshObj!.material;
-        return (
-          st.meshObj!.visible &&
-          (!Array.isArray(materials) || materials[h.face?.materialIndex ?? 0]?.visible)
-        );
-      });
-      if (st.focusObj) {
-        hits.length = 0;
-        if (st.focusObj.visible) hits.push(...raycaster.intersectObject(st.focusObj, false));
+      const hit = picker.pick(st.focusObj ?? st.meshObj, raycaster);
+      if (!hit) return;
+      const p = hit.point.sub(st.content.position);
+      st.onPickSeed?.([p.x, p.y, p.z]);
+    };
+
+    const onDoubleClick = (event: MouseEvent) => {
+      if (event.button !== 0 || event.altKey || event.ctrlKey || event.shiftKey || event.metaKey ||
+          !controls.enabled || live.sculptMode || live.onPickSeed || live.reconBrushMode ||
+          live.onChannelPick || live.marginEditMode || transformControls.object) return;
+      raycaster.setFromCamera(toNdc(event, renderer), camera);
+      let closest: THREE.Intersection | null = null;
+      for (const obj of [live.crownObj, live.innerObj, live.focusObj, live.meshObj]) {
+        if (!obj?.visible) continue;
+        const hit = picker.pick(obj, raycaster);
+        if (hit && (!closest || hit.distance < closest.distance)) closest = hit;
       }
-      if (hits.length === 0) return;
-      const p = hits[0].point.clone().sub(st.content.position);
-      st.onPickSeed([p.x, p.y, p.z]);
+      if (closest) controls.focusAt(closest.point);
     };
 
     const cancelMarginDrag = (event: Event) => {
@@ -645,8 +745,8 @@ export default function Viewport({
       if (!drag || (event instanceof PointerEvent && event.pointerId !== drag.pointerId)) return;
       if (event instanceof KeyboardEvent && event.key !== 'Escape') return;
       dragRef.current = null;
-      pendingHover = pendingDrag = null;
-      probe.hide();
+      pendingDrag = null;
+      hideHover();
       controls.enabled = true;
       if (renderer.domElement.hasPointerCapture(drag.pointerId)) {
         renderer.domElement.releasePointerCapture(drag.pointerId);
@@ -655,23 +755,34 @@ export default function Viewport({
     };
 
     const onPointerLeave = () => {
-      pendingHover = null;
-      probe.hide();
-      if (!sculptRef.current) updateBrush(null);
+      lastPointer = null;
+      hideHover();
     };
 
     const onWheel = (event: WheelEvent) => {
-      if (!probe.enabled || dragRef.current) return;
-      pendingHover = toNdc(event, renderer);
+      if (controls.enabled) lastPointer = event;
+    };
+    const onBlur = (event: Event) => {
+      clickRef.current = null;
+      onPointerLeave();
+      controls.stopNavigation();
+      cancelMarginDrag(event);
+      if (sculptRef.current) {
+        sculptRef.current = null;
+        controls.enabled = true;
+        updateBrush(null);
+        live.onSculptEnd();
+      }
     };
 
     host.addEventListener('pointerdown', onPointerDown, true);
+    renderer.domElement.addEventListener('dblclick', onDoubleClick);
     renderer.domElement.addEventListener('wheel', onWheel, { passive: true });
     host.addEventListener('pointerleave', onPointerLeave);
     window.addEventListener('pointermove', onPointerMove);
     window.addEventListener('pointerup', onPointerUp);
     window.addEventListener('pointercancel', onPointerUp);
-    window.addEventListener('blur', cancelMarginDrag);
+    window.addEventListener('blur', onBlur);
     window.addEventListener('keydown', cancelMarginDrag);
     renderer.domElement.addEventListener('lostpointercapture', cancelMarginDrag);
 
@@ -878,16 +989,20 @@ export default function Viewport({
 
     return () => {
       host.removeEventListener('pointerdown', onPointerDown, true);
+      renderer.domElement.removeEventListener('dblclick', onDoubleClick);
       renderer.domElement.removeEventListener('wheel', onWheel);
       host.removeEventListener('pointerleave', onPointerLeave);
       window.removeEventListener('pointermove', onPointerMove);
       window.removeEventListener('pointerup', onPointerUp);
       window.removeEventListener('pointercancel', onPointerUp);
-      window.removeEventListener('blur', cancelMarginDrag);
+      window.removeEventListener('blur', onBlur);
       window.removeEventListener('keydown', cancelMarginDrag);
       renderer.domElement.removeEventListener('lostpointercapture', cancelMarginDrag);
       delete (window as unknown as Record<string, unknown>).__aierViewport;
-      renderer.setAnimationLoop(null);
+      live.invalidate = live.onPrepared = undefined;
+      renderer.domElement.removeEventListener('webglcontextrestored', invalidate);
+      transformControls.removeEventListener('change', invalidate);
+      if (frame !== null) cancelAnimationFrame(frame);
       probe.dispose();
       probeRef.current = null;
       ro.disconnect();
@@ -932,6 +1047,7 @@ export default function Viewport({
     const controls = live.controls;
     if (!content || !camera || !controls) return;
 
+    controls.stopNavigation();
     if (live.meshObj) {
       content.remove(live.meshObj);
       disposeObject(live.meshObj);
@@ -1550,6 +1666,7 @@ export default function Viewport({
       camera.updateProjectionMatrix();
     }
     const id = view.id;
+    controls.stopNavigation();
     // 仅在进入/重新请求编辑视图时取景，笔刷更新网格时保持用户的相机姿态。
     if (id === 9 && marginView && marginPoints && marginAxis) {
       const saved = savedMarginView.current;
@@ -1577,12 +1694,13 @@ export default function Viewport({
     ];
     let dir = camera.position.clone().sub(controls.target).normalize();
     let distance = camera.position.distanceTo(controls.target);
+    const center = controls.target.clone();
     if (id === 9 && focusRef.current) {
       const box = marginPoints && marginPoints.length > 6
         ? new THREE.Box3().setFromArray(marginPoints).translate(content.position)
         : new THREE.Box3().setFromObject(focusRef.current);
       const span = box.getSize(new THREE.Vector3());
-      box.getCenter(controls.target);
+      box.getCenter(center);
       const width = Math.max(span.x, span.y, 5);
       const height = width * (marginPoints && marginPoints.length > 6 ? 2.2 : 1.85);
       distance =
@@ -1592,7 +1710,7 @@ export default function Viewport({
         span.z * 0.37;
       dir = new THREE.Vector3(-0.07, -0.012, workingSide).normalize();
     } else if (id === 10 && mesh) {
-      controls.target.set(0, 0, 0);
+      center.set(0, 0, 0);
       dir = new THREE.Vector3(0, -1, 0.08).normalize();
       distance =
         ((mesh.bounds[3] - mesh.bounds[0]) * 0.69) /
@@ -1601,7 +1719,7 @@ export default function Viewport({
         (mesh.bounds[4] - mesh.bounds[1]) * 0.45;
     } else if (id === 8 && mesh) {
       const [x, y, z, X, Y, Z] = mesh.bounds;
-      controls.target.set(0, 0, 0);
+      center.set(0, 0, 0);
       const extent = Math.max((X - x) / camera.aspect, Y - y, 1);
       const multi = mesh.componentCount > 1;
       distance = multi
@@ -1610,19 +1728,26 @@ export default function Viewport({
       dir = multi
         ? new THREE.Vector3(0, -0.08, workingSide).normalize()
         : new THREE.Vector3(0, -0.78, 0.68).normalize();
-    } else if (id < 6) dir = new THREE.Vector3(...dirs[id]).normalize();
-    else {
+    } else if (id < 6) {
+      dir = new THREE.Vector3(...dirs[id]);
+    } else {
       const target =
         (id === 6 && ((crownRef.current?.visible ? crownRef.current : null) ?? focusRef.current)) ||
         meshObj;
       const bound = new THREE.Box3().setFromObject(target).getBoundingSphere(new THREE.Sphere());
-      controls.target.copy(bound.center);
+      center.copy(bound.center);
       distance =
         (Math.max(1, bound.radius) * 1.18) /
         Math.sin(THREE.MathUtils.degToRad(camera.fov / 2)) /
         Math.min(1, camera.aspect);
       if (id === 7) dir = new THREE.Vector3(0, -0.62, 0.78).normalize();
     }
+    if (view.animate) {
+      if (id === 6) controls.focusAt(center, distance);
+      else controls.transitionTo(dir, distance, center);
+      return;
+    }
+    controls.target.copy(center);
     if (id === 6) controls.place(distance);
     else {
       camera.position.copy(controls.target).addScaledVector(dir, distance);
@@ -1630,7 +1755,6 @@ export default function Viewport({
     }
   }, [view, mesh, workingSide]);
 
-  const readingRef = useRef<HTMLOutputElement>(null);
   const strokeRef = useRef<SVGLineElement>(null);
   const startRef = useRef<{x:number;y:number;id:number}|null>(null);
   useEffect(() => {
@@ -1638,54 +1762,24 @@ export default function Viewport({
     return () => { directionRef.current = null; };
   }, [directionRef]);
 
+  // Idle preparation is tied to actual geometry changes, not React renders.
+  // In particular, changing the selected patch replaces the scan's index.
   useEffect(() => {
-    const host = hostRef.current;
-    const label = readingRef.current;
-    if (!host || !label || !readings) return;
-    const ray = new THREE.Raycaster();
-    const hide = () => { label.hidden = true; };
-    let frame = 0;
-    const inspect = (event:PointerEvent) => {
-      cancelAnimationFrame(frame);
-      if (event.buttons) return hide();
-      frame = requestAnimationFrame(() => {
-        const {camera, renderer, focusObj, crownObj, meshObj} = liveRef.current;
-        const obj = readings.prep ? focusObj : crownObj;
-        if (!camera || !renderer || !obj?.visible) return hide();
-        ray.setFromCamera(toNdc(event,renderer),camera);
-        const hit = ray.intersectObject(obj, false)[0];
-        if (!hit?.face) return hide();
-        if (meshObj?.visible && readings.checkFront) {
-          const front = ray.intersectObject(meshObj,false).find(h => !Array.isArray(meshObj.material) ||
-            meshObj.material[h.face?.materialIndex ?? 0]?.visible);
-          if (front && front.distance < hit.distance - 0.02) return hide();
-        }
-        const {a,b,c} = hit.face;
-        const positions = obj.geometry.getAttribute('position');
-        const vec = (i:number) => new THREE.Vector3().fromBufferAttribute(positions,i);
-        const weights = THREE.Triangle.getBarycoord(obj.worldToLocal(hit.point.clone()),vec(a),vec(b),vec(c),new THREE.Vector3());
-        if (!weights) return hide();
-        const v=readings.values;
-        const mm = weights.x*v[a] + weights.y*v[b] + weights.z*v[c];
-        if (!Number.isFinite(mm)) return hide();
-        const box = host.getBoundingClientRect();
-        label.textContent = mm.toFixed(2) + ' mm';
-        label.style.left = Math.min(box.width - 90, event.clientX - box.left + 18)+'px';
-        label.style.top = Math.max(4,event.clientY - box.top - 39)+'px';
-        label.hidden = false;
-      });
-    };
-    const leave=()=>{ cancelAnimationFrame(frame); hide(); };
-    host.addEventListener('pointermove',inspect);
-    host.addEventListener('pointerleave',leave);
-    host.addEventListener('pointerdown',leave);
+    const live = liveRef.current;
+    const objects = new Set<THREE.Mesh>();
+    if (live.meshObj) objects.add(live.meshObj);
+    if (live.focusObj) objects.add(live.focusObj);
+    if (live.crownObj) objects.add(live.crownObj);
+    const cold = [...objects].filter(obj => obj.geometry.index && !cachedSurface(obj.geometry));
+    live.preparing = cold.length;
+    const cancel = cold.map(obj => prepareSurface(obj.geometry, () => {
+      if (--live.preparing === 0) live.onPrepared?.();
+    }));
     return () => {
-      leave();
-      host.removeEventListener('pointermove',inspect);
-      host.removeEventListener('pointerleave',leave);
-      host.removeEventListener('pointerdown',leave);
+      for (const stop of cancel) stop();
+      live.preparing = 0;
     };
-  },[readings]);
+  }, [mesh, focus, selectedPart, patchFaces, crown, crownPivot]);
 
   useEffect(() => {
     const {content} = liveRef.current;
@@ -1704,6 +1798,9 @@ export default function Viewport({
     content.add(line);
     return () => {content.remove(line); geometry.dispose(); material.dispose()};
   }, [sinkLine]);
+
+  // All changes to props have now been applied to the Three.js scene.
+  useEffect(() => { liveRef.current.invalidate?.(); });
 
   const finishSection = (event:React.PointerEvent<SVGSVGElement>) => {
     const start = startRef.current;
@@ -1749,6 +1846,8 @@ export default function Viewport({
       <div className="viewport-hint">
         {marginEditMode ? '悬停看剖面 · 拖动牙面翻转' : sculptMode || transformEnabled ? 'Alt + 左键自由翻转' : '左键自由翻转'}
         {'　·　滚轮缩放　·　右键平移'}
+        {!onPickSeed && !sculptMode && !marginEditMode && !transformEnabled && !onChannelPick &&
+          !reconBrushMode && !onSection && '　·　双击聚焦'}
       </div>
       {!mesh ? <div className="viewport-empty">上传 STL / PLY / OBJ 文件后在此显示三维模型</div> : null}
     </div>
