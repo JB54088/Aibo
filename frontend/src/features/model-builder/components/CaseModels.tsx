@@ -68,7 +68,7 @@ export function ModelLayers({ models, row, adjust, edit, fit, overview, locked }
     <button className="fit-models" disabled={!layers.length || locked} onClick={fit}>
       {overview ? '装配正视图' : '查看牙冠与牙模'}
     </button>
-    {models.sample && <small>示例按 0.18 mm 采样咬合面包络，局部倒凹仅作示意。</small>}
+    {models.sample && <small>示例按 0.18 mm 采样包络，预备体局部细化至 0.0225 mm，局部倒凹仅作示意。</small>}
   </section>
 }
 

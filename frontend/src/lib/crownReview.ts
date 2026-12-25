@@ -1,4 +1,4 @@
-import {excursions, indexOpposition, jawPose, steps, type Excursion, type Guidance, type Surface} from './jawMotion.ts';
+import {excursions, indexOpposition, jawPose, relativePose, steps, type Excursion, type Guidance, type Surface} from './jawMotion.ts';
 import type {CrownEditor, ImportedMesh, MarginTracerHandle} from '../../generated/wasm/aier_core.js';
 
 export type Feature = {name:string; vertex:number; axial:boolean};
@@ -7,7 +7,12 @@ export type ReviewRequest = {
   full:boolean; opposing?:number; guidance:Guidance;
 };
 type Neighbor = {minimum:number; area:number; values:Float32Array};
-type MotionResult = {motion:Excursion; min:number|null; at:number|null; negatives:number; coverage:number};
+type MissingProjection = {
+  total:number; missing:number; worstAt:number;
+  samples:number; measured:number; nearest:number|null; nearestAt?:number; scanPoint?:number[];
+};
+type MotionResult = {motion:Excursion; min:number|null; at:number|null; negatives:number; coverage:number;
+  offAxis?:MissingProjection};
 export type CrownReview = {
   revision:number; tooth:number; closed:boolean; faces:number; vertices:number;
   selfIntersection?:[number,number];
@@ -40,19 +45,51 @@ function contactArea(values:Float32Array, indices:Uint32Array, p:Float32Array) {
   return area;
 }
 
-export function simulateReview(surface:Surface,lowerBounds:number[],guidance:Guidance) {
+export function simulateReview(surface:Surface,lowerBounds:number[],guidance:Guidance,
+  distances?:(points:Float64Array)=>Float64Array) {
   const sample=indexOpposition(surface);
   const paths:MotionResult[]=[];
+  const {points,upper}=surface;
+  let scratch:Float64Array|undefined;
   for(const motion of Object.keys(excursions) as Excursion[]){
     const record:MotionResult={motion,min:null,at:null,negatives:0,coverage:1};
     for(let i=0;i<=steps;i++){
       const frame=sample(jawPose({motion,guidance,lowerBounds},i),i);
       let valid=0,negative=0;
       for(const x of frame.values) if(Number.isFinite(x)){valid++; if(x<0)negative++}
-      record.coverage=Math.min(record.coverage,valid/frame.values.length);
+      const total=frame.values.length,missing=total-valid;
+      const travel=i*excursions[motion].mm/steps;
+      if(missing){
+        // Keep every unmeasured Z gap in the coverage warning. A separate
+        // unsigned nearest-face query quantifies proximity at the scan edge.
+        const info:MissingProjection=record.offAxis??={total,missing,worstAt:travel,
+          samples:0,measured:0,nearest:null};
+        if(missing>info.missing){info.missing=missing; info.worstAt=travel}
+        info.samples+=missing;
+        record.coverage=Math.min(record.coverage,valid/total);
+        if(distances){
+          const q=scratch??=new Float64Array(points.length);
+          const m=relativePose(frame.pose,upper);
+          let n=0;
+          for(let j=0;j<total;j++)if(!Number.isFinite(frame.values[j])){
+            const x=points[3*j],y=points[3*j+1],z=points[3*j+2];
+            for(let k=0;k<12;k+=4)q[n++]=m[k]*x+m[k+1]*y+m[k+2]*z+m[k+3];
+          }
+          const d=distances(q.subarray(0,n));
+          if(d.length!==missing)throw Error('动态咬合三维复核点数不一致');
+          for(let j=0;j<d.length;j++)if(Number.isFinite(d[j])&&d[j]>=0){
+            info.measured++;
+            if(info.nearest===null||d[j]<info.nearest){
+              info.nearest=d[j];
+              info.nearestAt=travel;
+              info.scanPoint=Array.from(q.subarray(3*j,3*j+3));
+            }
+          }
+        }
+      }
       if(frame.minimum!==null && (record.min===null || frame.minimum<record.min)){
         record.min=frame.minimum;
-        record.at=i*excursions[motion].mm/steps;
+        record.at=travel;
         record.negatives=negative;
       }
     }
@@ -123,7 +160,8 @@ export function reviewCrown(editor:CrownEditor,tracer:MarginTracerHandle|null,
     if(report.antagonist!==null&&report.antagonist<occlusal-0.0005)issues.push('对颌三维距离不足');
     report.guidance=guidance;
     report.paths=simulateReview({upper,xyz:opposite.positions(),triangles:opposite.indices(),
-      points:positions.subarray(offset*3)},Array.from(sources[upper?opposing!:1-opposing!].bounds()),guidance);
+      points:positions.subarray(offset*3)},Array.from(sources[upper?opposing!:1-opposing!].bounds()),guidance,
+      xyz=>opposite.surface_distances(xyz));
     for(const path of report.paths){
       const label=excursions[path.motion].label;
       if(path.min===null||path.coverage<1)issues.push(label+'覆盖不完整');

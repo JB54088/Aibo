@@ -104,12 +104,15 @@ export default function JawSimulator(props:Props) {
   const worst=useMemo(()=>{
     if(!ready) return null;
     const values=frames[0].values.slice();
-    let closest:Frame|undefined;
+    let closest:Frame|undefined, incomplete:Frame|undefined, missing=0;
     for(const f of frames){
       mergeMinimum(values,f.values);
       if(f.minimum!==null && f.minimum<(closest?.minimum??Infinity)) closest=f;
+      let count=0;
+      for(const gap of f.values) if(!Number.isFinite(gap)) count++;
+      if(count>missing){missing=count; incomplete=f}
     }
-    return {values,closest};
+    return {values,closest,incomplete,missing};
   },[frames,ready]);
   const gaps=all && worst ? worst.values : current?.values;
   const measure=useMemo(()=>{
@@ -119,6 +122,11 @@ export default function JawSimulator(props:Props) {
     let negative=0;
     for(const v of gaps) if(v<0) negative++;
     const map=occlusionMap(raw,threshold,false,limit);
+    // Keep an unmeasured point distinct from positive clearance outside
+    // the colour scale. Do not colour the lining or invent a signed value.
+    for(let i=0;i<gaps.length;i++) if(!Number.isFinite(gaps[i])){
+      map.colors.set([0.58,0.12,0.85],3*(i+data.outerOffset));
+    }
     const closest=map.near && map.min!==null ? raw.indexOf(map.min) : -1;
     return {...map,raw,negative,closest};
   },[data,gaps,threshold,limit]);
@@ -210,13 +218,17 @@ export default function JawSimulator(props:Props) {
           <div className="sim-stat"><span>间隙 0 至 {threshold.toFixed(2)} mm</span><b>{measure?measure.near-measure.negative:'—'} 点</b></div>
           <div className="sim-stat"><span>干涉 · 负间隙</span><b className={measure?.negative?'sim-blue':''}>{measure?.negative??'—'} 点</b></div>
           {measure && gaps && <div className="sim-stat"><span>对颌 Z 轴投影覆盖</span><b>{(100*measure.valid/gaps.length).toFixed(1)}%</b></div>}
+          {worst?.incomplete&&<div className="sim-track"><span>紫色为投影缺失</span>
+            <button type="button" onClick={()=>{seek(worst.incomplete!.step);setAll(false)}}>
+              定位缺失最多帧 · {worst.missing} 点<Icon name="target" size={14}/>
+            </button></div>}
           {ready && <div className="sim-stat"><span>{guidance.lift ? '试验起点' : '零位间隙'}</span><b>{frames[0].minimum == null ? '无读数' : frames[0].minimum.toFixed(3)+' mm'}</b></div>}
           <Stepper label="接近阈值" value={threshold} min={0.01} max={2} step={0.05} change={setThreshold}/>
           <p className="sim-explain" role="status">
             {!ready?'正在计算…':!measure?.valid?'无有效投影，请检查对颌覆盖和配准。':
               measure.negative?'蓝色为模拟干涉，请核对相应位置。':measure.near?'有阈值内测点，无负间隙。':'阈值内无测点，浅绿为较远区域。'}
             {!data.outerOffset && ' 导入冠按整冠采样，包含内表面。'}
-            {all?' 各点取此路径 61 帧中的最小值。':' 白色为超范围或无读数。'}
+            {all?' 各点取此路径 61 帧中的有效最小值。':' 白色为超出色标范围。'}
           </p>
         </section>
         <section className="sim-settings">

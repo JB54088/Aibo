@@ -6,10 +6,16 @@ export function SeatingInspection({approach, die}: {
 }) {
   const {path,distance,playing,seek,hide} = approach
   if (!path) return null
+  const offset = path.marginDistance
   return <section className="mb-seating" data-testid="seating-detail">
     <h3>动态就位 · {die ? '代型' : '牙模'}</h3>
     <p>沿当前就位轴直线移动 {path.travel.toFixed(2)} mm</p>
     <b>{pathText(path)}</b>
+    {path.scanPoint && <p>首触点 · 口扫 XYZ {path.scanPoint.map(x=>x.toFixed(3)).join(', ')} mm</p>}
+    {path.crownPoint && <p>对应牙冠点 · 就位后 XYZ {path.crownPoint.map(x=>x.toFixed(3)).join(', ')} mm</p>}
+    {offset != null && <p>沿就位轴投影，首触点在边缘线{offset === 0 ? '上' :
+      (offset>0 ? '外侧 ' : '内侧 ') + (Math.abs(offset)<0.001 ? '不足 0.001' : Math.abs(offset).toFixed(3)) + ' mm'}。
+      {offset>0 ? '请复核邻接区及边缘外侧的牙模结构。' : '请复核预备体和牙冠内表面。'}</p>}
     <div>
       <button type="button" className="mb-suggest" onClick={() => playing ? seek(distance!) : seek(path.travel,true)}>
         {playing ? '暂停' : '演示就位'}

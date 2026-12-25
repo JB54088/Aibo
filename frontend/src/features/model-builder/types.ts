@@ -84,7 +84,7 @@ export type Geometry = {
   floorSources?: Uint32Array
 }
 export type Request = { id: number } & (
-  | { action: 'open'; bytes: ArrayBuffer; kind: string; sample?: Arch; preparation?: PreparationDelta }
+  | { action: 'open'; bytes: ArrayBuffer; kind: string; sample?: Arch; sampleFocus?: number[]; preparation?: PreparationDelta }
   | { action: 'build'; settings: Options }
   | { action: 'export'; die?: boolean }
 )

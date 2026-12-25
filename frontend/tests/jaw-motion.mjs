@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import {initialGuidance,steps,excursions,jawPose,relativePose,indexOpposition,mergeMinimum} from '../src/lib/jawMotion.ts';
 import {occlusionMap} from '../src/lib/occlusion.ts';
+import {simulateReview} from '../src/lib/crownReview.ts';
 
 const lowerBounds=[-36,-40,-13,36,19,0];
 const close=(a,b,tol=1e-6)=>assert(Math.abs(a-b)<tol,`${a} vs ${b}`);
@@ -57,3 +58,28 @@ for(const upper of [true,false]){
   assert.equal(map.limit,2.2);
 }
 console.log('PASS signed gap, overlap, no hit, full path minimum, fixed colour range and immutable inputs');
+
+// Missing directional measurements remain missing even with a valid BVH
+// distance. Check both patient frames, including a non-zero mandibular pose.
+for(const upper of [true,false]){
+  const points=Float32Array.of(60,40,2);
+  const guidance={...initialGuidance,lift:0.2};
+  let calls=0;
+  const paths=simulateReview({points,triangles,xyz,upper},lowerBounds,guidance,q=>{
+    const motion=Object.keys(excursions)[Math.floor(calls/(steps+1))];
+    const pose=jawPose({motion,lowerBounds,guidance},calls%(steps+1));
+    assert.deepEqual([...q],apply(relativePose(pose,upper),points));
+    calls++;
+    return Float64Array.of(calls%2===0?0.12:NaN);
+  });
+  assert.equal(calls,4*(steps+1));
+  for(const path of paths){
+    assert.equal(path.coverage,0);
+    assert.equal(path.min,null);
+    assert.equal(path.offAxis.nearest,0.12);
+    assert.equal(path.offAxis.samples,steps+1);
+    assert(path.offAxis.measured<path.offAxis.samples);
+    assert.equal(path.offAxis.missing,1);
+  }
+}
+console.log('PASS off-axis probes use opposing coordinates and preserve missing projection warnings');

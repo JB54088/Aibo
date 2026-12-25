@@ -1,10 +1,20 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import Module from 'manifold-3d'
-import { crownFit, fitSummary, prepareFit } from '../src/features/model-builder/geometry/crownFit.ts'
+import { crownFit, fitSummary, fitWarnings, prepareFit } from '../src/features/model-builder/geometry/crownFit.ts'
 
 const lib = await Module()
 lib.setup()
+test('print contacts, tiny residuals and incomplete checks keep drafts under review',()=>{
+  assert.deepEqual(fitWarnings(undefined),[])
+  assert(fitWarnings({}).length)
+  assert(fitWarnings({error:'failed'}).length)
+  const report={motion:{},jaw:{volume:0,path:{first:0}}}
+  assert.deepEqual(fitWarnings({report}),[])
+  report.jaw.path.first=0.25
+  report.die={volume:2e-10}
+  assert.deepEqual(fitWarnings({report}),['牙冠与牙模在就位前接触','牙冠与代型有重叠'])
+})
 const toScan = [1,0,0,0, 0,0,1,0, 0,-1,0,0, 6,4,8,1]
 function box(t, size, origin, pose) {
   const parts = []
@@ -58,7 +68,21 @@ test('旋转配准后沿真实轴就位，终点无体积交集仍能定位途�
   assert.equal(fit.jaw.volume,0)
   assert.equal(fit.jaw.path.first,2.015625)
   assert.equal(fit.jaw.path.point[2],3.015625)
+  const [x,y,z] = fit.jaw.path.point
+  assert.deepEqual(fit.jaw.path.scanPoint,[6+x,4-z,8+y])
+  assert.deepEqual(fit.jaw.path.crownPoint,[6+x,3,8+y])
+  assert.equal(fit.jaw.path.marginDistance,undefined)
+  const rimAt = offset => {
+    // The margin is nonplanar. Project along scan -Y, never scan Z.
+    const [a,,b] = fit.jaw.path.scanPoint
+    const margin = [[-1,-1],[1,-1],[1,1],[-1,1]].flatMap(([u,v],i)=>[a+u+offset,i,b+v])
+    return crownFit(lib,{jaw,crown,toScan,axis:[0,-2,0],margin}).jaw.path
+  }
+  assert.equal(rimAt(0).marginDistance,-1)
+  assert.equal(rimAt(3).marginDistance,2)
+  assert.equal(rimAt(3).first,fit.jaw.path.first)
   assert.equal(fit.die.path.first,undefined)
+  assert.equal(fit.die.path.scanPoint,undefined)
   assert.equal(fit.motion.axis[2],1)
   const ticket = JSON.stringify(fitSummary({report:fit}))
   assert(ticket.includes('2.015625'))

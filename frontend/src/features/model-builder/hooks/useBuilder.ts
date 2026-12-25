@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
 import { reconcileJob, type Job } from '../archJob'
+import { sampleCell } from '../geometry/sample'
 import { defaults, type Arch, type Geometry, type Options, type Reply, type Report, type Request, type Scan } from '../types'
 
 type Source = { geometry: Geometry; info: Scan }
@@ -57,7 +58,13 @@ export function useBuilder(arch: Arch, files: File[], request?: Job) {
   const filename = useRef('')
   const file = job?.file
   const preparation = job?.preparation
-  const current = !!file && loaded?.file === file && loaded.preparation === preparation && loaded.sample === job?.sample
+  const focus = (item?: Job) => item?.sample && (item.tooth < 30 ? 'upper' : 'lower') === arch
+    ? item.initial.finish.target?.point : undefined
+  const sampleFocus = focus(job)
+  const focusKey = (point?: number[]) => point && sampleCell(point[0])+','+sampleCell(point[1])
+  const cell = focusKey(sampleFocus)
+  const current = !!file && loaded?.file === file && loaded.preparation === preparation &&
+    loaded.sample === job?.sample && focusKey(focus(loaded)) === cell
   const valid = current && output && output.settings === settings ? output : undefined
   const error = failure && (!failure.settings || failure.settings === settings) ? failure.message : ''
   const sample = job?.sample
@@ -76,7 +83,7 @@ export function useBuilder(arch: Arch, files: File[], request?: Job) {
       worker.current?.terminate()
       worker.current = null
     }
-  }, [file, sample, revision, preparation])
+  }, [file, sample, cell, revision, preparation])
 
   async function open(file: File) {
     const id = ++sequence.current
@@ -119,7 +126,7 @@ export function useBuilder(arch: Arch, files: File[], request?: Job) {
           }
         }
       }
-      const req: Request = { action: 'open', bytes, preparation, sample: sample ? arch : undefined,
+      const req: Request = { action: 'open', bytes, preparation, sample: sample ? arch : undefined, sampleFocus,
         kind: file.name.split('.').pop()!.toLowerCase(), id }
       w.postMessage(req, [bytes])
     } catch (e) {

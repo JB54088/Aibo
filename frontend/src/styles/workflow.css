@@ -6,6 +6,22 @@
   margin: 14px 0;
   padding: 10px 14px;
 }
+.requirements .scan-preflight {
+  margin-top: 12px;
+  border: 1px solid #f2d3a4;
+  border-radius: 9px;
+  background: #fffaef;
+  padding: 10px 14px;
+  color: #885118;
+  font-size: 13px;
+  line-height: 1.65;
+  overflow-wrap: anywhere;
+}
+.requirements .scan-preflight.checking {
+  background: #f2f6ff;
+  color: #395994;
+  border-color: #d7e3ff;
+}
 .design-grid {
   display: grid;
   grid-template-columns: clamp(190px, 19vw, 268px) minmax(318px, 0.85fr) minmax(330px, 1.15fr);

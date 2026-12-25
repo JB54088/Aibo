@@ -101,9 +101,13 @@ export function ReviewPanel({r,error,retry}:{r?:CrownReview;error?:string;retry:
     <div className="map-label"><span>静态 Z 向间隙</span><span>{mm(s?.min)}</span></div>
     {s&&<small>静态覆盖 {s.valid}/{s.total}</small>}
     {g&&<small>模拟引导角 {g.angle}° · 抬高 {g.lift} mm{g.reverse?' · 已反向':''}</small>}
-    {r.paths?.map(p=><div className="map-label" key={p.motion}>
+    {r.paths?.map(p=><div key={p.motion}><div className="map-label">
       <span>{excursions[p.motion].label} {p.at?.toFixed(2)} mm</span>
-      <b className={p.negatives?'negative':''}>{mm(p.min)}{p.negatives?' · '+p.negatives+' 点':''}</b></div>)}
+      <b className={p.negatives?'negative':''}>{mm(p.min)}{p.negatives?' · '+p.negatives+' 点':''}</b></div>
+      {p.offAxis&&<small>行程 {p.offAxis.worstAt.toFixed(2)} mm 时缺少 {p.offAxis.missing}/{p.offAxis.total} 点投影。
+        未投影点全程最近三维距离 {mm(p.offAxis.nearest)}（无符号）。
+        {p.offAxis.measured<p.offAxis.samples&&'部分测点缺少三维读数。'}</small>}
+    </div>)}
     {r.issues.length>0?<p className="warn-box" role="status">{r.issues.join('、')}。{r.selfIntersection||!r.closed?
       '请撤销或修复后重新复核，当前网格无法导出。':'仅导出待复核草稿。'}</p>:
       <p className="hint">自动检查完成，请人工确认。</p>}

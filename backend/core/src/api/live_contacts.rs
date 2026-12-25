@@ -153,6 +153,25 @@ impl MarginTracerHandle {
 
 #[wasm_bindgen]
 impl ImportedMesh {
+    /// Euclidean distances in the scan frame, for excursion samples whose
+    /// vertical line misses the mesh. Never substitute these for signed gaps.
+    pub fn surface_distances(&self, xyz: &[f64]) -> Vec<f64> {
+        if !xyz.len().is_multiple_of(3) {
+            return Vec::new();
+        }
+        let bvh = self.bvh();
+        xyz.chunks_exact(3)
+            .map(|p| {
+                let q = DVec3::from_slice(p);
+                if !q.is_finite() {
+                    return f64::NAN;
+                }
+                bvh.closest_point(&self.mesh, q)
+                    .map_or(f64::NAN, |hit| hit.distance)
+            })
+            .collect()
+    }
+
     pub fn live_opposition(&self, upper: bool) -> Option<LiveContactMap> {
         LiveContactMap::new(&self.mesh, Some(if upper { -DVec3::Z } else { DVec3::Z }))
     }
@@ -164,6 +183,17 @@ mod tests {
 
     fn plane() -> TriMesh {
         TriMesh::new(vec![DVec3::ZERO, DVec3::X, DVec3::Y], vec![[0, 1, 2]])
+    }
+
+    #[test]
+    fn off_projection_queries_measure_edges_and_preserve_missing_values() {
+        let scan = ImportedMesh::new(plane(), None);
+        let d = scan.surface_distances(&[2., 0., 0., 0.5, 0.25, -2., 0., f64::NAN, 1.]);
+        assert_eq!(&d[..2], &[1., 2.]);
+        assert!(d[2].is_nan());
+        assert!(scan.surface_distances(&[1., 2.]).is_empty());
+        let empty = ImportedMesh::new(TriMesh::default(), None);
+        assert!(empty.surface_distances(&[0., 0., 0.])[0].is_nan());
     }
 
     #[test]

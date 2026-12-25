@@ -63,6 +63,33 @@ try {
     return waitForParts(die === '一体代型' ? 2 : 3)
   }
 
+  // The same scan can enter through the demo or a normal file selection.
+  // Upload the lower arch first to catch accidental dependence on file order.
+  const core = await import('../../frontend/generated/wasm/aier_core.js')
+  await core.default({module_or_path:readFileSync(new URL('../../frontend/generated/wasm/aier_core_bg.wasm',import.meta.url))})
+  for (const tooth of [16,26,46]) {
+    await page.goto(host.href)
+    await page.getByLabel('目标牙位',{exact:true}).selectOption(String(tooth))
+    const files = ['lower','upper'].map(arch => ({
+      name:arch+'.ply', mimeType:'application/octet-stream',
+      buffer:tooth === 16 ? readFileSync(new URL('../../fixtures/mouth-'+arch+'.ply',import.meta.url))
+        : Buffer.from(core.demo_jaw(tooth,arch === 'upper')),
+    }))
+    const [chooser] = await Promise.all([page.waitForEvent('filechooser'),button('导入扫描模型').click()])
+    await chooser.setFiles(files)
+    const preflight = page.getByTestId('scan-preflight').filter({hasText:'牙模预检'})
+    await preflight.waitFor()
+    const warning = await preflight.innerText()
+    assert.match(warning,/下颌 · lower\.ply/)
+    assert.match(warning,/上颌 · upper\.ply/)
+    assert.equal(warning.split((tooth === 16 ? 15 : 17)+' 个独立区域').length,3)
+    await button('下一步').click()
+    await page.locator('.req-footer .primary-action').click()
+    await page.getByText('边缘就位检查通过',{exact:false}).first().waitFor()
+    assert(await page.getByTestId('design-btn').isEnabled())
+    assert.equal((await stats()).design,0)
+    console.log('PASS file import, preflight and automatic margin',tooth)
+  }
   await page.goto(host.href)
   await page.getByLabel('目标牙位',{exact:true}).selectOption('26')
   await button('双颌示例').click()
@@ -70,9 +97,11 @@ try {
   assert.equal(await page.locator('#req-model').inputValue(),'贯穿蜂窝')
   await button('下一步').click()
   await page.locator('.req-footer .primary-action').click()
+  const started = Date.now()
   await page.getByTestId('design-btn').click()
   const original = await waitForParts(3)
   assert.match(await waitForFit(), /代型/)
+  console.log('Initial crown, both arches and fit',Date.now()-started,'ms')
   const path = part => page.getByTestId('print-upper').getByTestId('path-'+part)
   assert.match(await path('jaw').innerText(),/接触/)
   assert.match(await path('die').innerText(),/接触/)

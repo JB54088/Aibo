@@ -1,10 +1,10 @@
 import type { Manifold, ManifoldToplevel, Mat4, Vec3 } from 'manifold-3d'
 import type { Geometry } from '../types'
-import { seatingPath, type SeatingPath } from './seatingPath.ts'
+import { seatingFrame, seatingPath, type SeatingPath } from './seatingPath.ts'
 
 export type Surface = Pick<Geometry, 'positions' | 'indices' | 'floorSources'>
-export type FitInput = { crown: Surface; jaw: Surface; die?: Surface; toScan: number[]; axis?: number[] | null }
-export type FitTarget = Pick<FitInput,'jaw' | 'die' | 'toScan'>
+export type FitInput = { crown: Surface; jaw: Surface; die?: Surface; toScan: number[]; axis?: number[] | null; margin?: number[] }
+export type FitTarget = Pick<FitInput,'jaw' | 'die' | 'toScan' | 'margin'>
 export type FitPose = Pick<FitInput,'crown' | 'axis'>
 export type Overlap = { volume: number; point?: Vec3; mesh?: Surface; path?: SeatingPath }
 export type SeatingPreview = { axis: Vec3; crown: Surface }
@@ -56,10 +56,43 @@ function seatingPreview(input: FitPose, bed: Mat4): SeatingPreview {
   return {axis, crown:{positions,indices}}
 }
 
-function alongAxis(motion: SeatingPreview, target: Surface, overlap: Overlap) {
+// Measure perpendicular to the actual path. The stationary contact and the
+// matching crown point project to the same location, even on an oblique axis.
+function marginDistance(point: Vec3, axis: Vec3, margin?: number[]) {
+  if (!margin || margin.length < 9 || margin.length%3 || !margin.every(Number.isFinite)) return
+  const {u,v} = seatingFrame(axis)
+  const project = (i: number) => {
+    const a=margin[i]-point[0], b=margin[i+1]-point[1], c=margin[i+2]-point[2]
+    return [a*u[0]+b*u[1]+c*u[2], a*v[0]+b*v[1]+c*v[2]]
+  }
+  let [a,b] = project(margin.length-3)
+  let inside = false, min = Infinity
+  for (let i=0; i<margin.length; i+=3) {
+    const [c,d] = project(i)
+    const dx=c-a, dy=d-b, length2=dx*dx+dy*dy
+    if (length2) {
+      const t = Math.min(1,Math.max(0,-(a*dx+b*dy)/length2))
+      min = Math.min(min,Math.hypot(a+t*dx,b+t*dy))
+      if ((b>0)!==(d>0) && a-b*dx/dy>0) inside = !inside
+    }
+    a=c; b=d
+  }
+  if (Number.isFinite(min)) return inside ? -min : min
+}
+
+function alongAxis(motion: SeatingPreview, target: Surface, overlap: Overlap, fixed: FitTarget) {
   const path = seatingPath(motion.crown,target,motion.axis)
   if (overlap.volume > 0 && path.first == null)
     throw Error('终点存在体积重叠，未能定位首次接触，请复核就位方向和网格精度')
+  if (path.point && path.first != null) {
+    const m=fixed.toScan, [x,y,z]=path.point, [u,v,w]=motion.axis, shift=path.first
+    const dir = [0,1,2].map(i=>m[i]*u+m[i+4]*v+m[i+8]*w) as Vec3
+    const scale = Math.hypot(...dir)
+    const axis = dir.map(d=>d/scale) as Vec3
+    path.scanPoint = [0,1,2].map(i=>m[i]*x+m[i+4]*y+m[i+8]*z+m[i+12]) as Vec3
+    path.crownPoint = path.scanPoint.map((p,i)=>p-shift*axis[i]) as Vec3
+    path.marginDistance = marginDistance(path.scanPoint,axis,fixed.margin)
+  }
   return path
 }
 function solid(lib: ManifoldToplevel, surface: Surface, label: string, owned: Manifold[]) {
@@ -130,8 +163,8 @@ export function prepareFit(lib: ManifoldToplevel, target: FitTarget) {
           if (pose.axis) {
             try {
               const motion = seatingPreview(pose,bed)
-              const jawPath = alongAxis(motion,jaw.mesh,report.jaw)
-              const diePath = die && report.die && alongAxis(motion,die.mesh,report.die)
+              const jawPath = alongAxis(motion,jaw.mesh,report.jaw,target)
+              const diePath = die && report.die && alongAxis(motion,die.mesh,report.die,target)
               report.motion = motion
               report.jaw.path = jawPath
               if (report.die) report.die.path = diePath
@@ -160,13 +193,31 @@ export function crownFit(lib: ManifoldToplevel, input: FitInput): FitReport {
   }
 }
 
+// A clean contact review on the scan cannot clear a collision with its
+// printed counterpart. Keep this separate from an independent crown case.
+export function fitWarnings(state?: FitState): string[] {
+  if (!state) return []
+  if (state.error) return ['牙模装配核查失败']
+  const report = state.report
+  if (!report) return ['牙模装配尚未完成核查']
+  const warnings: string[] = []
+  if (report.pathError || !report.motion) warnings.push('就位路径未完成核查')
+  for (const [label,part] of [['牙模',report.jaw],['代型',report.die]] as const) {
+    if (!part) continue
+    if (part.volume > 0) warnings.push('牙冠与'+label+'有重叠')
+    else if ((part.path?.first ?? 0) > 0) warnings.push('牙冠与'+label+'在就位前接触')
+  }
+  return warnings
+}
+
 export function fitSummary(state?: FitState) {
   if (!state) return
   if (state.error) return { 状态:state.error }
   if (!state.report) return { 状态:'待核查' }
   const stats = ({volume, point, path}: Overlap) => ({ 重叠体积mm3:volume, 打印坐标mm:point,
     动态就位:path && { 总行程mm:path.travel, 检出接触:path.first != null,
-      首次接触距终点mm:path.first, 首次接触打印坐标mm:path.point } })
+      首次接触距终点mm:path.first, 首次接触打印坐标mm:path.point, 首次接触口扫坐标mm:path.scanPoint,
+      牙冠对应点就位后口扫坐标mm:path.crownPoint, 首触距投影边缘线mm外正内负:path.marginDistance } })
   const {motion,pathError,jaw,die} = state.report
   return { 牙模:stats(jaw), 代型:die && stats(die), 打印坐标拔出方向:motion?.axis,
     就位路径状态:pathError ?? (motion ? '已检查直线就位' : '无确认就位轴') }

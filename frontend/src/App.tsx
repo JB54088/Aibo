@@ -1,4 +1,5 @@
 import { patchColors, readReference, scanColors, type CaseReference } from './lib/scanCase';
+import { locatePreparation, preparationAxes } from './lib/preparationAxis';
 import { lazy, Suspense, useEffect, useMemo, useRef, useState } from 'react';
 import { MarginStroke, marginHandles, moveMarginAt, rememberMargin, restoreMargin, type MarginHistory } from './lib/margin';
 import { CoreClient } from './services/coreClient';
@@ -344,6 +345,7 @@ export default function App() {
   const [exportBusy, setExportBusy] = useState(false);
 
   const [seed, setSeed] = useState<[number, number, number] | null>(null);
+  const automaticSeed = useRef<typeof seed>(null);
   const [axis, setAxis] = useState<number[] | null>(null);
   const [marginPoints, setMarginPoints] = useState<Float32Array | null>(null);
   const [marginHistory, setMarginHistory] = useState<MarginHistory>({ past: [], future: [] });
@@ -359,6 +361,7 @@ export default function App() {
   const [design, setDesign] = useState<DesignGenResult | null>(null);
   const [designTooth, setDesignTooth] = useState<number | null>(null);
   const [designBusy, setDesignBusy] = useState(false);
+  const [buildingModels, setBuildingModels] = useState<Plan>();
   const [grooveBusy, setGrooveBusy] = useState(false);
   const [designStatus, setDesignStatus] = useState<string | null>(null);
   const [showInner, setShowInner] = useState(false);
@@ -430,6 +433,7 @@ export default function App() {
   const [axisDraft, setAxisDraft] = useState<[number, number, number]>([0, 0, -1]);
   const [axisInfo, setAxisInfo] = useState<(AxisAnalyzeResult & {depthCount:number}) | null>(null);
   const surveySeq = useRef(0);
+  const initialSurvey = useRef<{ margin: MarginDetectResult; survey: AxisAnalyzeResult } | null>(null);
   const [surveyError, setSurveyError] = useState<string | null>(null);
   const [axisBusy, setAxisBusy] = useState(false);
   const [axisStatus, setAxisStatus] = useState<string | null>(null);
@@ -1214,6 +1218,7 @@ export default function App() {
     const token = ++designTokenRef.current;
     const marginVersion = marginVersionRef.current;
     setExportStatus(null);
+    setBuildingModels(undefined);
     setDesignBusy(true);
     setDesignStatus(null);
     setShapeStatus(null);
@@ -1235,6 +1240,9 @@ export default function App() {
         return;
       }
       const params = revised ? {...paramsRef.current,plan:revised} : paramsRef.current;
+      // The print jobs only need the scan and surveyed curve. Start them
+      // alongside the first crown solve, never replacing an existing design.
+      if (multiTooth && !design && !inspectAfter) setBuildingModels(params.plan);
       const res = await client.call<DesignGenResult>('design_crown', {
         marginPoints: Array.from(pts),
         tooth: code,
@@ -1301,7 +1309,10 @@ export default function App() {
       if (token !== designTokenRef.current) return;
       setDesignStatus(err instanceof Error ? err.message : String(err));
     } finally {
-      if (token === designTokenRef.current) setDesignBusy(false);
+      if (token === designTokenRef.current) {
+        setBuildingModels(undefined);
+        setDesignBusy(false);
+      }
     }
   };
 
@@ -1537,12 +1548,12 @@ export default function App() {
         distance=Math.sqrt(distance);
         if (distance <= 2 && reference.margin.every((v,i)=>v>=scan.bounds[i%3]-0.1 && v<=scan.bounds[i%3+3]+0.1)) {
           const index=await client.call<number>('pick_component',{point:seed});
-          await selectDentitionTooth(index,undefined,seed,false,scan,reference);
+          await selectDentitionTooth(index,undefined,seed,false,scan,parts,reference);
           return;
         }
       }
       if (scan.componentCount === 1 && !archSize(scan.bounds)) {
-        await selectDentitionTooth(0, undefined, undefined, false);
+        await selectDentitionTooth(0, undefined, undefined, false, scan, parts);
         return;
       }
       const info = JSON.parse(
@@ -1562,9 +1573,11 @@ export default function App() {
           info.teeth.find((t) => t.component === index),
           undefined,
           true,
+          scan,
+          parts,
         );
       } else if (target && confident) {
-        await selectDentitionTooth(target.component, target, undefined, false, scan);
+        await selectDentitionTooth(target.component, target, undefined, false, scan, parts);
       } else {
         setAwaitingPick(true);
         awaitingPickRef.current = true;
@@ -1597,10 +1610,12 @@ export default function App() {
       return;
     }
     setBusy(true);
-    const token = ++detectTokenRef.current;
+    // locateTarget starts its own margin detection. Its detection ID must
+    // not invalidate this import's cleanup and leave the workbench locked.
+    const token = ++pickTokenRef.current;
+    detectTokenRef.current++;
     designTokenRef.current++;
     marginVersionRef.current++;
-    pickTokenRef.current++;
     setDesignBusy(false);
     invalidateSculpt();
     setSculptMode(false);
@@ -1640,7 +1655,7 @@ export default function App() {
       const result = await client.call<AppendResult>('append_mesh', { bytes: buffer, format: ext }, [
         buffer,
       ]);
-      if (token !== detectTokenRef.current) return;
+      if (token !== pickTokenRef.current) return;
       const elapsedMs = performance.now() - started;
       setMesh(result);
       setSources(result.sources);
@@ -1664,11 +1679,11 @@ export default function App() {
       setPatchFaces(undefined);
       await locateTarget(result, result.sources, false);
     } catch (err) {
-      if (token === detectTokenRef.current) {
+      if (token === pickTokenRef.current) {
         setError(err instanceof Error ? err.message : String(err));
       }
     } finally {
-      if (token === detectTokenRef.current) setBusy(false);
+      if (token === pickTokenRef.current) setBusy(false);
     }
   };
 
@@ -1679,6 +1694,7 @@ export default function App() {
     point?: [number, number, number],
     sample = false,
     original = mesh,
+    parts = sources,
     reference?:CaseReference,
   ) => {
     const client = clientRef.current;
@@ -1693,7 +1709,6 @@ export default function App() {
     setError(null);
     setPatchFaces(undefined);
     try {
-      const expectedZ = isUpperFdi(code) ? -1 : 1;
       const local = point && !item;
       const res = await client.call<OpenStlResult>('extract_component', {
         component,
@@ -1735,11 +1750,28 @@ export default function App() {
       setReconBrushMode(false);
       setLayerOpen(window.innerWidth > 760);
       setToolsOpen(window.innerWidth > 760);
-      const dir = reference?.axis ?? (sample || local ? [0, 0, expectedZ] : await client.call<number[]>('estimate_axis'));
-      setAxis(dir);
-      const seedPt = local ? point : await client.call<number[]>('extreme_vertex', { axis: dir });
-      setSeed([seedPt[0], seedPt[1], seedPt[2]]);
-      const m = await client.call<MarginDetectResult>('detect_margin', { seed: seedPt, axis: dir });
+      const direction = { upper: isUpperFdi(code), plateau: !!item?.isPrep, sources: parts };
+      const current = () => token === detectTokenRef.current;
+      initialSurvey.current = null;
+      let m: MarginDetectResult;
+      if (point) {
+        // Keep the user's surface pick or registered scanInfo seed exactly.
+        const axis = reference?.axis ?? (local ? [0, 0, direction.upper ? -1 : 1]
+          : preparationAxes(await client.call<number[]>('estimate_axis'), direction)[0]);
+        if (!current()) return;
+        setAxis(axis);
+        setSeed(point);
+        m = await client.call<MarginDetectResult>('detect_margin', { seed: point, axis });
+      } else {
+        const result = await locatePreparation(client, direction, current, (axis, seed) => {
+          setAxis(axis);
+          automaticSeed.current = seed;
+          setSeed(seed);
+        });
+        if (!result || !current()) return;
+        initialSurvey.current = result;
+        m = result.margin;
+      }
       if (token !== detectTokenRef.current) return;
       marginVersionRef.current++;
       setMarginPoints(m.points);
@@ -1848,6 +1880,14 @@ export default function App() {
     setSurveyError(null);
     setFocusColors(null);
     if (!axis || !marginPoints || !focus || projectingMargin || marginStroke.current || designBusy) return;
+    // Consume only the survey of this exact proposal. Edits and generation
+    // still require their own fresh geometry checks.
+    const first = initialSurvey.current;
+    initialSurvey.current = null;
+    if (first?.margin.points === marginPoints && first.margin.axis === axis) {
+      showSurvey(first.survey, false);
+      return;
+    }
     const timer = window.setTimeout(async () => {
       try {
         const res = await clientRef.current?.call<AxisAnalyzeResult>('analyze_axis', {axis, points:marginPoints});
@@ -1883,6 +1923,19 @@ export default function App() {
     }
   };
 
+  // If the first automatic attempt failed, a user-supplied direction can
+  // point at the other end of the tooth. Keep explicit picks and scanInfo.
+  const retryUntracedMargin = (direction: number[]) => {
+    if (!seed || marginPointsRef.current) return;
+    let point = seed;
+    if (focus && seed === automaticSeed.current) {
+      point = extremeAlong(focus.positions, direction);
+      automaticSeed.current = point;
+      setSeed(point);
+    }
+    void runDetect(point, direction);
+  };
+
   /** 数据修整：设置就位方向（保留已编辑的边缘线）。 */
   const applyAxis = async (vec: number[]) => {
     const client = clientRef.current;
@@ -1915,7 +1968,7 @@ export default function App() {
       setMarginMeta(prev => prev ? { ...prev, axis: arr } : prev);
       resetTransformState();
       if (!(await runAxisAnalyze(arr))) return;
-      if (seed && !marginPointsRef.current) void runDetect(seed, arr);
+      retryUntracedMargin(arr);
       setAxisStatus(
         `已设置就位方向 (${arr.map((v) => v.toFixed(3)).join(', ')})，${marginPointsRef.current ? '已保留当前边缘线' : '正在识别边缘线'}`,
       );
@@ -1968,7 +2021,7 @@ export default function App() {
       setAxisStatus(ana.overhang
         ? `已调整 ${opt.tilt?.toFixed(1)}°，悬突 ${previous ? previous.depth.toFixed(4)+' → ' : ''}${ana.overhang.depth.toFixed(4)} mm。${ana.obstructions.length ? '仍有超限点，请复核边缘线。' : '边缘线已保留。'}`
         : '已按所选网格优化方向，尚未检查边缘线。');
-      if (seed && !marginPointsRef.current) void runDetect(seed, arr);
+      retryUntracedMargin(arr);
     } catch (err) {
       setAxisStatus(err instanceof Error ? err.message : String(err));
     } finally {
@@ -2143,7 +2196,7 @@ export default function App() {
     occlusionIssue,oppositeIndex,threshold,nearOnly,sources]);
   const liveRequestRef=useRef(liveRequest);
   liveRequestRef.current=liveRequest;
-  const {review,error:reviewError,recheck:repeatReview}=useCrownReview({
+  const {review:crownReview,error:reviewError,recheck:repeatReview}=useCrownReview({
     client:clientRef.current,positions:crownBuffers?.positions,tooth,sources,guidance,
     minimum:design?+plan.minimum:heatThreshold,proximal:+plan.proximal,occlusal:+plan.occlusal,
     opposing:occlusionIssue?undefined:oppositeIndex,full:tool==='export',
@@ -3401,11 +3454,12 @@ export default function App() {
 
   const inOverview = overview && !inspectBoth;
   const hasDesign = !!design;
+  const pendingModels = designBusy && !hasDesign ? buildingModels : undefined;
   const targetPoint = useMemo(() => {
     if (!mesh || !multiTooth) return;
     if (direct) return pairedCrown ? editPivot ?? undefined : undefined;
-    if (hasDesign && selected) return centerOfMargin(marginPoints);
-  }, [mesh, multiTooth, direct, pairedCrown, editPivot, hasDesign, selected, marginPoints]);
+    if ((hasDesign || pendingModels) && selected) return centerOfMargin(marginPoints);
+  }, [mesh, multiTooth, direct, pairedCrown, editPivot, hasDesign, pendingModels, selected, marginPoints]);
   // Compare the actual positions, including reset/undo after the undo stack
   // has been truncated. A crown-only edit must not change the preparation.
   const prep = useMemo(() => {
@@ -3416,9 +3470,9 @@ export default function App() {
       return '无法同步预备体修整，已暂停牙模生成。' + (e instanceof Error ? e.message : String(e));
     }
   }, [mesh, targetPoint, direct, focus, selected, patchFaces, sources]);
-  const models = useCaseModels(caseFiles, sources, tooth, plan, sampleActive, targetPoint,
+  const models = useCaseModels(caseFiles, sources, tooth, pendingModels ?? plan, sampleActive, targetPoint,
     direct ? null : marginPoints, prep, crownBuffers, inOverview || tool === 'export' || tool === 'result' || !!adjustArch,
-    direct ? null : axis);
+    direct ? null : axis, !!pendingModels);
   // Only the assembly hides duplicate scans by default. Editing, contact
   // analysis and jaw motion retain their existing original-mesh inputs.
   const assembly = inOverview && !detection;
@@ -3470,6 +3524,9 @@ export default function App() {
     );
   };
   const blocked = !!crownBuffers && !(editCrown?.closed ?? crownOverride?.closed ?? design?.crownClosed);
+  // Keep the panel, saved filename and JSON ticket on the same fit revision.
+  const review = crownReview && models.warnings.length
+    ? {...crownReview, issues:[...crownReview.issues,...models.warnings]} : crownReview;
   const needsContactReview = !!crownBuffers && (!review || !!review.issues.length);
   const contactSummary = !crownBuffers?undefined:review?
     '近中 '+mm(review.mesial?.minimum)+' · 远中 '+mm(review.distal?.minimum)
@@ -3870,6 +3927,7 @@ export default function App() {
           choose={setDraftTooth}
           mode={draftMode}
           file={fileLabel}
+          scanFiles={!useDemo && (draftMode === 'prep' || pendingCase.crown) ? files : undefined}
           switchMode={(m) => {
             setDraftMode(m);
             setExample(false);

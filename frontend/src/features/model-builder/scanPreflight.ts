@@ -1,0 +1,59 @@
+import { matchArches, names } from './casePlan.ts'
+
+export type ScanCheck = { bounds?: number[] | null; issue: string | null }
+export type ScanResult = ScanCheck[] | string
+
+// Use the same registration rule as case generation. Filenames and file
+// chooser order do not indicate which jaw a scan belongs to.
+export function scanWarnings(files: File[], result: ScanResult, tooth: number): string[] {
+  if (typeof result === 'string') return [result]
+  const bounds = result.map(scan => scan.bounds ?? [])
+  const arches = (files.length > 1 || tooth) && bounds.every(b => b.length === 6 && b.every(Number.isFinite))
+    ? matchArches(bounds, tooth < 30 ? 'upper' : 'lower') : []
+  const warnings: string[] = []
+  for (const [i, scan] of result.entries()) {
+    if (!scan.issue) continue
+    const side = arches.find(a => a.index === i)
+    const label = side ? names[side.arch] + ' · ' : ''
+    warnings.push(label + files[i].name + '　' + scan.issue)
+  }
+  if (files.length === 2 && !arches.length && !warnings.length) {
+    warnings.push('无法区分上下颌，请检查两份口扫的配准和坐标方向。')
+  }
+  return warnings
+}
+
+// One short-lived worker per selection. Cancel both queued file reads and
+// synchronous WASM work when the user replaces a selection or switches modes.
+export function checkScans(files: File[], done: (result: ScanResult) => void) {
+  if (files.length > 2) {
+    done('牙模需要一份单颌口扫或两份已配准的上下颌口扫，请检查所选文件。')
+    return
+  }
+  let worker: Worker | undefined
+  let active = true
+  const cancel = () => {
+    active = false
+    clearTimeout(timer)
+    worker?.terminate()
+  }
+  const finish = (result: ScanResult) => {
+    if (!active) return
+    cancel()
+    done(result)
+  }
+  const failed = () => finish('预检未完成，生成牙模时将再次检查网格。')
+  const timer = setTimeout(failed, 30_000)
+  try {
+    worker = new Worker(new URL('./workers/scanPreflightWorker.ts', import.meta.url), { type: 'module' })
+    worker.onmessage = ({ data }: MessageEvent<ScanCheck[] | null>) => {
+      if (data?.length === files.length) finish(data)
+      else failed()
+    }
+    worker.onerror = worker.onmessageerror = failed
+    worker.postMessage(files)
+  } catch {
+    failed()
+  }
+  return cancel
+}

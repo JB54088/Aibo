@@ -25,10 +25,12 @@ fn orient(m: &mut TriMesh) -> Result<(), String> {
     drop(edges);
     let mut flips = vec![None; n];
     let mut main = Vec::new();
+    let mut regions = 0;
     for start in 0..n {
         if flips[start].is_some() {
             continue;
         }
+        regions += 1;
         let mut ids = vec![start as u32];
         flips[start] = Some(false);
         let mut k = 0;
@@ -52,7 +54,9 @@ fn orient(m: &mut TriMesh) -> Result<(), String> {
         }
     }
     if n - main.len() > (n / 200).max(4) {
-        return Err("检测到多个独立区域，请每次导入单颌，检查是否存在游离牙体".into());
+        return Err(format!(
+            "检测到 {regions} 个独立区域，请检查游离牙体或分离的牙龈，每颌导出一份连续口扫"
+        ));
     }
     let reverse = main
         .iter()

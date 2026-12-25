@@ -3,7 +3,7 @@ import type { PrintLayer } from '../../../viewer/PrintAssembly'
 import type { Plan } from '../../../lib/prescription'
 import type { Arch } from '../types'
 import type { PreparationDelta } from '../preparationSync'
-import { fitSummary, type Surface } from '../geometry/crownFit'
+import { fitSummary, fitWarnings, type Surface } from '../geometry/crownFit'
 import { useCrownFit } from './useCrownFit'
 import { dieKey, matchArches, names, printKey, printOptions } from '../casePlan'
 import type { Job } from '../archJob'
@@ -11,7 +11,8 @@ import { useBuilder } from './useBuilder'
 
 export function useCaseModels(files: File[], sources: { bounds: number[] }[], tooth: number,
   plan: Plan, sample: boolean, target: number[] | undefined, margin: Float32Array | null,
-  prep: PreparationDelta | string | undefined, crown: Surface | null, inspectFit: boolean, axis: number[] | null) {
+  prep: PreparationDelta | string | undefined, crown: Surface | null, inspectFit: boolean, axis: number[] | null,
+  prebuilding = false) {
   const arch: Arch = tooth < 30 ? 'upper' : 'lower'
   const { range, base, die, model, wall, groove, width, gingival, top } = plan
   const [x,y,z] = target ?? []
@@ -39,7 +40,9 @@ export function useCaseModels(files: File[], sources: { bounds: number[] }[], to
   const lower = useBuilder('lower', files, jobs.lower)
   const byArch = { upper, lower }
   const fit = useCrownFit(crown,byArch[arch].valid,inspectFit,axis)
-  const parts = inputs.map(i => ({ ...i, job: byArch[i.arch] }))
+  // Never publish speculative geometry. A failed crown drops the jobs, and a
+  // changed final margin goes through reconcileJob before any STL is exposed.
+  const parts = prebuilding ? [] : inputs.map(i => ({ ...i, job: byArch[i.arch] }))
   const layers = useMemo(() => {
     const list: PrintLayer[] = []
     for (const { arch: side, job: { valid } } of parts) {
@@ -49,12 +52,14 @@ export function useCaseModels(files: File[], sources: { bounds: number[] }[], to
       if (die) list.push({ key: dieKey(side), geometry: die, toScan })
     }
     return list
-  }, [inputs, upper.valid, lower.valid])
+  }, [inputs, upper.valid, lower.valid, prebuilding])
   const ticket = parts.map(({arch: side,job}) => ({
     牙颌: names[side], 状态: job.error || job.valid?.report.dieError || (job.valid ? '牙模已生成' : '计算中'),
     几何核查: job.valid?.report, 构建参数: job.valid?.settings,
     当前牙冠装配: side === arch ? fitSummary(fit) : undefined,
   }))
-  return { parts, layers, ticket, issue, arch, plan, sample, fit }
+  const warnings = fitWarnings(fit)
+  if (crown && !fit && parts.length) warnings.push('预备颌牙模尚未完成装配核查')
+  return { parts, layers, ticket, issue:prebuilding ? undefined : issue, arch, plan, sample, fit, warnings }
 }
 export type CaseModels = ReturnType<typeof useCaseModels>

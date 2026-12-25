@@ -142,14 +142,17 @@ pub struct ModelBuilder {
 }
 
 impl ModelBuilder {
-    pub fn load(data: &[u8], kind: &str) -> Result<Self, String> {
-        let m = match kind {
+    fn read_scan(data: &[u8], kind: &str) -> Result<TriMesh, String> {
+        match kind {
             "ply" => dentcraft_io::read_ply(data),
             "obj" => dentcraft_io::read_obj(data),
             "stl" => dentcraft_io::read_stl(data),
-            _ => return Err("请选择 STL、PLY 或 OBJ 文件".into()),
-        }?;
-        Self::from_scan(m, Vec::new())
+            _ => Err("请选择 STL、PLY 或 OBJ 文件".into()),
+        }
+    }
+
+    pub fn load(data: &[u8], kind: &str) -> Result<Self, String> {
+        Self::from_scan(Self::read_scan(data, kind)?, Vec::new())
     }
 
     fn from_scan(mut m: TriMesh, mut edited: Vec<DVec3>) -> Result<Self, String> {
@@ -349,6 +352,22 @@ impl ModelBuilder {
     pub fn new(data: &[u8], kind: &str) -> Result<ModelBuilder, JsValue> {
         Self::load(data, kind).map_err(|s| JsValue::from_str(&s))
     }
+
+    /// Advisory import check. Use the same decoder, welding and edge connectivity
+    /// as generation, stopping before hole repair, registration and trimming.
+    /// Bounds stay in scan space so the UI can identify both jaws even on error.
+    pub fn preflight(data: &[u8], kind: &str) -> String {
+        let mut mesh = match Self::read_scan(data, kind) {
+            Ok(mesh) => mesh,
+            Err(issue) => return json!({ "issue": issue }).to_string(),
+        };
+        let bounds = mesh
+            .bounds()
+            .map(|b| [b.min.x, b.min.y, b.min.z, b.max.x, b.max.y, b.max.z]);
+        let issue = scan::clean(&mut mesh).err();
+        json!({ "bounds": bounds, "issue": issue }).to_string()
+    }
+
     pub fn generate(&mut self, options: &str) -> Result<String, JsValue> {
         self.result = None;
         let cfg = serde_json::from_str(options).map_err(|e| JsValue::from_str(&e.to_string()))?;

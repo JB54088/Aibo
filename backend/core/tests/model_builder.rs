@@ -24,6 +24,53 @@ fn load(m: &TriMesh) -> Result<ModelBuilder, String> {
 }
 
 #[test]
+fn preflight_matches_both_separated_jaws_and_invalid_input() {
+    for side in ["upper", "lower"] {
+        let path = format!(
+            "{}/../../fixtures/mouth-{side}.ply",
+            env!("CARGO_MANIFEST_DIR")
+        );
+        let data = std::fs::read(path).unwrap();
+        let report: serde_json::Value =
+            serde_json::from_str(&ModelBuilder::preflight(&data, "ply")).unwrap();
+        assert_eq!(report["bounds"].as_array().unwrap().len(), 6);
+        let issue = report["issue"].as_str().unwrap();
+        assert!(issue.contains("15 个独立区域"), "{side} {issue}");
+        assert_eq!(ModelBuilder::load(&data, "ply").err().unwrap(), issue);
+    }
+    let report: serde_json::Value =
+        serde_json::from_str(&ModelBuilder::preflight(b"broken", "ply")).unwrap();
+    assert!(report["issue"].is_string() && report["bounds"].is_null());
+}
+
+#[test]
+fn preflight_respects_edge_connectivity_and_existing_debris_limit() {
+    let mut m = grid();
+    // 2560 faces permit up to 12 isolated faces. Each added face touches the
+    // main grid at just one vertex; vertex-based component tests miss these.
+    for i in 0..13 {
+        let p = m.positions[i];
+        let start = m.positions.len() as u32;
+        m.positions.extend([p - DVec3::Y, p - DVec3::Y + DVec3::Z]);
+        m.triangles.push([i as u32, start, start + 1]);
+        if i < 11 {
+            continue;
+        }
+        let data = dentcraft_io::write_stl_binary(&m);
+        let report: serde_json::Value =
+            serde_json::from_str(&ModelBuilder::preflight(&data, "stl")).unwrap();
+        if i == 11 {
+            assert!(report["issue"].is_null());
+            assert!(ModelBuilder::load(&data, "stl").is_ok());
+        } else {
+            let issue = report["issue"].as_str().unwrap();
+            assert!(issue.contains("14 个独立区域"));
+            assert_eq!(ModelBuilder::load(&data, "stl").err().unwrap(), issue);
+        }
+    }
+}
+
+#[test]
 fn assembled_case_recovers_original_scan_pose_on_each_build() {
     let mut scan = grid();
     let rot = DQuat::from_rotation_x(0.35) * DQuat::from_rotation_z(0.41);

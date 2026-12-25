@@ -89,7 +89,9 @@ self.onmessage = async ({ data }: MessageEvent<Request>) => {
         const { applySamplePreparation } = await import('../preparationSync')
         raw = applySamplePreparation(raw,edit)
       }
-      const scan = data.sample ? (await import('../geometry/sample')).continuousSample(raw, data.sample === 'upper') : raw
+      const scan = data.sample
+        ? (await import('../geometry/sample')).continuousSample(raw, data.sample === 'upper', data.sampleFocus)
+        : raw
       builder = edit && !data.sample
         ? ModelBuilder.with_preparation(scan, data.kind, edit.ids, edit.before, edit.after, edit.vertexCount, edit.triangleCount)
         : new ModelBuilder(scan, data.kind)

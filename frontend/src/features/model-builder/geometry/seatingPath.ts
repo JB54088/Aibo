@@ -8,6 +8,11 @@ export type SeatingPath = {
   first?: number
   /** Contact on the stationary part in print coordinates. */
   point?: Point
+  /** Same contact in the unrotated scan, and the matching crown point at rest. */
+  scanPoint?: Point
+  crownPoint?: Point
+  /** Signed lateral distance to the projected margin, positive outside. */
+  marginDistance?: number
   stage?: 'path' | 'endpoint'
 }
 
@@ -37,6 +42,13 @@ function project({ positions:p, indices:f }: Surface, origin: Point, u: Point, v
   return {xyz,left,right,bottom,top,low,high}
 }
 
+export function seatingFrame(axis: Point) {
+  const w = unit(axis)
+  const u = unit(Math.abs(w[2]) > 0.8 ? [0,w[2],-w[1]] : [w[1],-w[0],0])
+  const v: Point = [w[1]*u[2]-w[2]*u[1], w[2]*u[0]-w[0]*u[2], w[0]*u[1]-w[1]*u[0]]
+  return {u,v,w}
+}
+
 // Move the entire rigid crown from +axis back to its designed position. At
 // contact, the projection perpendicular to the axis must coincide and the
 // remaining translation equals target height minus crown height. Over the
@@ -45,9 +57,7 @@ function project({ positions:p, indices:f }: Surface, origin: Point, u: Point, v
 // Thus a transient contact cannot fall between sampled poses. A zero-volume
 // touch also counts here; final material overlap is checked independently.
 export function seatingPath(crown: Surface, target: Surface, axis: Point): SeatingPath {
-  const w = unit(axis)
-  const u = unit(Math.abs(w[2]) > 0.8 ? [0,w[2],-w[1]] : [w[1],-w[0],0])
-  const v: Point = [w[1]*u[2]-w[2]*u[1], w[2]*u[0]-w[0]*u[2], w[0]*u[1]-w[1]*u[0]]
+  const {u,v,w} = seatingFrame(axis)
   const origin: Point = [crown.positions[0],crown.positions[1],crown.positions[2]]
   const a = project(crown,origin,u,v,w), b = project(target,origin,u,v,w)
   // 1 mm of free approach above globally disjoint axial bounds.

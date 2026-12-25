@@ -14,6 +14,7 @@ type Session = { worker: Worker; target?: FitTarget; revision: number }
 export function useCrownFit(crown: Surface | null, output: Builder['valid'], enabled: boolean, axis: number[] | null) {
   const target = useMemo<FitTarget | undefined>(() => output && ({
     jaw:surface(output.geometry), die:output.die && surface(output.die), toScan:output.report.toScan,
+    margin:output.settings.finish.target?.margin,
   }),[output])
   const input = useMemo(() => crown && target ? { crown:surface(crown), axis, target } : undefined,
     [crown?.positions,crown?.indices,crown?.floorSources,target,axis])

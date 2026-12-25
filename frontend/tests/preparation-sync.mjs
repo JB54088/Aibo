@@ -1,9 +1,11 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
-import init, { ModelBuilder, demo_jaw, make_crown_editor, merge_mesh, open_mesh } from '../generated/wasm/aier_core.js'
+import init, { ModelBuilder, demo_jaw, make_crown_editor, make_margin_tracer, merge_mesh, open_mesh } from '../generated/wasm/aier_core.js'
 import { preparationSync, applySamplePreparation } from '../src/features/model-builder/preparationSync.ts'
 import { continuousSample } from '../src/features/model-builder/geometry/sample.ts'
+import { centerOfMargin } from '../src/features/model-builder/casePlan.ts'
+import { marginDeviation } from '../src/features/model-builder/geometry/dieRegistration.ts'
 
 await init({module_or_path:readFileSync(new URL('../generated/wasm/aier_core_bg.wasm',import.meta.url))})
 
@@ -96,4 +98,38 @@ test('内置双颌按连通分片映射，采样前真实修改预备体且不�
   assert.deepEqual(bytes,initial)
   assert(!Buffer.from(continuousSample(next,true)).equals(continuousSample(initial,true)))
   assert.throws(()=>applySamplePreparation(next,delta),/坐标/)
+})
+
+test('上下颌示例在预备体局部细化，复测原始边缘线偏差及接缝', t => {
+  for (const code of [26,46]) {
+    const upper = code < 30, axis = [0,0,upper ? -1 : 1]
+    const handles = [], own = m => { handles.push(m); return m }
+    t.after(()=>handles.reverse().forEach(m=>m.free()))
+    const raw = demo_jaw(code,upper)
+    const scan = own(open_mesh(raw,'ply'))
+    const tooth = JSON.parse(scan.analyze_for_tooth(code)).teeth.find(s=>s.fdi===code)
+    const prep = own(scan.extract_component(tooth.component))
+    const tracer = own(make_margin_tracer(prep))
+    const points = own(tracer.propose_margin(...prep.extreme_vertex(...axis),...axis)).points()
+    const rim = Array.from({length:points.length/3},(_,i)=>Array.from(points.slice(i*3,i*3+3)))
+    const center = centerOfMargin(points)
+    const coarse = own(open_mesh(continuousSample(raw,upper),'ply'))
+    const fine = own(open_mesh(continuousSample(raw,upper,center),'ply'))
+    const error = m => marginDeviation(buffers(m),m.triangle_count,rim)
+    assert.ok(error(fine)<0.025 && error(fine)<error(coarse)/3)
+    assert.ok(fine.triangle_count < coarse.triangle_count*1.35)
+    // Every one-sided edge must be the same external border as before.
+    // An unstitched quadtree T junction would create additional open edges.
+    function boundary(m) {
+      const {positions:p,indices:f} = buffers(m)
+      const pending = new Set()
+      for (let k=0;k<f.length;k++) {
+        const i=f[k], j=f[k%3===2 ? k-2 : k+1]
+        if (!pending.delete(j*m.vertex_count+i)) pending.add(i*m.vertex_count+j)
+      }
+      const at = i => p.slice(3*i,3*i+3).join(',')
+      return [...pending].map(e=>at(Math.floor(e/m.vertex_count))+'/'+at(e%m.vertex_count)).sort()
+    }
+    assert.deepEqual(boundary(fine),boundary(coarse))
+  }
 })

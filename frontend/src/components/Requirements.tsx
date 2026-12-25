@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
+import { checkScans, scanWarnings, type ScanResult } from '../features/model-builder/scanPreflight';
 import {
   defaults,
   fields,
@@ -113,6 +114,7 @@ interface Props {
   tooth: number;
   choose: (n: number) => void;
   file: string;
+  scanFiles?: File[];
   upload: () => void;
   modelTab: boolean;
   setModelTab: (on: boolean) => void;
@@ -133,6 +135,7 @@ export default function Requirements({
   tooth,
   choose,
   file,
+  scanFiles,
   upload,
   modelTab,
   setModelTab,
@@ -150,6 +153,15 @@ export default function Requirements({
   const [key, setKey] = useState<Key>('minimum');
   const [zoom, setZoom] = useState(false);
   const [review, setReview] = useState(false);
+  const [checked, setChecked] = useState<{files: File[]; result: ScanResult}>();
+  useEffect(() => {
+    if (scanFiles?.length) {
+      return checkScans(scanFiles, result => setChecked({ files: scanFiles, result }));
+    }
+    setChecked(undefined);
+  }, [scanFiles]);
+  const inspecting = !!scanFiles?.length && checked?.files !== scanFiles;
+  const warnings = checked && checked.files === scanFiles ? scanWarnings(scanFiles, checked.result, tooth) : [];
   useEffect(() => {
     setReview(false);
     setKey(modelTab ? 'die' : 'minimum');
@@ -303,7 +315,7 @@ export default function Requirements({
           box.current?.scrollTo(0, 0);
           return;
         }
-        submit();
+        if (!inspecting) submit();
       }}
     >
       <div className="req-scroll" ref={box}>
@@ -332,6 +344,16 @@ export default function Requirements({
               )}
             </div>
           </div>
+          {(inspecting || warnings.length > 0) && (
+            <div className={'scan-preflight' + (inspecting ? ' checking' : '')} role="status" data-testid="scan-preflight">
+              {inspecting ? '正在检查口扫网格连通性…' : (
+                <>
+                  <strong>牙模预检</strong>　可继续{direct ? '编辑牙冠' : '单冠设计'}，请在制作牙模前核对口扫。
+                  {warnings.map((warning, index) => <div key={index}>{warning}</div>)}
+                </>
+              )}
+            </div>
+          )}
           {review ? (
             <div className="case-review">
               <section>
@@ -536,7 +558,7 @@ export default function Requirements({
               取消
             </button>
           )}
-          <button type="submit" className="primary-action" disabled={!ready || pending || !tooth}>
+          <button type="submit" className="primary-action" disabled={!ready || pending || !tooth || ((review || direct) && inspecting)}>
             {direct
               ? '进入编辑'
               : !review

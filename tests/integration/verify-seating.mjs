@@ -5,8 +5,45 @@ import { resolve } from 'node:path';
 import assert from 'node:assert/strict';
 import { call } from './worker-harness.mjs';
 import { defaults as plan } from '../../frontend/src/lib/prescription.ts';
+import { locatePreparation, preparationAxes } from '../../frontend/src/lib/preparationAxis.ts';
+
+async function verifyFileLocation(tooth) {
+  const upper = tooth < 30;
+  const files = tooth === 16
+    ? ['upper', 'lower'].map(jaw => Uint8Array.from(readFileSync(
+      new URL('../../fixtures/mouth-' + jaw + '.ply', import.meta.url))).buffer)
+    : await call('demo_arch', { tooth });
+  if (tooth === 26) files.reverse();
+  await call('open_mesh', { bytes: files[0], format: 'ply' });
+  const { sources } = await call('append_mesh', { bytes: files[1], format: 'ply' });
+  const { teeth } = JSON.parse(await call('analyze_dentition', { tooth }));
+  const target = teeth.find(t => t.fdi === tooth);
+  assert(target?.isPrep);
+  await call('extract_component', { component: target.component });
+  const seeds = [];
+  const { margin, survey } = await locatePreparation({ call },
+    { upper, plateau: target.isPrep, sources }, () => true, (_, seed) => seeds.push(seed));
+  assert(margin.pointCount > 100 && survey.regionFaces > 0);
+  assert.equal(survey.obstructions.length, 0);
+  assert.equal(survey.marginLimit, 0.05);
+  assert(margin.axis[2] * (upper ? -1 : 1) > 0.99);
+  assert(Math.abs(seeds.at(-1)[2] - target.bounds[upper ? 2 : 5]) < 0.001);
+  console.log('PASS imported FDI', tooth, margin.pointCount, 'margin points');
+  if (tooth !== 26) return;
+  // Without arch evidence, a failed polarity must also move the seed.
+  const isolated = [];
+  const retry = await locatePreparation({ call }, { upper, plateau: false, sources: [] },
+    () => true, (_, seed) => isolated.push(seed));
+  assert.equal(isolated.length, 2);
+  assert(isolated[0][2] > isolated[1][2]);
+  assert.deepEqual(retry.margin.points, margin.points);
+  // Preserve the tilt on a non-vertical estimate; never force world Z.
+  const [tilted] = preparationAxes([0.3, 0, 1], { upper, plateau: true, sources });
+  assert(tilted[0] < -0.28 && tilted[2] < -0.95);
+}
 
 const real = process.argv.includes('--scan');
+if (!real) for (const code of [16, 26, 46]) await verifyFileLocation(code);
 const tooth = 26;
 const vertical = [0,0,-1];
 let patch, seed;
