@@ -209,6 +209,54 @@
 .flow-nav {
   align-items: center;
 }
+.app-header .setup-nav button:not(:last-child) {
+  margin-right: 0;
+}
+.app-header .setup-nav button::after {
+  display: none;
+}
+.app-header nav .builder-entry {
+  border: 1px solid #c8d7ff;
+  color: #305de0;
+  background: #f5f8ff;
+  font-weight: 600;
+  padding: 0 13px;
+}
+.builder-entry small {
+  padding-left: 9px;
+  margin-left: 3px;
+  border-left: 1px solid #c8d7ff;
+  color: #536eab;
+  font-size: 12px;
+  font-weight: 500;
+}
+.plan-builder {
+  width: 100%;
+  padding: 10px 12px;
+  margin: 6px 0;
+  text-align: left;
+  border: 1px solid #d5e0ff;
+  border-radius: 7px;
+  color: #305de0;
+  background: white;
+  font-weight: 600;
+  gap: 10px;
+}
+.plan-builder span { flex: 1 }
+.plan-builder small {
+  display: block;
+  color: var(--muted);
+  font-weight: 400;
+  margin-top: 2px;
+}
+.app-header nav .builder-entry:hover:not(:disabled),
+.plan-builder:hover:not(:disabled) {
+  background: #e9f0ff;
+  border-color: #9ab4ff;
+}
+@media (max-width: 760px) {
+  .builder-entry small { display: none }
+}
 .flow-nav button {
   white-space: nowrap;
 }

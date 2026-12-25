@@ -41,6 +41,10 @@ dialog.mb {
 }
 .mb header>div:first-child { font-size: 18px; font-weight: 600 }
 .mb header b { color: var(--blue); margin-right: 12px }
+.mb header small { color: var(--quiet); margin-left: 6px; font-size: 13px; font-weight: 400 }
+@media (max-width: 860px) {
+  .mb header small { display: none }
+}
 .mb-tabs {
   background: #eef3fb;
   display: flex;
