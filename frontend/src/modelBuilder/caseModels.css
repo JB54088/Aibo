@@ -17,6 +17,7 @@
   background: #edf3ff; border: 1px solid #d5e0ff;
 }
 .case-models .btn { margin: 4px 0 }
+.case-models .die-warning { display:block; color:#914509; font-weight:500; margin:4px 0; line-height:1.55 }
 .case-overview .left-dock:has(.case-models) .layer { min-height: 31px; height: 32px; margin: 3px 0 }
 .case-overview .left-dock:has(.case-models) .views { margin: 8px 0; padding-block: 6px }
 .case-overview .left-dock:has(.case-models) .view-preferences { margin-bottom: 5px }

@@ -51,3 +51,31 @@ test('独立牙模坐标系中定位同一边缘中心，半颌与局部共用�
     assert.equal(finish('全颌').planes.length,0)
   }
 })
+
+test('完整边缘线仅传入目标颌独立代型，开沟参数同步且刚体变换可逆', () => {
+  const ring = new Float32Array([10,1,6, 14,1,5, 12,4,7])
+  const plan = { ...defaults, width:'0.3', gingival:'0.8', top:'0.45' }
+  const opts = (active, changes, points = ring) =>
+    printOptions({...plan,...changes},active,centerOfMargin(ring),[0,0,0],points).finish
+  for (const f of [opts(false),opts(true,{die:'一体代型'}),opts(true,{},null)]) {
+    assert.equal(f.target.margin,undefined)
+    assert.equal(f.groove,undefined)
+  }
+  assert.equal(opts(true,{groove:'否',width:'invalid'}).groove,null)
+  for (const f of [opts(true),opts(true,{die:'可拆卸代型',model:'实心'})]) {
+    assert.deepEqual(f.groove,{width:0.3, gingival:0.8, top:0.45})
+    for (const rot of [0.2, -2.96]) {
+      const m = new Matrix4().makeRotationX(rot).multiply(new Matrix4().makeRotationZ(1.2)).setPosition(14,22,10)
+      const local = registeredFinish(f,m.toArray())
+      for (let i=0; i<ring.length; i+=3) {
+        const p = new Vector3().fromArray(local.margin,i).applyMatrix4(m)
+        assert.ok(p.distanceTo(new Vector3().fromArray(ring,i)) < 1e-8)
+      }
+    }
+    assert.equal(f.margin,undefined)
+    assert.deepEqual(f.target.margin,Array.from(ring))
+    ring[0]++
+    assert.notEqual(f.target.margin[0],ring[0])
+    ring[0]--
+  }
+})

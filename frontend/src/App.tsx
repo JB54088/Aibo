@@ -3381,7 +3381,8 @@ export default function App() {
     if (direct) return pairedCrown ? editPivot ?? undefined : undefined;
     if (design && selected) return centerOfMargin(marginPoints);
   }, [mesh, multiTooth, direct, pairedCrown, editPivot, design, selected, marginPoints]);
-  const models = useCaseModels(caseFiles, sources, tooth, plan, sampleActive, targetPoint);
+  const models = useCaseModels(caseFiles, sources, tooth, plan, sampleActive, targetPoint,
+    direct ? null : marginPoints);
   // Only the assembly hides duplicate scans by default. Editing, contact
   // analysis and jaw motion retain their existing original-mesh inputs.
   const assembly = inOverview && !detection;
@@ -4143,6 +4144,9 @@ export default function App() {
                 </>}
                 <p className="hint">{design?.manufacturingReport.split('\n').at(-1) ??
                   '生成时根据边缘线和就位轴模拟代型让位，核查冠颈部干涉。原始扫描保持不变。'}</p>
+                {plan.groove === '是' && <p className="hint">{plan.die === '一体代型'
+                  ? '一体代型保留牙弓，不切沟。'
+                  : '独立代型按三维边缘线开沟。实际结果见配套牙模的几何核查。'}</p>}
                 <button className="line-action" onClick={settings} disabled={locked}>调整开沟参数</button>
               </>}
               collapse={() => setToolsOpen(false)}

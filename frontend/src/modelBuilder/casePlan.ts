@@ -1,7 +1,7 @@
-import type { Plan } from '../lib/prescription'
+import { grooveInputs, type GroovePlan, type Plan } from '../lib/prescription.ts'
 import { defaults, type Arch, type Options } from './types.ts'
 
-export type ModelPlan = Pick<Plan, 'range' | 'base' | 'model' | 'die' | 'wall'>
+export type ModelPlan = Pick<Plan, 'range' | 'base' | 'model' | 'die' | 'wall'> & GroovePlan
 export type InputArch = { arch: Arch; index: number }
 export const names = { upper: '上颌', lower: '下颌' }
 export const printKey = (arch: Arch) => 'print-' + arch
@@ -16,7 +16,8 @@ export function matchArches(bounds: number[][], target: Arch): InputArch[] {
   return [{ arch: 'upper', index: upper }, { arch: 'lower', index: 1-upper }]
 }
 
-export function printOptions(plan: ModelPlan, targetArch: boolean, point: number[], mid: number[]): Options {
+export function printOptions(plan: ModelPlan, targetArch: boolean, point: number[], mid: number[],
+  margin?: Float32Array | null): Options {
   const options = defaults()
   options.flush = plan.base === '无底座模型'
   const f = options.finish
@@ -27,6 +28,10 @@ export function printOptions(plan: ModelPlan, targetArch: boolean, point: number
   if (f.mode === 'hollow' || f.mode === 'honeycomb') f.wall = +plan.wall
   // The crown editor uses scan Z to identify opposing arches, X for left/right.
   f.target = { point, range: plan.range as '全颌' | '半颌' | '局部', mid, axis: [1,0,0] }
+  if ((f.extra || f.mode === 'die') && margin) {
+    f.target.margin = Array.from(margin)
+    f.groove = grooveInputs(plan)
+  }
   return options
 }
 

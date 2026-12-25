@@ -1,15 +1,15 @@
 import { useMemo, type ReactNode } from 'react'
 import type { PrintLayer } from '../components/Viewport'
 import type { Plan } from '../lib/prescription'
-import type { Arch } from './types'
+import type { Arch, Report } from './types'
 import { dieKey, matchArches, names, printKey, printOptions } from './casePlan'
 import { useBuilder, type Job } from './useBuilder'
 import './caseModels.css'
 
 export function useCaseModels(files: File[], sources: { bounds: number[] }[], tooth: number,
-  plan: Plan, sample: boolean, target: number[] | undefined) {
+  plan: Plan, sample: boolean, target: number[] | undefined, margin: Float32Array | null) {
   const arch: Arch = tooth < 30 ? 'upper' : 'lower'
-  const { range, base, die, model, wall } = plan
+  const { range, base, die, model, wall, groove, width, gingival, top } = plan
   const [x,y,z] = target ?? []
   const { inputs, jobs, issue } = useMemo(() => {
     const jobs: Partial<Record<Arch, Job>> = {}
@@ -21,10 +21,12 @@ export function useCaseModels(files: File[], sources: { bounds: number[] }[], to
     const mid = [0,1,2].map(i => (b[i]+b[3+i])/2)
     for (const { arch: side, index } of inputs) {
       jobs[side] = { file: files[index], sample,
-        initial: printOptions({ range, base, die, model, wall }, side === arch, [x,y,z], mid) }
+        initial: printOptions({ range, base, die, model, wall, groove, width, gingival, top },
+          side === arch, [x,y,z], mid, margin) }
     }
     return { inputs, jobs }
-  }, [files, sources, arch, sample, range, base, die, model, wall, x, y, z])
+  }, [files, sources, arch, sample, range, base, die, model, wall, x, y, z,
+    margin, groove, width, gingival, top])
   const upper = useBuilder('upper', jobs.upper)
   const lower = useBuilder('lower', jobs.lower)
   const byArch = { upper, lower }
@@ -40,12 +42,24 @@ export function useCaseModels(files: File[], sources: { bounds: number[] }[], to
     return list
   }, [inputs, upper.valid, lower.valid])
   const ticket = parts.map(({arch: side,job}) => ({
-    牙颌: names[side], 状态: job.error || (job.valid ? '牙模已生成' : '计算中'),
+    牙颌: names[side], 状态: job.error || job.valid?.report.dieError || (job.valid ? '牙模已生成' : '计算中'),
     几何核查: job.valid?.report, 构建参数: job.valid?.settings,
   }))
   return { parts, layers, ticket, issue, arch, plan, sample }
 }
 export type CaseModels = ReturnType<typeof useCaseModels>
+
+function DieSummary({ report }: { report?: Report }) {
+  if (!report?.dieFaces) return null
+  return <small data-testid="die-summary">
+    {report.dieMethod === 'margin'
+      ? '按边缘线分割 · ' + (report.grooveVolume != null && report.grooveVolume > 0
+        ? '开沟去除 ' + report.grooveVolume.toFixed(2) + ' mm³' : '未开沟')
+      : '无确认边缘线 · 矩形分区，未开沟，请复核'}
+    {report.dieTravel != null && <> · 拔出检查通过</>}
+    {report.dieWarning && <strong className="die-warning">{report.dieWarning}</strong>}
+  </small>
+}
 
 export function ModelLayers({ models, row, adjust, edit, fit, overview, locked }: {
   models: CaseModels; row: (key:string,label:string,icon:'arch'|'cube',initial?:number) => ReactNode
@@ -67,6 +81,7 @@ export function ModelLayers({ models, row, adjust, edit, fit, overview, locked }
         {job.error && <button onClick={job.retry}>重试</button>}
       </div>
       {(job.error || job.valid?.report.dieError) && <p className="warn-box">{job.error || job.valid?.report.dieError}</p>}
+      <DieSummary report={job.valid?.report} />
       {!!job.source?.info.repaired && <p>已修复 {job.source.info.repaired} 个自交顶点，请复核。</p>}
     </div>)}
     <button className="fit-models" disabled={!layers.length || locked} onClick={fit}>
@@ -86,6 +101,7 @@ export function ModelDownloads({ models }: { models: CaseModels }) {
         onClick={() => job.download()}>导出{names[arch]}牙模 STL</button>
       {job.valid?.die && <button className="btn" data-testid="stl-die" disabled={!!job.busy || !!job.error}
         onClick={() => job.download(true)}>导出{models.plan.die} STL</button>}
+      <DieSummary report={job.valid?.report} />
       <p>{job.error || job.busy || job.valid?.report.dieError ||
         (job.valid && job.valid.report.size.map(n => n.toFixed(2)).join(' × ')+' mm')}</p>
     </div>)}

@@ -80,7 +80,7 @@ export const fields: Field[] = [
     key: 'groove',
     label: '是否开沟',
     options: ['是', '否'],
-    help: '模拟代型边缘外侧的开沟空间，检查冠边缘与开沟后模型的干涉。保留原始扫描和冠内缘。',
+    help: '检查冠颈部干涉。有边缘线时，在额外或可拆卸代型的边缘外侧切出沟槽。原始扫描和一体牙弓保持不变。',
   },
   {
     key: 'width',
@@ -194,6 +194,10 @@ export function validate(p: Plan) {
   if (p.groove === '是' && +p.gingival + +p.top === 0) return '开沟时向龈端和向颌面距离不能同时为零';
   return '';
 }
+export type GroovePlan = Pick<Plan, 'groove' | 'width' | 'gingival' | 'top'>;
+export const grooveInputs = (p: GroovePlan) =>
+  p.groove === '是' ? { width: +p.width, gingival: +p.gingival, top: +p.top } : null;
+
 // One conversion for initial generation, contact overrides and worker replay.
 // Inactive controls may still contain unfinished text from a previous selection.
 export function crownInputs(p: Plan) {
@@ -204,7 +208,7 @@ export function crownInputs(p: Plan) {
     minOcclusal: +p.minimum,
     minWall: +p.minimum,
     block: p.block === '是',
-    groove: p.groove === '是' ? { width: +p.width, gingival: +p.gingival, top: +p.top } : null,
+    groove: grooveInputs(p),
     burRadius: p.process === '切削' ? +p.bur : null,
   };
 }
@@ -257,7 +261,7 @@ export function exportPlan(p: Plan, tooth: number, report?: string, review?:unkn
             生成时核查: generation,
             接触复核: report,
             导出复核: review,
-            备注: '边缘角度按厚度过渡近似。开沟在虚拟代型上核查。牙模壳厚与单冠最小厚度分别计算。生成时读数不代表后续编辑结果。',
+            备注: '边缘角度按厚度过渡近似。冠颈部干涉为生成时的模拟核查。独立代型的实际开沟以配套牙模几何核查为准。牙模壳厚与单冠最小厚度分别计算。生成时读数不代表后续编辑结果。',
           },
           null,
           2,
