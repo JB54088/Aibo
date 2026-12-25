@@ -1,7 +1,7 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import Module from 'manifold-3d'
-import { auditDie } from '../src/modelBuilder/dieAudit.ts'
+import { auditDie } from '../src/features/model-builder/geometry/dieAudit.ts'
 
 const lib = await Module()
 lib.setup()

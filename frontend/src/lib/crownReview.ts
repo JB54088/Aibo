@@ -1,5 +1,5 @@
 import {excursions, indexOpposition, jawPose, steps, type Excursion, type Guidance, type Surface} from './jawMotion.ts';
-import type {CrownEditor, ImportedMesh, MarginTracerHandle} from '../wasm/aier_core.js';
+import type {CrownEditor, ImportedMesh, MarginTracerHandle} from '../../generated/wasm/aier_core.js';
 
 export type Feature = {name:string; vertex:number; axial:boolean};
 export type ReviewRequest = {

@@ -1,7 +1,7 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import Module from 'manifold-3d'
-import { crownFit, fitSummary } from '../src/modelBuilder/crownFit.ts'
+import { crownFit, fitSummary } from '../src/features/model-builder/geometry/crownFit.ts'
 
 const lib = await Module()
 lib.setup()

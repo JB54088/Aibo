@@ -1,6 +1,8 @@
 # Dependencies, generated WebAssembly, builds and test output
 node_modules/
 /frontend/dist/
+/frontend/generated/
+# Exclude output remaining in checkouts made before the layout change.
 /frontend/src/wasm/
 *.tsbuildinfo
 target/

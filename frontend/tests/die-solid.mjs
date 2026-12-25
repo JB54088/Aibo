@@ -1,9 +1,9 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import Module from 'manifold-3d'
-import { initialFinish } from '../src/modelBuilder/types.ts'
-import { separate } from '../src/modelBuilder/dieSolid.ts'
-import { auditDie } from '../src/modelBuilder/dieAudit.ts'
+import { initialFinish } from '../src/features/model-builder/types.ts'
+import { separate } from '../src/features/model-builder/geometry/dieSolid.ts'
+import { auditDie } from '../src/features/model-builder/geometry/dieAudit.ts'
 
 const lib = await Module()
 lib.setup()

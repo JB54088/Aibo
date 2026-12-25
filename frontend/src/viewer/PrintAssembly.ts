@@ -1,5 +1,5 @@
 import { BufferAttribute, BufferGeometry, Mesh, MeshStandardMaterial, type Group } from 'three';
-import type { Geometry } from '../modelBuilder/types';
+import type { Geometry } from '../features/model-builder/types';
 import { prepareSurface } from '../lib/marginSection.ts';
 
 export type PrintLayer = {

@@ -35,5 +35,5 @@ pub fn algorithm_stack() -> String {
         .to_string()
 }
 
-/// 任务 2 起：STL 导入。占位声明，实际实现见 `api` 模块。
+// Keep the public crate and wasm-bindgen exports stable across submodules.
 pub use api::*;

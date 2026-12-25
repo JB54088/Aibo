@@ -1,11 +1,11 @@
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { BufferAttribute, BufferGeometry, Ray, Vector3 } from 'three';
-import init, { demo_jaw, make_margin_tracer, open_mesh } from '../src/wasm/aier_core.js';
+import init, { demo_jaw, make_margin_tracer, open_mesh } from '../generated/wasm/aier_core.js';
 import { marginHandles } from '../src/lib/margin.ts';
 import { MarginSurface, sectionFrame } from '../src/lib/marginSection.ts';
 
-await init({module_or_path:readFileSync(new URL('../src/wasm/aier_core_bg.wasm',import.meta.url))});
+await init({module_or_path:readFileSync(new URL('../generated/wasm/aier_core_bg.wasm',import.meta.url))});
 function index(part) {
   const geometry = new BufferGeometry();
   geometry.setAttribute('position', new BufferAttribute(part.positions(),3));

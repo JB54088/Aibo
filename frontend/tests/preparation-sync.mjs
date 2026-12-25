@@ -1,11 +1,11 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
-import init, { ModelBuilder, demo_jaw, make_crown_editor, merge_mesh, open_mesh } from '../src/wasm/aier_core.js'
-import { preparationSync, applySamplePreparation } from '../src/modelBuilder/preparationSync.ts'
-import { continuousSample } from '../src/modelBuilder/sample.ts'
+import init, { ModelBuilder, demo_jaw, make_crown_editor, merge_mesh, open_mesh } from '../generated/wasm/aier_core.js'
+import { preparationSync, applySamplePreparation } from '../src/features/model-builder/preparationSync.ts'
+import { continuousSample } from '../src/features/model-builder/geometry/sample.ts'
 
-await init({module_or_path:readFileSync(new URL('../src/wasm/aier_core_bg.wasm',import.meta.url))})
+await init({module_or_path:readFileSync(new URL('../generated/wasm/aier_core_bg.wasm',import.meta.url))})
 
 const source = mesh => ({ vertexCount:mesh.vertex_count, triangleCount:mesh.triangle_count })
 const buffers = mesh => ({ positions:mesh.positions(), indices:mesh.indices() })

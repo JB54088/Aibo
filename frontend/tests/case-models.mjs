@@ -2,8 +2,8 @@ import test from 'node:test'
 import assert from 'node:assert/strict'
 import { Matrix4, Vector3 } from 'three'
 import { defaults, calculationKey, validate } from '../src/lib/prescription.ts'
-import { centerOfMargin, matchArches, printOptions } from '../src/modelBuilder/casePlan.ts'
-import { registeredFinish } from '../src/modelBuilder/range.ts'
+import { centerOfMargin, matchArches, printOptions } from '../src/features/model-builder/casePlan.ts'
+import { registeredFinish } from '../src/features/model-builder/geometry/range.ts'
 
 test('同一份双颌按几何定位，调换文件顺序、单颌和配准不明确', () => {
   const lower = [-32,-24,-10,32,28,2], upper = [-32,-25,-2,32,27,13]

@@ -17,7 +17,6 @@ use glam::{DQuat, DVec3};
 use js_sys::{Float32Array, Uint32Array};
 use wasm_bindgen::prelude::*;
 
-#[path = "sample_arch.rs"]
 mod sample_arch;
 
 /// Build the sample at the actual selected location. The opposite arch stays intact.
@@ -57,11 +56,8 @@ pub fn demo_jaw(tooth: u8, upper: bool) -> Result<Vec<u8>, JsValue> {
     Ok(write_ply_binary(&arch))
 }
 
-#[path = "brush.rs"]
 mod brush;
-#[path = "tools.rs"]
 mod tools;
-#[path = "partition.rs"]
 mod partition;
 use partition::WallPartition;
 pub use tools::*;
@@ -530,13 +526,9 @@ struct CrownBuildCache {
     stroke_entry_open: bool,
 }
 
-#[path = "patch_fit.rs"]
 mod patch_fit;
-#[path = "live_contacts.rs"]
 mod live_contacts;
-#[path = "crown_quality.rs"]
 mod crown_quality;
-#[path = "manufacturing.rs"]
 mod manufacturing;
 
 #[derive(Default)]

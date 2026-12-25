@@ -1,51 +1,51 @@
-# 「艾珀」牙科 CAD — 架构方案（已确认）
+# 艾珀工作台架构
 
-## 目标
-将 DentCraft 改造为独立品牌的网页端 AI 牙冠设计系统。
-
-## 分层
-
-| 层 | 技术 | 说明 |
-|----|------|------|
-| 界面 | React + TypeScript + Vite | 中文界面、步骤向导、参数面板 |
-| 渲染 | Three.js | 3D 视口、相机交互、边缘线、雕刻笔刷、色阶 |
-| 算法 | Rust → wasm32（wasm-bindgen + Web Worker） | 直接复用 DentCraft 算法 crate |
-| 后端 | Rust axum（第二阶段） | 重计算 / AI / 多用户 / 存储 |
-
-## 目录和调用关系
+## 目录和边界
 
 ```text
 Aibo/
 ├── frontend/
 │   ├── src/
-│   │   ├── components/   界面组件
-│   │   ├── viewer/       Three.js 相机、场景和拾取
-│   │   ├── lib/          设计参数、病例读取和几何计算
-│   │   ├── services/     主线程与算法 Worker 通信
-│   │   ├── workers/      牙冠算法和动态咬合 Worker
-│   │   ├── wasm/         wasm-pack 生成的模块和类型
-│   │   ├── assets/       界面图片
-│   │   └── styles/       样式
-│   └── tests/            前端与 Worker 测试
+│   │   ├── components/             工作台组件
+│   │   ├── features/model-builder/ 牙模和代型
+│   │   │   ├── components/         界面与三维预览
+│   │   │   ├── hooks/              病例状态、任务调度和就位演示
+│   │   │   ├── geometry/           布尔运算、轮廓、沟槽与装配检测
+│   │   │   ├── workers/            打印模型与装配检查入口
+│   │   │   └── styles/             牙模样式
+│   │   ├── viewer/                 相机、三维场景和拾取
+│   │   ├── lib/                    处方、病例、边缘线及咬合逻辑
+│   │   ├── services/               牙冠 Worker 客户端
+│   │   ├── workers/                牙冠和动态咬合 Worker
+│   │   ├── assets/                 界面资源
+│   │   └── styles/                 公共样式
+│   ├── public/                     静态资源
+│   ├── tests/                      前端和 Worker 单项测试
+│   ├── generated/wasm/             本地生成的 WASM 及类型
+│   └── dist/                       静态部署产物
 ├── backend/
-│   ├── core/             Rust 算法、原生测试和示例
-│   ├── vendor/dentcraft/ 随仓库提供的六个上游算法库及许可文件
-│   └── server/           预留的服务端目录
-├── fixtures/             前端示例、Rust 示例和验收脚本共用的模拟模型
-├── scripts/              构建和验收，旧界面脚本放在 legacy/
-├── artifacts/            本地日志和截图
-└── docs/                 方案与验收记录
+│   ├── core/
+│   │   ├── src/api/               单冠算法及编辑工具
+│   │   ├── src/model_builder/     打印模型内核
+│   │   ├── tests/                 Rust 集成测试
+│   │   └── examples/              示例与模拟数据生成器
+│   └── vendor/dentcraft/          随仓库分发的上游代码和许可
+├── tests/                         跨层集成、浏览器验收和历史脚本
+├── fixtures/                      前后端共用的模拟模型
+├── scripts/                       构建辅助脚本
+├── docs/                          操作和验证记录
+└── artifacts/                     本地验证输出，不提交
 ```
 
-[App.tsx](../frontend/src/App.tsx) 通过 [CoreClient](../frontend/src/services/coreClient.ts) 把请求发给 [算法 Worker](../frontend/src/workers/worker.ts)。Worker 调用 [aier-core](../backend/core/src/lib.rs) 编译出的 WASM。动态咬合另用 [jawWorker.ts](../frontend/src/workers/jawWorker.ts) 计算。当前版本可以静态部署，无需启动独立的 HTTP API。
+## 调用关系
 
-## 复用原则
-- [Cargo.toml](../backend/core/Cargo.toml) 用本地路径引用 [DentCraft 源码](../backend/vendor/dentcraft/)。上游提交、保留范围和更新方式见[版本记录](../backend/vendor/dentcraft/README.md)。
-- 复用：dentcraft-mesh / case / io / design / anatomy / workflow。
-- 不复用：dentcraft（egui UI）、dentcraft-render（wgpu）、旧 dentcraft-web 的 JS 近似算法。
+- 单冠设计由 [App.tsx](../frontend/src/App.tsx) 通过 [CoreClient](../frontend/src/services/coreClient.ts) 请求[牙冠 Worker](../frontend/src/workers/worker.ts)。它调用 [Rust 接口](../backend/core/src/api.rs) 生成的浏览器绑定。动态咬合由 [jawWorker.ts](../frontend/src/workers/jawWorker.ts) 单独执行。
+- 牙模通过[功能入口](../frontend/src/features/model-builder/index.ts)与工作台连接。[useCaseModels](../frontend/src/features/model-builder/hooks/useCaseModels.ts) 根据病例和处方调度各颌任务。[builderWorker.ts](../frontend/src/features/model-builder/workers/builderWorker.ts) 调用 [Rust 打印核心](../backend/core/src/model_builder/mod.rs) 及浏览器端 Manifold 完成裁剪、实体生成和检查。
+- [fitWorker.ts](../frontend/src/features/model-builder/workers/fitWorker.ts) 对当前牙冠、牙模和代型分别进行终点重叠与连续就位检查。预览控件在主线程运行。参考[打印模型](打印模型.md)。
+- 以上计算都在本机浏览器运行。生产部署使用完整的 `frontend/dist/`，不需要单独启动 API 服务。浏览器按毫米处理模型，牙模与原始扫描通过刚体变换对齐。
 
-## 第一阶段任务与验收
-见[模块验收记录](module-acceptance.md)。
+## 构建与依赖
 
-## 已知风险
-- `dentcraft-design` 依赖 `rayon`。升级时需使用浏览器目标重新构建 WASM，并在工作台中验证无多线程环境下的计算路径。
+从仓库根目录运行 `npm run setup` 安装前端锁定依赖并构建 WASM。修改 Rust 后执行 `npm run build:all` 重建两个部分。前端开发、静态预览和测试命令见[根目录说明](../README.md)与[跨层测试说明](../tests/README.md)。
+
+[Rust 核心](../backend/core/Cargo.toml)通过相对路径复用 DentCraft 的 mesh、case、io、design、anatomy 和 workflow 六个库。应用改动留在 `backend/core/`。更新上游前查看[版本和许可](../backend/vendor/dentcraft/README.md)，并在浏览器环境验证 WASM。静态部署需保留随包分发的许可与声明。

@@ -1,18 +1,26 @@
-# Aibo 前端
+# 艾珀前端
 
-React 和 Three.js 负责界面、三维场景和交互。算法在 Web Worker 中运行。首次启动前按[根目录说明](../README.md)安装依赖并生成 WASM。
+React、TypeScript 和 Three.js 负责界面、交互和三维显示。计算任务交给浏览器 Worker。先在仓库根目录按[快速开始](../README.md#快速开始)准备环境并运行 `npm run setup`。
 
-| 位置 | 内容 |
+| 位置 | 职责 |
 | --- | --- |
-| [src/App.tsx](src/App.tsx) | 设计流程和工作台状态 |
+| [src/App.tsx](src/App.tsx) | 病例、设计步骤和工作台状态 |
 | [src/components/](src/components/) | 牙位图、参数面板、视口和工具栏 |
-| [src/viewer/](src/viewer/) | 相机、场景和三维拾取 |
-| [src/lib/](src/lib/) | 参数、病例解析、边缘线和咬合计算 |
-| [src/services/](src/services/) | 主线程和算法 Worker 的通信接口 |
-| [src/workers/](src/workers/) | WASM 调用和动态咬合计算 |
-| [src/assets/](src/assets/)、[src/styles/](src/styles/) | 图片和界面样式 |
+| [src/features/model-builder/](src/features/model-builder/) | 配套牙模与代型，入口为 [index.ts](src/features/model-builder/index.ts) |
+| [src/viewer/](src/viewer/) | 相机、场景、牙模图层和三维拾取 |
+| [src/lib/](src/lib/) | 设计参数、病例解析、边缘线与咬合计算 |
+| [src/services/](src/services/) | 主线程和牙冠算法 Worker 的通信接口 |
+| [src/workers/](src/workers/) | 牙冠核心和动态咬合 Worker |
+| [src/assets/](src/assets/)、[src/styles/](src/styles/) | 界面图片和公共样式 |
+| [public/](public/) | 随应用发布的静态资源和许可 |
 | [tests/](tests/) | 前端及生产 Worker 测试 |
 
-进入 `frontend/` 后可用 `npm run dev` 启动开发服务。运行 `npm run build` 后再执行 `npm test`，Worker 测试需要读取构建结果。集成验证使用仓库根目录的 `npm test`。
+## 牙模功能
 
-`src/wasm/` 由 [Rust 核心](../backend/core/) 生成，修改接口后请在仓库根目录执行 `npm run build:core`。
+[牙模入口](src/features/model-builder/index.ts)暴露工作台需要的图层、下载组件和病例状态。调整窗口按需加载。模块内的 `components/` 负责界面，`hooks/` 负责状态与任务调度，`geometry/` 负责网格计算，`workers/` 负责执行耗时任务，`styles/` 放模块样式。病例选项在 `casePlan.ts`，预备体同步在 `preparationSync.ts`，任务和报告类型在 `types.ts`。
+
+## 本地开发
+
+进入 `frontend/` 运行 `npm run dev`。先执行 `npm run build` 再运行 `npm test`，部分测试需要读取生产 Worker。跨层验证从仓库根目录执行 `npm test`。
+
+`generated/wasm/` 来自 [Rust 核心](../backend/core/)。切换到此目录结构或修改 Rust 后，在仓库根目录执行 `npm run build:core`。构建输出位于 `dist/`。两处目录都由工具生成，不要直接编辑。

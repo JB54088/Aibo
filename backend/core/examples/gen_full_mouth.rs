@@ -20,7 +20,7 @@ use dentcraft_mesh::{Bvh, TriMesh};
 use glam::DVec3;
 use std::sync::Arc;
 
-#[path = "../src/sample_arch.rs"]
+#[path = "../src/api/sample_arch.rs"]
 mod sample_arch;
 use sample_arch::*;
 
