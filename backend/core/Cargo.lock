@@ -15,6 +15,9 @@ dependencies = [
  "dentcraft-workflow",
  "glam",
  "js-sys",
+ "serde",
+ "serde_json",
+ "spade",
  "wasm-bindgen",
 ]
 

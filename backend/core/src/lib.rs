@@ -5,6 +5,7 @@
 
 mod api;
 mod intersections;
+pub mod model_builder;
 
 use wasm_bindgen::prelude::*;
 

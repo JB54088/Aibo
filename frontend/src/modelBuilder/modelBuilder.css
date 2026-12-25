@@ -1,0 +1,134 @@
+dialog.mb {
+  --blue: #355cff;
+  --rule: #e0e7f2;
+  --quiet: #64779d;
+  position: fixed;
+  inset: 0;
+  width: 100vw;
+  height: 100dvh;
+  max-width: none;
+  max-height: none;
+  padding: 0;
+  margin: 0;
+  border: 0;
+  color: #172947;
+  background: #f3f6fa;
+  font-size: 14px;
+}
+.mb * { box-sizing: border-box }
+.mb button {
+  border: none;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--blue);
+  padding: 8px 13px;
+  font: inherit;
+  cursor: pointer;
+}
+.mb button:hover:not(:disabled) { background: #e9efff }
+.mb button:disabled, .mb fieldset:disabled { opacity: .53; cursor: default }
+.mb header, .mb footer, .mb h3, .mb-views, .mb-controls, .mb-legend {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+}
+.mb header, .mb footer {
+  background: white;
+  padding: 0 24px;
+  justify-content: space-between;
+  height: 64px;
+  border-bottom: 1px solid var(--rule);
+}
+.mb header>div:first-child { font-size: 18px; font-weight: 600 }
+.mb header b { color: var(--blue); margin-right: 12px }
+.mb-tabs {
+  background: #eef3fb;
+  display: flex;
+  border-radius: 7px;
+  padding: 3px;
+  margin: 4px 0 10px;
+}
+.mb header .mb-tabs { width: 210px; margin: 0 }
+.mb-tabs button { flex: 1; padding: 6px 12px; color: var(--quiet) }
+.mb-tabs button[aria-pressed=true] {
+  background: white;
+  box-shadow: 0 1px 5px #1e3d791e;
+  color: var(--blue);
+  font-weight: 600;
+}
+.mb-jaw:not([hidden]) {
+  display: grid;
+  height: calc(100dvh - 64px);
+  grid-template: minmax(0,1fr) auto / minmax(0,1fr) 342px;
+}
+.mb main { position: relative; min-width: 0; min-height: 0; display: grid; place-items: center }
+.mb canvas { position: absolute; inset: 0; height: 100%; width: 100%; display: block }
+.mb .mb-drop {
+  width: min(460px, 85%);
+  display: grid;
+  justify-items: center;
+  gap: 14px;
+  padding: 50px 10px;
+  border-radius: 16px;
+  border: 1px dashed #adc1ed;
+  background: #ffffffc7;
+}
+.mb-drop b { color: #20365a; font-size: 20px; margin-top: 6px }
+.mb-drop small { color: var(--quiet); font-size: 13px }
+.mb aside { background: white; overflow-y: auto; border-left: 1px solid var(--rule) }
+.mb fieldset { margin: 0; padding: 0; border: 0; min-width: 0 }
+.mb aside section { padding: 15px 20px; border-bottom: 1px solid var(--rule) }
+.mb h3 { margin: 0 0 10px; font-size: 16px; justify-content: space-between }
+.mb h3 button { font-size: 14px; padding: 4px 0; font-weight: 400 }
+.mb-name { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; padding: 9px; background: #f4f7fc; border-radius: 6px }
+.mb-drain { display: flex; align-items: center }
+.mb-drain span { flex: 1; font-variant-numeric: tabular-nums }
+.mb aside p, .mb footer span { color: var(--quiet); font-size: 13px; margin: 8px 0 0; line-height: 1.55 }
+.mb label { display: flex; align-items: center; gap: 7px; color: #475d82; min-height: 30px }
+.mb label.mb-control { display: grid; grid-template-columns: 61px 1fr 64px; gap: 10px; min-height: 34px }
+.mb input { accent-color: var(--blue); margin: 0 }
+.mb input[type=range] { width: 100%; min-width: 0; height: 4px }
+.mb output { text-align: right; font-variant-numeric: tabular-nums }
+.mb select { padding: 4px 9px; border: 1px solid var(--rule); border-radius: 4px }
+.mb-views, .mb-controls, .mb-notice {
+  position: absolute;
+  background: white;
+  color: var(--quiet);
+  border: 1px solid var(--rule);
+  border-radius: 9px;
+  box-shadow: 0 3px 14px #223a6f0c;
+  padding: 4px;
+}
+.mb-views { bottom: 20px; gap: 1px }
+.mb-views button { padding: 7px 10px; color: inherit; white-space: nowrap }
+.mb-controls { top: 16px; right: 16px; padding: 4px 12px }
+.mb-legend { position: absolute; left: 18px; top: 26px; gap: 7px; color: var(--quiet); font-size: 13px }
+.mb-legend i { width: 10px; height: 10px; background: #edbd78; border-radius: 50% }
+.mb-legend i+i { background: #80a9eb; margin-left: 7px }
+.mb-notice { top: 72px; max-width: 90%; padding: 10px 18px }
+.mb-error { color: #ac3729; background: #fff2ed; border-color: #efc9c0 }
+.mb footer { grid-column: 1/-1; height: auto; min-height: 80px; padding-block: 12px; border-top: 1px solid var(--rule) }
+.mb footer div { flex: 1 }
+.mb footer b { color: #0c876e; display: block }
+.mb strong { display: block; color: #ab5400; font-weight: 500 }
+.mb footer button { border: 1px solid #d5dfff; padding: 12px 20px }
+.mb footer .mb-primary { background: var(--blue); color: white; font-weight: 600; font-size: 16px }
+.mb footer .mb-primary:hover:not(:disabled) { background: #2347d7 }
+@media (max-width: 930px) {
+  .mb-legend { display: none }
+  .mb-jaw:not([hidden]) { grid-template-columns: minmax(0,1fr) 304px }
+  .mb aside section { padding-inline: 12px }
+}
+@media (max-width: 710px) {
+  .mb header, .mb footer { gap: 4px; padding-inline: 8px }
+  .mb header>div:first-child { font-size: 14px }
+  .mb header b { display: none }
+  .mb header .mb-tabs { width: 125px }
+  .mb-jaw:not([hidden]) { grid-template: 43% minmax(0,1fr) auto / 1fr }
+  .mb .mb-drop { padding: 10px; gap: 5px }
+  .mb-views { bottom: 5px }
+  .mb-views button, .mb footer button, .mb header button { padding: 7px }
+  .mb footer { flex-wrap: wrap }
+  .mb footer div { flex: auto; width: 100% }
+  .mb footer span { font-size: 12px }
+}

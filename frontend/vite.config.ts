@@ -11,6 +11,11 @@ export default defineConfig({
       name: 'dentcraft-notices',
       apply: 'build',
       generateBundle() {
+        this.emitFile({
+          type: 'asset',
+          fileName: 'licenses/manifold/LICENSE.txt',
+          source: readFileSync(new URL('./node_modules/manifold-3d/LICENSE', import.meta.url)),
+        });
         // 静态部署时，随 WASM 分发上游的许可和声明。
         for (const name of ['LICENSE-MIT', 'LICENSE-APACHE', 'NOTICE']) {
           const file = new URL(`../backend/vendor/dentcraft/${name}`, import.meta.url);

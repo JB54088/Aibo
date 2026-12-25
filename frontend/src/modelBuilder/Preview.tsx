@@ -1,0 +1,142 @@
+import { useEffect, useRef } from 'react'
+import * as T from 'three'
+import { DentalCameraControls } from '../viewer/DentalCameraControls'
+import { standardDirections, standardDistance } from '../viewer/standardView'
+import type { Geometry, XY } from './types'
+
+function sceneFor(canvas: HTMLCanvasElement, select: (i: number) => void, locate: () => ((p: XY) => void) | undefined) {
+  const renderer = new T.WebGLRenderer({ canvas, antialias: true, alpha: true })
+  renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2))
+  const scene = new T.Scene()
+  const camera = new T.PerspectiveCamera(32, 1, 0.05, 2000)
+  camera.position.set(0, -100, 75)
+  const controls = new DentalCameraControls(camera, canvas)
+  controls.smoothZoom = true
+  const draw = () => renderer.render(scene, camera)
+  controls.onChange = draw
+  const key = new T.DirectionalLight(0xfffaf0, 2)
+  key.position.set(3, 5, 6)
+  camera.add(key)
+  scene.add(camera, new T.HemisphereLight(0xffffff, 0xe9efff, 1.65))
+  const grid = new T.GridHelper(120, 24, 0xb5c4db, 0xd3dfed)
+  grid.rotation.x = Math.PI / 2
+  grid.position.z = -0.02
+  scene.add(grid)
+  const materials = [0xf8d49a, 0x9abff9].map((color, i) =>
+    new T.MeshStandardMaterial({ color, roughness: 0.8, side: T.DoubleSide, flatShading: i === 1 }))
+  const model = new T.Mesh(new T.BufferGeometry(), materials)
+  const line = new T.LineLoop(new T.BufferGeometry(), new T.LineBasicMaterial({ color: 0x234dff }))
+  const dots = new T.InstancedMesh(new T.SphereGeometry(0.55, 16, 10), new T.MeshBasicMaterial(), 16)
+  scene.add(model, line, dots)
+  let current: Geometry | undefined
+  let fitted = false
+  let sized = false
+  const resize = new ResizeObserver(() => {
+    const { clientWidth: w, clientHeight: h } = canvas
+    if (!w || !h) return
+    renderer.setSize(w, h, false)
+    sized = true
+    camera.aspect = w / h
+    camera.updateProjectionMatrix()
+    if (!fitted && current) fit()
+    draw()
+  })
+  resize.observe(canvas)
+  function fit() {
+    const box = model.geometry.boundingBox!
+    box.getCenter(controls.target)
+    camera.position.set(0.25, -1, 0.85).setLength(standardDistance(box, camera)).add(controls.target)
+    controls.aim()
+    fitted = true
+  }
+  function pick(e: PointerEvent) {
+    const place = locate()
+    if ((!dots.visible && !place) || e.button !== 0) return
+    const box = canvas.getBoundingClientRect()
+    const ray = new T.Raycaster()
+    ray.setFromCamera(new T.Vector2(
+      2 * (e.clientX - box.left) / box.width - 1, 1 - 2 * (e.clientY - box.top) / box.height,
+    ), camera)
+    if (place) {
+      const hit = ray.intersectObject(model)[0]
+      if (hit) {
+        e.stopImmediatePropagation()
+        place([hit.point.x, hit.point.y])
+      }
+      return
+    }
+    const hit = ray.intersectObject(dots)[0]
+    if (hit?.instanceId != null) {
+      e.stopImmediatePropagation()
+      select(hit.instanceId)
+    }
+  }
+  canvas.addEventListener('pointerdown', pick, true)
+  return {
+    update(data: Geometry, scanFaces: number, active: number, boundary: boolean) {
+      if (current !== data) {
+        const g = new T.BufferGeometry()
+        g.setAttribute('position', new T.BufferAttribute(data.positions, 3))
+        g.setIndex(new T.BufferAttribute(data.indices, 1))
+        g.computeVertexNormals()
+        g.computeBoundingBox()
+        g.addGroup(0, scanFaces * 3, 0)
+        if (scanFaces * 3 < data.indices.length) g.addGroup(scanFaces * 3, data.indices.length - scanFaces * 3, 1)
+        model.geometry.dispose()
+        model.geometry = g
+        grid.visible = scanFaces * 3 < data.indices.length
+        line.geometry.dispose()
+        line.geometry = new T.BufferGeometry().setAttribute('position', new T.BufferAttribute(data.boundary, 3))
+        dots.count = data.handles.length / 3
+        for (let i = 0; i < dots.count; i++) {
+          const p = new T.Vector3().fromArray(data.handles, 3 * i)
+          dots.setMatrixAt(i, new T.Matrix4().setPosition(p))
+        }
+        dots.instanceMatrix.needsUpdate = true
+        dots.computeBoundingSphere()
+        current = data
+        if (!fitted && sized) fit()
+      }
+      line.visible = boundary
+      dots.visible = boundary && dots.count > 0
+      for (let i = 0; i < dots.count; i++) dots.setColorAt(i, new T.Color(i === active ? 0xff6019 : 0x305bfc))
+      if (dots.instanceColor) dots.instanceColor.needsUpdate = true
+      draw()
+    },
+    view(index: number) {
+      const box = model.geometry.boundingBox!
+      controls.transitionTo(new T.Vector3(...standardDirections[index]), standardDistance(box, camera), box.getCenter(new T.Vector3()))
+    },
+    dispose() {
+      resize.disconnect()
+      canvas.removeEventListener('pointerdown', pick, true)
+      controls.dispose()
+      grid.dispose()
+      dots.dispose()
+      for (const o of [model, line, dots]) o.geometry.dispose()
+      for (const m of [...materials, line.material, dots.material]) m.dispose()
+      renderer.dispose()
+    },
+  }
+}
+
+export default function Preview({ geometry, scanFaces, active, select, boundary, place }: {
+  place?: (p: XY) => void
+  geometry: Geometry; scanFaces: number; active: number; select: (i: number) => void; boundary: boolean
+}) {
+  const ref = useRef<HTMLCanvasElement>(null)
+  const placement = useRef(place)
+  useEffect(() => { placement.current = place }, [place])
+  const scene = useRef<ReturnType<typeof sceneFor> | null>(null)
+  useEffect(() => {
+    const s = sceneFor(ref.current!, select, () => placement.current)
+    scene.current = s
+    return () => s.dispose()
+  }, [select])
+  useEffect(() => { scene.current?.update(geometry, scanFaces, active, boundary) }, [geometry, scanFaces, active, boundary, select])
+  return <>
+    <canvas ref={ref} aria-label="打印模型三维预览" />
+    <div className="mb-views">{['正视', '后视', '顶视', '底视', '左视', '右视'].map((name, i) =>
+      <button key={name} onClick={() => scene.current?.view(i)}>{name}</button>)}</div>
+  </>
+}
