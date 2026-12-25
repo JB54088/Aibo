@@ -1,0 +1,51 @@
+import test from 'node:test'
+import assert from 'node:assert/strict'
+import { calculationKey, crownGeometryKey, defaults, fields } from '../src/lib/prescription.ts'
+import { CoreClient } from '../src/services/coreClient.ts'
+
+test('only groove and model options leave the effective crown geometry key unchanged', () => {
+  const plan = {...defaults, process:'切削'}
+  for (const field of fields) {
+    const key = field.key
+    const value = field.options?.find(s => s !== plan[key]) ?? String(field.range?.[1] ?? 'other')
+    const next = {...plan, [key]:value}
+    const groove = ['groove', 'width', 'gingival', 'top'].includes(key)
+    assert.equal(crownGeometryKey(next) === crownGeometryKey(plan), !!field.modelOnly || groove, key)
+    if (groove) assert.notEqual(calculationKey(next), calculationKey(plan))
+  }
+  assert.notEqual(crownGeometryKey({...plan, groove:'否', minimum:'0.6'}), crownGeometryKey(plan))
+})
+
+test('placement replay folds only acknowledged groove updates into the fitted design', async t => {
+  const requests = []
+  const original = globalThis.Worker
+  t.after(() => {
+    if (original) globalThis.Worker = original
+    else delete globalThis.Worker
+  })
+  const template = new Float64Array([26, 3, 0.123456789])
+  // Exercise the real client replay queue. Geometry is checked by the production Worker test.
+  globalThis.Worker = class {
+    postMessage({id, method, args}) {
+      requests.push(structuredClone({method,args}))
+      const data = args?.plan?.width === '0'
+        ? {id, ok:false, error:'invalid width'}
+        : {id, ok:true, result:method, fittedTemplate:method === 'design_crown' ? template : undefined}
+      queueMicrotask(() => this.onmessage({data}))
+    }
+    terminate() {}
+  }
+  const client = new CoreClient()
+  t.after(() => client.dispose())
+  await client.call('design_crown', { tooth:26, plan:defaults })
+  await client.call('transform_crown', { resetFirst:false })
+  const plan = {...defaults,width:'0.42'}
+  await client.call('update_groove', { tooth:26, plan })
+  plan.width = '0.55'
+  await assert.rejects(client.call('update_groove',{ tooth:26, plan:{...defaults, width:'0'} }), /invalid width/)
+  requests.length = 0
+  await client.place({resetFirst:true}, () => {})
+  assert.deepEqual(requests.map(r => r.method), ['design_crown'])
+  assert.equal(requests[0].args.plan.width, '0.42')
+  assert.deepEqual(requests[0].args.fittedTemplate, template)
+})

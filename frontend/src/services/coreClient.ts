@@ -57,10 +57,17 @@ export class CoreClient {
     // Keep an independent input copy before postMessage detaches a transferred scan.
     const step: Step | null = replayable.has(method)
       ? {method,args: structuredClone(args)} : null;
+    const groovePlan = method === 'update_groove' ? structuredClone(args?.plan) : undefined;
     const id = ++this.seq;
     return new Promise<T>((resolve, reject) => {
       this.pending.set(id, {
         resolve: (value, fittedTemplate) => {
+          // Rebuilds replay the last design (including its fitted template).
+          // Fold a successful groove change into it, even when resetting a placement.
+          if (groovePlan) {
+            const design = this.steps.filter(s => s.method === 'design_crown').at(-1);
+            if (design?.args) design.args.plan = groovePlan;
+          }
           if (step) {
             if (method === 'design_crown' && fittedTemplate && step.args) {
               step.args.fittedTemplate = fittedTemplate;

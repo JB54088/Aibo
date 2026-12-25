@@ -44,6 +44,12 @@ Aibo/
 - [fitWorker.ts](../frontend/src/features/model-builder/workers/fitWorker.ts) 对当前牙冠、牙模和代型分别进行终点重叠与连续就位检查。预览控件在主线程运行。参考[打印模型](打印模型.md)。
 - 以上计算都在本机浏览器运行。生产部署使用完整的 `frontend/dist/`，不需要单独启动 API 服务。浏览器按毫米处理模型，牙模与原始扫描通过刚体变换对齐。
 
+## 几何结果的复用与失效
+
+- [口扫网格](../backend/core/src/api.rs)的只读快照按需计算连通分片、分片面索引、BVH 和邻接。合并、局部提取及编辑后创建新快照，原始扫描仍可用于对颌检测。
+- [按颌任务](../frontend/src/features/model-builder/archJob.ts)比较文件身份、牙位、真实生效的选项、边缘线及预备体数据。只改目标颌开沟时，Rust 根据已提交的牙冠重新核查净距，牙模 Worker 按实际变化重建。改变影响冠形的参数仍需完整设计。
+- [装配检测](../frontend/src/features/model-builder/hooks/useCrownFit.ts)复用一份已验证的牙模和代型。仅当牙模任务的输出不变时才省略固定几何的传输。每次仍按当前冠面计算相交和就位路径。新任务替换未完成任务时终止旧计算，闲置一分钟或关闭工作台后释放 Worker。
+
 ## 构建与依赖
 
 从仓库根目录运行 `npm run setup` 安装前端锁定依赖并构建 WASM。修改 Rust 后执行 `npm run build:all` 重建两个部分。前端开发、静态预览和测试命令见[根目录说明](../README.md)与[跨层测试说明](../tests/README.md)。

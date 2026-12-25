@@ -373,11 +373,7 @@ mod tests {
     fn imported_crown_two_dabs_undo_and_transform_invalidate_or_refit_index() {
         let mesh = TriMesh::uv_sphere(2., 32, 16);
         let top = mesh.positions[0];
-        let mut editor = make_crown_editor(&ImportedMesh {
-            mesh: mesh.clone(),
-            partition: None,
-        })
-        .unwrap();
+        let mut editor = make_crown_editor(&ImportedMesh::new(mesh.clone(), None)).unwrap();
         editor.begin_stroke();
         for _ in 0..2 {
             editor

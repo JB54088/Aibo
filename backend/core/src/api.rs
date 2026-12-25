@@ -3,7 +3,7 @@
 //! 任务 2：STL 导入。使用 DentCraft 的 `dentcraft-io::read_stl`
 //! （二进制 + ASCII，位级焊接重合顶点）解析，再把网格以 typed array 交给前端。
 
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use dentcraft_anatomy::{CrownParams as ShapeParams, crown};
 use dentcraft_case::Fdi;
@@ -12,7 +12,7 @@ use dentcraft_design::{
     MarginTracer, auto_placement, build_crown, jaw_frame, occlusal_direction,
 };
 use dentcraft_io::{read_obj, read_ply, read_stl, write_obj, write_ply_binary, write_stl_binary};
-use dentcraft_mesh::{Bvh, TriMesh};
+use dentcraft_mesh::{Bvh, TriMesh, VertexAdjacency};
 use glam::{DQuat, DVec3};
 use js_sys::{Float32Array, Uint32Array};
 use wasm_bindgen::prelude::*;
@@ -62,18 +62,75 @@ mod partition;
 use partition::WallPartition;
 pub use tools::*;
 
-/// 一个已导入的三角网格（持有 DentCraft 的 `TriMesh`，供后续任务复用）。
+/// Read-only snapshot. Handle clones share the mesh and its lazy indexes.
+/// Merges, extractions and editor snapshots always go through `new` with fresh queries.
 #[wasm_bindgen]
+#[derive(Clone)]
 pub struct ImportedMesh {
-    mesh: TriMesh,
+    mesh: Arc<TriMesh>,
     partition: Option<WallPartition>,
+    queries: Arc<MeshQueries>,
+}
+
+#[derive(Default)]
+struct MeshQueries {
+    components: OnceLock<Components>,
+    bvh: OnceLock<Arc<Bvh>>,
+    adjacency: OnceLock<VertexAdjacency>,
+}
+
+impl ImportedMesh {
+    fn new(mesh: TriMesh, partition: Option<WallPartition>) -> Self {
+        Self {
+            mesh: Arc::new(mesh),
+            partition,
+            queries: Arc::default(),
+        }
+    }
+
+    fn components(&self) -> &Components {
+        self.queries.components.get_or_init(|| vertex_components(&self.mesh))
+    }
+
+    fn bvh(&self) -> &Arc<Bvh> {
+        self.queries.bvh.get_or_init(|| Arc::new(Bvh::build(&self.mesh)))
+    }
+
+    fn nearest_component(&self, point: DVec3) -> Option<u32> {
+        if self.mesh.is_empty() || !point.is_finite() {
+            return None;
+        }
+        let hit = self.bvh().closest_point(&self.mesh, point)?;
+        let first = self.mesh.triangles[hit.triangle as usize][0];
+        Some(self.components().labels[first as usize])
+    }
+
+    fn component_faces(&self, component: usize) -> &[u32] {
+        let index = self.components();
+        if component >= index.count() {
+            return &[];
+        }
+        // Group face IDs only on demand. The stable order determines both FDI
+        // tie breaks and the vertex order expected by preparation synchronisation.
+        let faces = index.faces.get_or_init(|| {
+            let mut cursor = index.offsets.clone();
+            let mut grouped = vec![0; self.mesh.triangle_count()];
+            for (fi, t) in self.mesh.triangles.iter().enumerate() {
+                let slot = &mut cursor[index.labels[t[0] as usize] as usize];
+                grouped[*slot] = fi as u32;
+                *slot += 1;
+            }
+            grouped
+        });
+        &faces[index.offsets[component]..index.offsets[component + 1]]
+    }
 }
 
 #[wasm_bindgen]
 impl ImportedMesh {
     /// Component IDs follow the same first-face order as the FDI selector.
     pub fn component_labels(&self) -> Vec<u32> {
-        tools::split_components(&self.mesh).0
+        self.components().labels.clone()
     }
 
     /// 顶点数量（焊接后）。
@@ -151,7 +208,7 @@ impl ImportedMesh {
     /// 此时需要先点选目标牙，只对选中牙进行边缘线识别与牙冠设计。
     #[wasm_bindgen(getter)]
     pub fn component_count(&self) -> u32 {
-        vertex_components(&self.mesh).1 as u32
+        self.components().count() as u32
     }
 
     /// 点选拾取：返回包含距离拾取点最近三角面的那个连通分片（保留原始坐标，毫米）。
@@ -166,73 +223,50 @@ impl ImportedMesh {
         if !x.is_finite() || !y.is_finite() || !z.is_finite() {
             return Err(JsValue::from_str("点击位置无效"));
         }
-        let bvh = Bvh::build(&self.mesh);
-        let hit = bvh
-            .closest_point(&self.mesh, DVec3::new(x, y, z))
+        let component = self.nearest_component(DVec3::new(x, y, z))
             .ok_or_else(|| JsValue::from_str("模型表面定位失败，请重新点击目标牙"))?;
-        let (labels, _) = vertex_components(&self.mesh);
-        let first = self.mesh.triangles[hit.triangle as usize][0] as usize;
-        let target = labels[first];
-        let mut remap = vec![u32::MAX; self.mesh.positions.len()];
-        let mut positions: Vec<DVec3> = Vec::new();
-        let mut triangles: Vec<[u32; 3]> = Vec::new();
-        for t in &self.mesh.triangles {
-            if labels[t[0] as usize] != target {
-                continue;
-            }
-            let mut nt = [0u32; 3];
-            for (k, &v) in t.iter().enumerate() {
-                let vi = v as usize;
-                if remap[vi] == u32::MAX {
-                    remap[vi] = positions.len() as u32;
-                    positions.push(self.mesh.positions[vi]);
-                }
-                nt[k] = remap[vi];
-            }
-            triangles.push(nt);
-        }
-        if triangles.is_empty() {
-            return Err(JsValue::from_str("点击位置所在分片为空，请重新点击目标牙"));
-        }
-        Ok(ImportedMesh {
-            partition: None,
-            mesh: TriMesh::new(positions, triangles),
-        })
+        self.extract_component(component)
     }
 
     /// 拾取点所在连通分片的编号（按最近三角面）；无效输入返回 -1。
     pub fn pick_component(&self, x: f64, y: f64, z: f64) -> i32 {
-        tools::pick_component(&self.mesh, DVec3::new(x, y, z))
+        self.nearest_component(DVec3::new(x, y, z))
+            .and_then(|id| i32::try_from(id).ok())
+            .unwrap_or(-1)
     }
 
     /// 提取指定编号的连通分片（原始坐标，毫米）。
     pub fn extract_component(&self, component: u32) -> Result<ImportedMesh, JsValue> {
-        tools::extract_component(&self.mesh, component).map(|mesh| ImportedMesh { mesh, partition:None })
+        let faces = self.component_faces(component as usize);
+        if faces.is_empty() {
+            return Err(JsValue::from_str("指定的牙位分片不存在，请重新分析牙列"));
+        }
+        self.copy_faces(faces)
     }
 
     /// 牙列分析：自动识别牙齿分片并按 FDI 编号划分（返回 JSON 字符串）。
     pub fn analyze_dentition(&self) -> String {
-        tools::analyze_dentition_json(&self.mesh, false)
+        tools::analyze_dentition_json(self, false)
     }
 
     pub fn analyze_for_tooth(&self, tooth: u8) -> String {
-        tools::analyze_dentition_json(&self.mesh, (31..=48).contains(&tooth))
+        tools::analyze_dentition_json(self, (31..=48).contains(&tooth))
     }
 
     /// Restrict a continuous scan to connected triangles around the clicked prep.
     pub fn patch_faces(&self, x: f64, y: f64, z: f64, radius: f64) -> Result<Vec<u32>, JsValue> {
-        use dentcraft_mesh::{VertexAdjacency, grow_region, region_triangles};
+        use dentcraft_mesh::{grow_region, region_triangles};
         let p = DVec3::new(x, y, z);
         if !p.is_finite() || !(3.0..=14.0).contains(&radius) {
             return Err(JsValue::from_str("无效的定位点或范围"));
         }
         let m = &self.mesh;
-        let hit = Bvh::build(m)
+        let hit = self.bvh()
             .closest_point(m, p)
             .ok_or_else(|| JsValue::from_str("未命中模型"))?;
         let mask = grow_region(
             m,
-            &VertexAdjacency::build(m),
+            self.queries.adjacency.get_or_init(|| VertexAdjacency::build(m)),
             &m.triangles[hit.triangle as usize],
             |_, v| m.positions[v as usize].distance_squared(hit.point) <= radius * radius,
         );
@@ -243,7 +277,14 @@ impl ImportedMesh {
         if faces.len() < 24 || faces.len() > self.mesh.triangles.len() {
             return Err(JsValue::from_str("局部扫描点不足，请重新点选预备体中央"));
         }
+        self.copy_faces(faces)
+    }
+}
+
+impl ImportedMesh {
+    fn copy_faces(&self, faces: &[u32]) -> Result<ImportedMesh, JsValue> {
         let mut patch = TriMesh::default();
+        patch.triangles.reserve(faces.len());
         let mut map = vec![u32::MAX; self.mesh.positions.len()];
         for &i in faces {
             let t = self
@@ -261,12 +302,25 @@ impl ImportedMesh {
             });
             patch.triangles.push(ids);
         }
-        Ok(ImportedMesh { mesh: patch, partition:None })
+        Ok(Self::new(patch, None))
     }
 }
 
-/// 顶点连通分片（并查集，按三角形共享顶点连通）：返回每个顶点的分片标签与分片总数。
-fn vertex_components(mesh: &TriMesh) -> (Vec<u32>, usize) {
+struct Components {
+    labels: Vec<u32>,
+    offsets: Vec<usize>,
+    faces: OnceLock<Vec<u32>>,
+}
+
+impl Components {
+    fn count(&self) -> usize {
+        self.offsets.len() - 1
+    }
+}
+
+/// Connected by shared vertex, numbered by first triangle. Isolated vertices
+/// remain unassigned (u32::MAX) and are excluded from the component count.
+fn vertex_components(mesh: &TriMesh) -> Components {
     let n = mesh.positions.len();
     let mut parent: Vec<u32> = (0..n as u32).collect();
     fn find(parent: &mut [u32], mut x: u32) -> u32 {
@@ -286,15 +340,18 @@ fn vertex_components(mesh: &TriMesh) -> (Vec<u32>, usize) {
         }
     }
     let mut root_label = vec![u32::MAX; n];
-    let mut count = 0usize;
+    let mut offsets = vec![0];
     for t in &mesh.triangles {
-        for &v in t {
-            let r = find(&mut parent, v) as usize;
-            if root_label[r] == u32::MAX {
-                root_label[r] = count as u32;
-                count += 1;
-            }
+        // After union all three vertices have the same root.
+        let r = find(&mut parent, t[0]) as usize;
+        if root_label[r] == u32::MAX {
+            root_label[r] = (offsets.len() - 1) as u32;
+            offsets.push(0);
         }
+        offsets[root_label[r] as usize + 1] += 1;
+    }
+    for i in 1..offsets.len() {
+        offsets[i] += offsets[i - 1];
     }
     let labels: Vec<u32> = (0..n)
         .map(|i| {
@@ -302,7 +359,121 @@ fn vertex_components(mesh: &TriMesh) -> (Vec<u32>, usize) {
             root_label[r]
         })
         .collect();
-    (labels, count)
+    Components { labels, offsets, faces: OnceLock::new() }
+}
+
+#[cfg(test)]
+mod import_cache_tests {
+    use super::*;
+
+    fn islands() -> ImportedMesh {
+        // Triangle order differs from vertex order. The spare vertex must not
+        // create a component or affect the extracted bounding boxes.
+        ImportedMesh::new(
+            TriMesh::new(
+                vec![
+                    DVec3::ZERO, DVec3::X, DVec3::Y, DVec3::X + DVec3::Y,
+                    DVec3::X * 5., DVec3::X * 6., DVec3::new(5., 1., 0.),
+                    DVec3::splat(900.),
+                ],
+                vec![[4, 5, 6], [0, 1, 2], [1, 3, 2]],
+            ),
+            None,
+        )
+    }
+
+    #[test]
+    fn component_numbering_and_face_order_survive_cached_queries() {
+        let scan = islands();
+        assert!(scan.queries.components.get().is_none());
+        assert_eq!(scan.component_count(), 2);
+        let mut labels = scan.component_labels();
+        assert_eq!(labels, [1, 1, 1, 1, 0, 0, 0, u32::MAX]);
+        labels[0] = 9;
+        assert_eq!(scan.component_labels()[0], 1);
+        assert!(scan.components().faces.get().is_none());
+        assert!(scan.component_faces(usize::MAX).is_empty());
+        assert_eq!(scan.pick_component(0.5, 0.5, 0.), 1);
+        assert_eq!(scan.pick_component(5.1, 0.2, 0.), 0);
+        assert!(scan.components().faces.get().is_none());
+        assert_eq!(scan.component_faces(0), [0]);
+        assert_eq!(scan.component_faces(1), [1, 2]);
+        let picked = scan.extract_tooth(0.5, 0.5, 0.).unwrap();
+        let by_id = scan.extract_component(1).unwrap();
+        assert_eq!(picked.mesh, by_id.mesh);
+        assert_eq!(picked.mesh.positions, scan.mesh.positions[..4]);
+        assert_eq!(picked.mesh.triangles, [[0, 1, 2], [1, 3, 2]]);
+        assert!(picked.queries.bvh.get().is_none());
+        assert_eq!(picked.component_count(), 1);
+        assert_eq!(picked.pick_component(0.5, 0.5, 0.), 0);
+    }
+
+    #[test]
+    fn invalid_picks_skip_indexing_and_clones_release_shared_data() {
+        let empty = ImportedMesh::new(TriMesh::default(), None);
+        assert_eq!(empty.component_count(), 0);
+        assert_eq!(empty.pick_component(0., 0., 0.), -1);
+        assert!(empty.queries.bvh.get().is_none());
+        let scan = islands();
+        let copy = clone_mesh(&scan);
+        assert_eq!(copy.pick_component(f64::NAN, 0., 0.), -1);
+        assert_eq!(scan.pick_component(0., f64::INFINITY, 0.), -1);
+        assert!(scan.queries.bvh.get().is_none());
+        assert!(Arc::ptr_eq(&copy.mesh, &scan.mesh));
+        assert!(Arc::ptr_eq(&copy.queries, &scan.queries));
+        assert_eq!(scan.pick_component(5., 0., 0.), 0);
+        let tree = Arc::downgrade(scan.bvh());
+        assert!(Arc::ptr_eq(copy.bvh(), scan.bvh()));
+        drop(scan);
+        assert_eq!(copy.pick_component(0., 0., 0.), 1);
+        assert!(tree.upgrade().is_some());
+        drop(copy);
+        assert!(tree.upgrade().is_none());
+    }
+
+    #[test]
+    fn edits_and_merges_keep_original_snapshots_immutable() {
+        let scan = islands();
+        assert_eq!(scan.pick_component(5., 0., 0.), 0);
+        let mut editor = make_crown_editor(&scan).unwrap();
+        editor.transform(0., 0., 0., 5., 0., 0., 0., 0., 0., 1., 1.).unwrap();
+        let moved = editor.to_mesh();
+        assert!(moved.queries.bvh.get().is_none());
+        assert_eq!(moved.pick_component(5., 0., 0.), 1);
+        editor.undo().unwrap();
+        assert_eq!(editor.to_mesh().pick_component(5., 0., 0.), 0);
+        assert_eq!(moved.pick_component(5., 0., 0.), 1);
+        let combined = merge_mesh(&scan, &moved);
+        assert_eq!(combined.component_count(), 4);
+        assert_eq!(combined.pick_component(10., 0., 0.), 2);
+        assert_eq!(scan.component_count(), 2);
+        assert_eq!(scan.pick_component(5., 0., 0.), 0);
+    }
+
+    #[test]
+    fn patch_and_dentition_share_indexes_and_stable_fdi_labels() {
+        let scan = open_mesh(&demo_jaw(26, true).unwrap(), "ply").unwrap();
+        let analysis = scan.analyze_for_tooth(26);
+        assert_eq!(analysis, scan.analyze_dentition());
+        let report: serde_json::Value = serde_json::from_str(&analysis).unwrap();
+        assert_eq!(report["components"], scan.component_count());
+        let prep = report["teeth"].as_array().unwrap().iter()
+            .find(|t| t["fdi"] == 26).unwrap();
+        assert_eq!(prep["component"], 14);
+        assert_eq!(prep["isPrep"], true);
+        let tooth = scan.extract_component(14).unwrap();
+        let p = tooth.mesh.positions[0];
+        assert_eq!(scan.pick_component(p.x, p.y, p.z), 14);
+        let tree = Arc::clone(scan.bvh());
+        let faces = scan.patch_faces(p.x, p.y, p.z, 7.).unwrap();
+        assert!(scan.queries.adjacency.get().is_some());
+        assert_eq!(faces, scan.patch_faces(p.x, p.y, p.z, 7.).unwrap());
+        assert!(Arc::ptr_eq(&tree, scan.bvh()));
+        let patch = scan.extract_patch(&faces).unwrap();
+        assert!(patch.queries.adjacency.get().is_none());
+        assert!(patch.queries.bvh.get().is_none());
+        assert_eq!(patch.triangle_count() as usize, faces.len());
+    }
 }
 
 /// 归一化格式名：去掉前导点、统一小写（`auto` 表示按文件头自动识别）。
@@ -384,8 +555,7 @@ fn encode_mesh(mesh: &TriMesh, format: &str) -> Result<Vec<u8>, JsValue> {
 /// 解析 STL 字节流（保留旧接口）。支持二进制与 ASCII，失败时返回中文错误信息。
 #[wasm_bindgen]
 pub fn open_stl(bytes: &[u8]) -> Result<ImportedMesh, JsValue> {
-    let mesh = parse_mesh(bytes, "stl")?;
-    Ok(ImportedMesh { partition:WallPartition::read(bytes,&mesh), mesh })
+    open_mesh(bytes, "stl")
 }
 
 /// 解析模型文件字节流：`format` 为 `stl` / `ply` / `obj`（或 `auto` 按文件头识别）。
@@ -395,7 +565,8 @@ pub fn open_stl(bytes: &[u8]) -> Result<ImportedMesh, JsValue> {
 #[wasm_bindgen]
 pub fn open_mesh(bytes: &[u8], format: &str) -> Result<ImportedMesh, JsValue> {
     let mesh = parse_mesh(bytes, format)?;
-    Ok(ImportedMesh { partition:WallPartition::read(bytes,&mesh), mesh })
+    let partition = WallPartition::read(bytes, &mesh);
+    Ok(ImportedMesh::new(mesh, partition))
 }
 
 // ---------------------------------------------------------------------------
@@ -871,7 +1042,7 @@ impl Prescription {
 pub struct MarginTracerHandle {
     tracer: MarginTracer,
     mesh: Arc<TriMesh>,
-    bvh: Bvh,
+    bvh: Arc<Bvh>,
     /// 最近一次识别 / 跟随得到的边缘线（供任务 4 的内表面与牙冠生成复用）。
     margin: Option<Margin>,
     /// 当前使用的插入轴（单位向量）。
@@ -887,8 +1058,8 @@ pub struct MarginTracerHandle {
 /// 为已导入的网格构建边缘线追踪器（计算主曲率与 BVH 缓存）。
 #[wasm_bindgen]
 pub fn make_margin_tracer(mesh: &ImportedMesh) -> Result<MarginTracerHandle, JsValue> {
-    let arc = Arc::new(mesh.mesh.clone());
-    let bvh = Bvh::build(&arc);
+    let arc = Arc::clone(&mesh.mesh);
+    let bvh = Arc::clone(mesh.bvh());
     let tracer = MarginTracer::new(arc.clone())
         .map_err(|e| JsValue::from_str(&format!("边缘线追踪器初始化失败：{e}")))?;
     Ok(MarginTracerHandle {
@@ -989,7 +1160,7 @@ impl MarginTracerHandle {
             .scans
             .get_mut(slot)
             .ok_or_else(|| JsValue::from_str("接触面编号错误"))?;
-        *item = Some(scan.mesh.clone());
+        *item = Some((*scan.mesh).clone());
         Ok(())
     }
 
@@ -2454,7 +2625,7 @@ pub struct CrownEditor {
     outer_offset: usize,
     mesh: TriMesh,
     /// 导入时的原始网格（重置时恢复拓扑与顶点）。
-    original_mesh: TriMesh,
+    original_mesh: Arc<TriMesh>,
     /// 撤销栈：顶点编辑记录坐标快照，拓扑编辑（螺丝通道）记录整网格快照。
     undo: Vec<tools::CrownUndo>,
     adjacency: Option<Vec<Vec<u32>>>,
@@ -2473,13 +2644,13 @@ pub fn make_crown_editor(mesh: &ImportedMesh) -> Result<CrownEditor, JsValue> {
     if mesh.mesh.is_empty() {
         return Err(JsValue::from_str("模型为空，无法进入牙冠编辑"));
     }
-    let original_mesh = mesh.mesh.clone();
+    let original_mesh = Arc::clone(&mesh.mesh);
     let closed = mesh.mesh.is_closed();
     Ok(CrownEditor {
         partition:mesh.partition,
         shell: None,
         outer_offset: mesh.partition.map_or(0, |p|p.offset),
-        mesh: mesh.mesh.clone(),
+        mesh: (*mesh.mesh).clone(),
         original_mesh,
         undo: Vec::new(),
         adjacency: None,
@@ -2718,7 +2889,7 @@ impl CrownEditor {
 
     /// 重置为导入时的原始网格（清空全部编辑与撤销历史，恢复原始拓扑）。
     pub fn reset(&mut self) -> EditMeshResult {
-        self.mesh = self.original_mesh.clone();
+        self.mesh = (*self.original_mesh).clone();
         self.anchors.clone_from(&self.original_anchors);
         self.brush_surface = None;
         self.imported_guard = None;

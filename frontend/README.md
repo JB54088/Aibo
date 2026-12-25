@@ -21,6 +21,6 @@ React、TypeScript 和 Three.js 负责界面、交互和三维显示。计算任
 
 ## 本地开发
 
-进入 `frontend/` 运行 `npm run dev`。先执行 `npm run build` 再运行 `npm test`，部分测试需要读取生产 Worker。跨层验证从仓库根目录执行 `npm test`。
+进入 `frontend/` 运行 `npm run dev`。预览使用 `npm run preview`，默认在 `127.0.0.1:4174` 复用本项目的已有服务。先执行 `npm run build` 再运行 `npm test`，部分测试需要读取生产 Worker。跨层验证从仓库根目录执行 `npm test`。
 
 `generated/wasm/` 来自 [Rust 核心](../backend/core/)。切换到此目录结构或修改 Rust 后，在仓库根目录执行 `npm run build:core`。构建输出位于 `dist/`。两处目录都由工具生成，不要直接编辑。

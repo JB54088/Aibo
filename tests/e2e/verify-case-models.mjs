@@ -15,7 +15,25 @@ try {
   page.on('pageerror', e => errors.push(e.message))
   await page.route('**/*', route =>
     new URL(route.request().url()).origin === host.origin ? route.continue() : route.abort())
-  page.setDefaultTimeout(90000)
+  page.setDefaultTimeout(150000)
+  // Observe actual worker messages from the production app. Record no mesh data.
+  await page.addInitScript(() => {
+    const stats = window.caseStats = { design:0, review:0, upper:0, lower:0, fit:0, reused:0 }
+    const arch = new WeakMap()
+    const send = Worker.prototype.postMessage
+    Worker.prototype.postMessage = function(data,...rest) {
+      if (data?.action === 'open') arch.set(this,data.sample)
+      if (data?.action === 'build' && arch.get(this)) stats[arch.get(this)]++
+      if (data?.method === 'design_crown') stats.design++
+      if (data?.method === 'update_groove') stats.review++
+      if (data?.crown && data.revision) {
+        stats.fit++
+        if (!data.target) stats.reused++
+      }
+      return send.call(this,data,...rest)
+    }
+  })
+  const stats = () => page.evaluate(() => window.caseStats)
   const button = name => page.getByRole('button', {name,exact:true})
   const layers = () => page.evaluate(() => window.__aierViewport.printInfo())
   const waitForParts = async count => {
@@ -59,16 +77,27 @@ try {
   assert.match(await path('jaw').innerText(),/接触/)
   assert.match(await path('die').innerText(),/接触/)
   assert.equal(original.filter(p => p.visible).length,2)
-  // Run a prescription round-trip before sculpting. Toggling the groove
-  // also refreshes the crown's existing manufacturing check.
+  const first = await stats()
+  assert.equal(first.design,1)
+  assert.equal(first.lower,1)
+  assert.equal(first.upper,1)
   async function setGroove(value, label) {
     await button('修改需求').click()
     await page.locator('.plan-tabs button').first().click()
     await page.locator('#req-groove').selectOption(value)
     await button('下一步').click()
+    const before = await stats()
+    const start = Date.now()
     await button('应用设计需求').click()
     await page.getByTestId('print-upper').getByText(label).waitFor()
     await waitForParts(3)
+    const after = await stats()
+    assert.equal(after.review,before.review + 1)
+    assert.equal(after.upper,before.upper + 1)
+    assert.equal(after.lower,before.lower,'unchanged opposing arch rebuilt')
+    assert.equal(after.design,before.design,'groove update regenerated the crown')
+    console.log('groove',value,Date.now()-start,'ms',after)
+    await waitForFit()
     await button('数据下载').click()
     return download('stl-die')
   }
@@ -96,6 +125,11 @@ try {
   await download('stl-lower')
   const firstInsert = await download('stl-die')
   assert.match(await waitForFit(), /代型/)
+  assert((await stats()).reused >= 1,'sculpting retransmitted the fixed jaw and die')
+  await setGroove('否',/按边缘线分割.*未开沟/)
+  assert(crown.equals(await download('export-stl')),'groove change lost the sculpted crown')
+  assert(firstInsert.equals(await setGroove('是',/按边缘线分割.*开沟去除/)))
+  assert(crown.equals(await download('export-stl')),'restoring groove changed the sculpted crown')
   assert.match(await page.getByTestId('print-upper').innerText(),/按边缘线分割.*开沟去除/)
   await page.getByTestId('print-upper').getByRole('button',{name:'调整'}).click()
   const adjust = page.getByRole('dialog',{name:'调整配套牙模'})

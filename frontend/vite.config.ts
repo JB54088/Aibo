@@ -35,7 +35,7 @@ export default defineConfig({
       allow: ['.', '../fixtures'],
     },
   },
-  preview: { port: 4174 },
+  preview: { port: 4174, strictPort: true },
   worker: {
     format: 'es',
   },

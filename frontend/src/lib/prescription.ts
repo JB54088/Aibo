@@ -213,6 +213,9 @@ export function crownInputs(p: Plan) {
   };
 }
 export const calculationKey = (p: Plan) => JSON.stringify(crownInputs(p));
+// Ditch dimensions affect the die cut and collar check, not the crown mesh.
+// Keep every other effective input in the geometry key, including future fields.
+export const crownGeometryKey = (p: Plan) => JSON.stringify({...crownInputs(p), groove: undefined});
 
 type Fragment = { fdi: number; component: number; bounds: number[] };
 
@@ -261,7 +264,7 @@ export function exportPlan(p: Plan, tooth: number, report?: string, review?:unkn
             生成时核查: generation,
             接触复核: report,
             导出复核: review,
-            备注: '边缘角度按厚度过渡近似。冠颈部干涉为生成时的模拟核查。独立代型的实际开沟以配套牙模几何核查为准。牙模壳厚与单冠最小厚度分别计算。生成时读数不代表后续编辑结果。',
+            备注: '边缘角度按厚度过渡近似。冠颈部干涉在生成或调整开沟参数时核查。独立代型的实际开沟以配套牙模几何核查为准。牙模壳厚与单冠最小厚度分别计算。采样读数不代表后续编辑结果。',
           },
           null,
           2,

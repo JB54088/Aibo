@@ -31,101 +31,15 @@ pub(crate) enum CrownUndo {
 /// 合并两个导入网格（多文件叠加：坐标保持不变，直接合并三角网格）。
 #[wasm_bindgen]
 pub fn merge_mesh(a: &ImportedMesh, b: &ImportedMesh) -> ImportedMesh {
-    let mut mesh = a.mesh.clone();
+    let mut mesh = (*a.mesh).clone();
     mesh.merge(&b.mesh);
-    ImportedMesh { mesh, partition:None }
+    ImportedMesh::new(mesh, None)
 }
 
-/// 复制一份网格句柄（叠加导入时保留每个源文件分片用于对颌检测）。
+/// 复制只读网格句柄，叠加导入后原始分片仍可用于对颌检测。
 #[wasm_bindgen]
 pub fn clone_mesh(mesh: &ImportedMesh) -> ImportedMesh {
-    ImportedMesh {
-        partition:mesh.partition,
-        mesh: mesh.mesh.clone(),
-    }
-}
-
-/// 把合并网格拆成各连通分片（保留原始坐标，顺序与分片编号一致）。
-pub(crate) fn split_components(mesh: &TriMesh) -> (Vec<u32>, Vec<TriMesh>) {
-    let n = mesh.positions.len();
-    let mut parent: Vec<u32> = (0..n as u32).collect();
-    fn find(parent: &mut [u32], mut x: u32) -> u32 {
-        while parent[x as usize] != x {
-            parent[x as usize] = parent[parent[x as usize] as usize];
-            x = parent[x as usize];
-        }
-        x
-    }
-    for t in &mesh.triangles {
-        for &v in &t[1..] {
-            let a = find(&mut parent, t[0]);
-            let b = find(&mut parent, v);
-            if a != b {
-                parent[b as usize] = a;
-            }
-        }
-    }
-    let mut root_label = vec![u32::MAX; n];
-    let mut count = 0usize;
-    for t in &mesh.triangles {
-        for &v in t {
-            let r = find(&mut parent, v) as usize;
-            if root_label[r] == u32::MAX {
-                root_label[r] = count as u32;
-                count += 1;
-            }
-        }
-    }
-    let labels: Vec<u32> = (0..n)
-        .map(|i| {
-            let r = find(&mut parent, i as u32) as usize;
-            root_label[r]
-        })
-        .collect();
-    let mut subs: Vec<TriMesh> = (0..count)
-        .map(|_| TriMesh {
-            positions: Vec::new(),
-            triangles: Vec::new(),
-        })
-        .collect();
-    let mut remap = vec![u32::MAX; n];
-    for t in &mesh.triangles {
-        let c = labels[t[0] as usize] as usize;
-        let mut nt = [0u32; 3];
-        for k in 0..3 {
-            let v = t[k] as usize;
-            if remap[v] == u32::MAX {
-                remap[v] = subs[c].positions.len() as u32;
-                subs[c].positions.push(mesh.positions[v]);
-            }
-            nt[k] = remap[v];
-        }
-        subs[c].triangles.push(nt);
-    }
-    (labels, subs)
-}
-
-/// 拾取点所在连通分片的编号（最近三角面的分片）；失败返回 -1。
-pub(crate) fn pick_component(mesh: &TriMesh, point: DVec3) -> i32 {
-    if mesh.is_empty() || !point.is_finite() {
-        return -1;
-    }
-    let bvh = Bvh::build(mesh);
-    let Some(hit) = bvh.closest_point(mesh, point) else {
-        return -1;
-    };
-    let (labels, _) = split_components(mesh);
-    let first = mesh.triangles[hit.triangle as usize][0] as usize;
-    labels[first] as i32
-}
-
-/// 提取指定编号的连通分片（原始坐标）。
-pub(crate) fn extract_component(mesh: &TriMesh, component: u32) -> Result<TriMesh, JsValue> {
-    let (_, subs) = split_components(mesh);
-    subs.into_iter()
-        .nth(component as usize)
-        .filter(|m| !m.is_empty())
-        .ok_or_else(|| JsValue::from_str("指定的牙位分片不存在，请重新分析牙列"))
+    mesh.clone()
 }
 
 fn r4(v: f64) -> String {
@@ -148,22 +62,52 @@ fn json_vec6(b: [f64; 6]) -> String {
     )
 }
 
-fn bounds_array(mesh: &TriMesh) -> Option<[f64; 6]> {
-    mesh.bounds()
-        .map(|b| [b.min.x, b.min.y, b.min.z, b.max.x, b.max.y, b.max.z])
+/// Read only the original faces. Components never share a vertex, so the one
+/// visited mask can be reused across components without resetting it.
+fn component_stats(
+    mesh: &TriMesh,
+    faces: &[u32],
+    seen: &mut [bool],
+) -> (DVec3, DVec3, [f64; 6]) {
+    let mut min = DVec3::INFINITY;
+    let mut max = DVec3::NEG_INFINITY;
+    let mut top = DVec3::NEG_INFINITY;
+    let mut sum = DVec3::ZERO;
+    let mut count = 0usize;
+    for &face in faces {
+        for v in mesh.triangles[face as usize] {
+            if std::mem::replace(&mut seen[v as usize], true) {
+                continue;
+            }
+            let p = mesh.positions[v as usize];
+            min = min.min(p);
+            max = max.max(p);
+            sum += p;
+            count += 1;
+            // Keep the last of equal heights, as Iterator::max_by does.
+            if p.z >= top.z {
+                top = p;
+            }
+        }
+    }
+    debug_assert!(count > 0);
+    (sum / count as f64, top, [min.x, min.y, min.z, max.x, max.y, max.z])
 }
 
 /// 预备体平坦咬合平台检测：咬合侧极值 0.3 mm 带内、法线几乎平行于咬合方向（夹角 ≤ ~8°）
 /// 的三角面总面积（mm²）。天然牙冠咬合面由牙尖斜面 / 沟窝构成，极值处几乎没有大块平面；
 /// 预备体咬合面被磨平，会形成明显的平坦平台。返回 (平台面积, 平台面积 / 包围盒水平投影面积)。
-fn prep_plateau(mesh: &TriMesh, occl_dir: f64, bbox_xy: f64) -> (f64, f64) {
-    let Some(b) = mesh.bounds() else {
-        return (0.0, 0.0);
-    };
-    let extreme = if occl_dir > 0.0 { b.max.z } else { b.min.z };
+fn prep_plateau(
+    mesh: &TriMesh,
+    faces: &[u32],
+    occl_dir: f64,
+    extreme: f64,
+    bbox_xy: f64,
+) -> (f64, f64) {
     let band = 0.3;
     let mut plateau = 0.0;
-    for tri in &mesh.triangles {
+    for &face in faces {
+        let tri = &mesh.triangles[face as usize];
         let a = mesh.positions[tri[0] as usize];
         let bb = mesh.positions[tri[1] as usize];
         let c = mesh.positions[tri[2] as usize];
@@ -255,9 +199,9 @@ fn fit_arch_parabola(points: &[(f64, f64)]) -> Option<(f64, f64, f64)> {
 /// 4. 以牙弓质心为极点、抛物线开口反方向为“前方”，按极角绝对值由小到大排序，
 ///    中线左侧（x < x0）为患者右侧（上 1x / 下 4x），右侧为患者左侧（上 2x / 下 3x）；
 /// 5. 按牙弓咬合方向检测平坦咬合平台（平台面积 ≥ 4 mm² 且 ≥ 包围盒投影的 5%），标记为预备体 isPrep。
-pub(crate) fn analyze_dentition_json(mesh: &TriMesh, single_lower: bool) -> String {
-    let (_, subs) = split_components(mesh);
-    let component_count = subs.len();
+pub(crate) fn analyze_dentition_json(scan: &ImportedMesh, single_lower: bool) -> String {
+    let mesh = &scan.mesh;
+    let component_count = scan.components().count();
     struct Tooth {
         component: usize,
         centroid: DVec3,
@@ -269,34 +213,26 @@ pub(crate) fn analyze_dentition_json(mesh: &TriMesh, single_lower: bool) -> Stri
         fdi: u32,
     }
     let mut teeth: Vec<Tooth> = Vec::new();
-    for (ci, sub) in subs.iter().enumerate() {
-        if sub.is_empty() {
+    let mut seen = vec![false; mesh.vertex_count()];
+    for ci in 0..component_count {
+        let faces = scan.component_faces(ci);
+        if faces.len() < 200 {
             continue;
         }
-        let Some(b) = bounds_array(sub) else {
-            continue;
-        };
+        let (centroid, top, b) = component_stats(mesh, faces, &mut seen);
         let dx = b[3] - b[0];
         let dy = b[4] - b[1];
         let dz = b[5] - b[2];
         let max_dim = dx.max(dy).max(dz);
-        if max_dim > 20.0 || sub.triangle_count() < 200 || max_dim < 2.0 {
+        if max_dim > 20.0 || max_dim < 2.0 {
             continue; // 牙龈 / 牙龈底座等大面积分片
         }
-        let centroid =
-            sub.positions.iter().copied().sum::<DVec3>() / sub.positions.len().max(1) as f64;
-        let top = sub
-            .positions
-            .iter()
-            .copied()
-            .max_by(|a, b| a.z.partial_cmp(&b.z).unwrap_or(std::cmp::Ordering::Equal))
-            .unwrap_or(centroid);
         teeth.push(Tooth {
             component: ci,
             centroid,
             top,
             bounds: b,
-            triangles: sub.triangle_count() as u32,
+            triangles: faces.len() as u32,
             prep_score: 0.0,
             is_prep: false,
             fdi: 0,
@@ -405,7 +341,10 @@ pub(crate) fn analyze_dentition_json(mesh: &TriMesh, single_lower: bool) -> Stri
         for &idx in &indices {
             let t = &mut teeth[idx];
             let bbox_xy = ((t.bounds[3] - t.bounds[0]) * (t.bounds[4] - t.bounds[1])).max(1e-9);
-            let (area, ratio) = prep_plateau(&subs[t.component], occl_dir, bbox_xy);
+            let extreme = if occl_dir > 0.0 { t.bounds[5] } else { t.bounds[2] };
+            let (area, ratio) = prep_plateau(
+                mesh, scan.component_faces(t.component), occl_dir, extreme, bbox_xy,
+            );
             t.prep_score = ratio;
             // Narrow incisors may have a small absolute table. Require a stronger
             // relative signal for these, without relaxing the posterior filter.
@@ -1364,10 +1303,7 @@ fn cut_screw_channel(
 impl CrownEditor {
     /// 导出当前网格句柄（供切换到其他流程 / 叠加场景使用）。
     pub fn to_mesh(&self) -> ImportedMesh {
-        ImportedMesh {
-            partition:None,
-            mesh: self.mesh.clone(),
-        }
+        ImportedMesh::new(self.mesh.clone(), None)
     }
 
     /// 当前网格顶点数。
@@ -1766,7 +1702,7 @@ impl CrownEditor {
             &opposing.mesh,
             dir.normalize(),
             threshold,
-            &Bvh::build(&opposing.mesh),
+            opposing.bvh(),
             self.outer_offset,
         )
     }
@@ -1989,10 +1925,7 @@ impl MarginTracerHandle {
             .crown_cache
             .as_ref()
             .ok_or_else(|| JsValue::from_str("请先生成内表面与牙冠"))?;
-        Ok(ImportedMesh {
-            partition:None,
-            mesh: cache.built.mesh.clone(),
-        })
+        Ok(ImportedMesh::new(cache.built.mesh.clone(), None))
     }
 
     /// 检测：已生成牙冠的壁厚热力图（外表面顶点厚度来自到内表面的最近距离，threshold 为过薄阈值）。
@@ -2040,7 +1973,7 @@ impl MarginTracerHandle {
             &opposing.mesh,
             dir.normalize(),
             threshold,
-            &Bvh::build(&opposing.mesh),
+            opposing.bvh(),
             offset,
         )
     }
