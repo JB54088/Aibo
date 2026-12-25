@@ -1,0 +1,359 @@
+//! Independent, millimetre-based print model workspace.
+mod base;
+mod cavity;
+mod scan;
+mod trim;
+
+use dentcraft_mesh::TriMesh;
+use glam::{DQuat, DVec3, EulerRot};
+use serde::Deserialize;
+use serde_json::json;
+use std::collections::{HashMap, HashSet};
+use wasm_bindgen::prelude::*;
+
+#[derive(Deserialize, Clone)]
+#[serde(default, deny_unknown_fields)]
+pub struct Settings {
+    pub automatic: bool,
+    pub trim: f64,
+    pub profile: [f64; 16],
+    pub tilt: [f64; 3],
+    pub flip: bool,
+    pub height: f64,
+    pub thickness: f64,
+    pub outset: f64,
+    pub plate: bool,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Self {
+            automatic: true,
+            trim: 0.4,
+            profile: [0.; 16],
+            tilt: [0.; 3],
+            flip: false,
+            height: 6.,
+            thickness: 2.,
+            outset: 1.5,
+            plate: false,
+        }
+    }
+}
+
+impl Settings {
+    fn validate(&self) -> Result<(), String> {
+        if !(2.0..=30.).contains(&self.height)
+            || !(0.5..=self.height - 1.).contains(&self.thickness)
+            || !(0.5..=6.).contains(&self.outset)
+            || !(0.0..=6.).contains(&self.trim)
+            || self.profile.iter().any(|v| !(-6.0..=6.).contains(v))
+            || self.tilt.iter().any(|v| !(-180.0..=180.).contains(v))
+        {
+            return Err("参数越界。底座高度 2–30 mm，台阶厚度需比高度至少小 1 mm".into());
+        }
+        Ok(())
+    }
+}
+
+fn audit(m: &TriMesh) -> Result<(), String> {
+    let mut positions = HashSet::with_capacity(m.positions.len());
+    for &p in &m.positions {
+        if !p.is_finite()
+            || !positions.insert(p.to_array().map(|x| if x == 0. { 0 } else { x.to_bits() }))
+        {
+            return Err("STL 精度下坐标无效或顶点重合，请调整裁剪".into());
+        }
+    }
+    drop(positions);
+    // Opposite half-edge lookup and a complete circular fan per vertex.
+    let mut edges = HashMap::with_capacity(3 * m.triangles.len());
+    let mut first = vec![0; m.positions.len()];
+    let mut degree = vec![0; m.positions.len()];
+    for (i, &t) in m.triangles.iter().enumerate() {
+        if m.triangle_cross(i).length_squared() <= 1e-24 {
+            return Err(format!("存在退化面 {i}，请调整裁剪"));
+        }
+        for k in 0..3 {
+            let (a, b, c) = (t[k], t[(k + 1) % 3], t[(k + 2) % 3]);
+            if edges.insert((a, b), c).is_some() {
+                return Err(format!("非流形边或法线不一致，面 {i}"));
+            }
+            first[a as usize] = b;
+            degree[a as usize] += 1;
+        }
+    }
+    let mut visited = vec![false; first.len()];
+    let mut queue = vec![0];
+    visited[0] = true;
+    while let Some(i) = queue.pop() {
+        let start = first[i];
+        let mut b = start;
+        for j in 0..degree[i] {
+            if !visited[b as usize] {
+                visited[b as usize] = true;
+                queue.push(b as usize)
+            }
+            b = *edges
+                .get(&(i as u32, b))
+                .ok_or("存在未闭合边，请调整裁剪边界")?;
+            if b == start && j + 1 != degree[i] {
+                return Err(format!("非流形顶点 {i}"));
+            }
+        }
+        if b != start || degree[i] == 0 {
+            return Err("未形成闭合实体".into());
+        }
+    }
+    if visited.contains(&false) {
+        return Err("模型包含多个独立实体，请调整裁剪".into());
+    }
+    drop(edges);
+    if m.signed_volume() <= 0. {
+        return Err("模型体积或方向异常".into());
+    }
+    if let Some([a, b]) = crate::intersections::first_intersection(m) {
+        return Err(format!("网格自交，面 {a} 与 {b}，请调整方向或裁剪边界"));
+    }
+    Ok(())
+}
+
+#[wasm_bindgen]
+pub struct ModelBuilder {
+    source: TriMesh,
+    field: trim::Field,
+    result: Option<TriMesh>,
+    info: String,
+    contour: Vec<DVec3>,
+    markers: Vec<DVec3>,
+    scan_faces: usize,
+}
+
+impl ModelBuilder {
+    pub fn load(data: &[u8], kind: &str) -> Result<Self, String> {
+        let mut m = match kind {
+            "ply" => dentcraft_io::read_ply(data),
+            "obj" => dentcraft_io::read_obj(data),
+            "stl" => dentcraft_io::read_stl(data),
+            _ => return Err("请选择 STL、PLY 或 OBJ 文件".into()),
+        }?;
+        let original = m.triangles.len();
+        scan::clean(&mut m)?;
+        let removed = original - m.triangles.len();
+        let (rim, patched) = scan::rim(&mut m)?;
+        let repair = scan::fix_folds(&mut m)?;
+        if rim.is_empty() && m.signed_volume() < 0. {
+            m.flip_orientation()
+        }
+        let (q, votes) = scan::frame(&m, rim.is_empty())?;
+        let center = m.bounds().unwrap().center();
+        for p in &mut m.positions {
+            *p = q * (*p - center)
+        }
+        let field = trim::Field::new(&m, &rim);
+        let contour = rim.iter().map(|&i| m.positions[i as usize]).collect();
+        let markers = field
+            .handles
+            .iter()
+            .map(|&i| m.positions[i as usize])
+            .collect();
+        let scan_faces = m.triangles.len();
+        let info = json!({
+            "removed":removed, "patched":patched, "repaired":repair,
+            "votes":votes, "closed":rim.is_empty(), "original":original
+        })
+        .to_string();
+        Ok(Self {
+            source: m,
+            field,
+            result: None,
+            info,
+            contour,
+            markers,
+            scan_faces,
+        })
+    }
+
+    pub fn build(&mut self, cfg: &Settings) -> Result<String, String> {
+        self.result = None;
+        cfg.validate()?;
+        let [x, y, z] = cfg.tilt.map(f64::to_radians);
+        let q = DQuat::from_euler(
+            EulerRot::ZYX,
+            z,
+            y,
+            x + if cfg.flip { std::f64::consts::PI } else { 0. },
+        );
+        let mut rotated = self.source.clone();
+        for p in &mut rotated.positions {
+            *p = q * *p
+        }
+        let mut relief = vec![0.; rotated.positions.len()];
+        for pass in 0..=6 {
+            let mut m = rotated.clone();
+            self.field.cut(&mut m, cfg, &relief)?;
+            let (mut rim, patched) = scan::rim(&mut m)?;
+            if rim.len() < 3 {
+                return Err("没有找到可缝合的边界，请调整裁剪量".into());
+            }
+            let shift = DVec3::Z * (cfg.height - m.bounds().unwrap().min.z);
+            for p in &mut m.positions {
+                *p = (*p + shift).as_vec3().as_dvec3()
+            }
+            let area: f64 = rim
+                .iter()
+                .enumerate()
+                .map(|(i, &a)| {
+                    m.positions[a as usize]
+                        .cross(m.positions[rim[(i + 1) % rim.len()] as usize])
+                        .z
+                })
+                .sum();
+            if area < 0. {
+                m.flip_orientation();
+                rim.reverse()
+            }
+            let scan_faces = m.triangles.len();
+            let points: Vec<_> = rim.iter().map(|&v| m.positions[v as usize]).collect();
+            let mut join_pts =
+                trim::smooth(points.clone(), if points.len() >= 64 { 18 } else { 0 });
+            for p in &mut join_pts {
+                p.z -= 0.65
+            }
+            let join = base::ring(&mut m, &join_pts);
+            base::stitch(&mut m, &rim, &join);
+            let wall_end = m.triangles.len();
+            let skirt = base::ring(
+                &mut m,
+                &join_pts
+                    .iter()
+                    .map(|p| p.truncate().extend(cfg.thickness))
+                    .collect::<Vec<_>>(),
+            );
+            base::stitch(&mut m, &join, &skirt);
+            let conflicts = crossings(&m, scan_faces);
+            m.positions.truncate(skirt[0] as usize);
+            m.triangles.truncate(wall_end);
+            if !conflicts.is_empty() {
+                if !cfg.automatic || pass == 6 || self.field.handles.is_empty() {
+                    return Err("侧壁会与口扫或自身相交，请调整方向、局部裁剪或启用自动修边".into());
+                }
+                let mut sites: Vec<DVec3> = vec![];
+                for face in conflicts.into_iter().flatten().filter(|&f| f >= scan_faces) {
+                    let pos = points[((face - scan_faces) / 2) % points.len()] - shift;
+                    if sites.iter().all(|p| p.distance(pos) > 0.5) {
+                        sites.push(pos)
+                    }
+                }
+                for (i, p) in rotated.positions.iter().enumerate() {
+                    let d = sites
+                        .iter()
+                        .map(|s| p.distance_squared(*s))
+                        .fold(f64::INFINITY, f64::min);
+                    relief[i] += 0.22 * (1. - d / 9.).max(0.).powi(2);
+                }
+                continue;
+            }
+            base::finish(&mut m, &join, cfg)?;
+            audit(&m)?;
+            self.scan_faces = scan_faces;
+            self.markers = self
+                .field
+                .handles
+                .iter()
+                .map(|&id| {
+                    let p = q * self.source.positions[id as usize] + shift;
+                    *points
+                        .iter()
+                        .min_by(|a, b| a.distance_squared(p).total_cmp(&b.distance_squared(p)))
+                        .unwrap()
+                })
+                .collect();
+            self.contour = points;
+            let adjustment = relief
+                .iter()
+                .zip(&self.field.gingiva)
+                .map(|(r, w)| r.min(6. - cfg.trim) * w)
+                .fold(0., f64::max);
+            let report = json!({
+                "size":m.bounds().unwrap().size().to_array(), "volume":m.signed_volume(),
+                "faces":m.triangles.len(), "scanFaces":self.scan_faces, "patched":patched,
+                "boundary":rim.len(), "adjustment":adjustment
+            });
+            self.result = Some(m);
+            return Ok(report.to_string());
+        }
+        Err("未找到可封闭的裁剪线".into())
+    }
+    pub fn mesh(&self) -> Option<&TriMesh> {
+        self.result.as_ref()
+    }
+}
+
+fn xyz(points: &[DVec3]) -> Vec<f32> {
+    points.iter().flat_map(|p| p.as_vec3().to_array()).collect()
+}
+pub(super) fn crossings(m: &TriMesh, start: usize) -> Vec<[usize; 2]> {
+    use crate::intersections::{bounds, collision, overlaps};
+    let tree = dentcraft_mesh::Bvh::build(m);
+    let mut pairs = vec![];
+    for i in start..m.triangles.len() {
+        let a = m.triangle(i);
+        let region = bounds(a);
+        tree.visit_aabb(&region, |j| {
+            let j = j as usize;
+            if j >= i {
+                return false;
+            }
+            let b = m.triangle(j);
+            if overlaps(region, bounds(b)) && collision(a, b) {
+                pairs.push([j, i]);
+            }
+            false
+        });
+        if pairs.len() > 500 {
+            break;
+        }
+    }
+    pairs
+}
+
+#[wasm_bindgen]
+impl ModelBuilder {
+    #[wasm_bindgen(constructor)]
+    pub fn new(data: &[u8], kind: &str) -> Result<ModelBuilder, JsValue> {
+        Self::load(data, kind).map_err(|s| JsValue::from_str(&s))
+    }
+    pub fn generate(&mut self, options: &str) -> Result<String, JsValue> {
+        self.result = None;
+        let cfg = serde_json::from_str(options).map_err(|e| JsValue::from_str(&e.to_string()))?;
+        self.build(&cfg).map_err(|s| JsValue::from_str(&s))
+    }
+    pub fn details(&self) -> String {
+        self.info.clone()
+    }
+    pub fn positions(&self) -> Vec<f32> {
+        xyz(&self.result.as_ref().unwrap_or(&self.source).positions)
+    }
+    pub fn indices(&self) -> Vec<u32> {
+        self.result
+            .as_ref()
+            .unwrap_or(&self.source)
+            .triangles
+            .iter()
+            .flatten()
+            .copied()
+            .collect()
+    }
+    pub fn boundary(&self) -> Vec<f32> {
+        xyz(&self.contour)
+    }
+    pub fn handles(&self) -> Vec<f32> {
+        xyz(&self.markers)
+    }
+    pub fn stl(&self) -> Result<Vec<u8>, JsValue> {
+        self.mesh()
+            .map(dentcraft_io::write_stl_binary)
+            .ok_or_else(|| JsValue::from_str("请先完成实体质量检查"))
+    }
+}

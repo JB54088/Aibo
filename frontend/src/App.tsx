@@ -1,5 +1,5 @@
 import { patchColors, readReference, scanColors, type CaseReference } from './lib/scanCase';
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { lazy, Suspense, useEffect, useMemo, useRef, useState } from 'react';
 import { MarginStroke, marginHandles, moveMarginAt, rememberMargin, restoreMargin, type MarginHistory } from './lib/margin';
 import { CoreClient } from './services/coreClient';
 import { makeChannel, throughPoint, type Tilt } from './lib/channel';
@@ -219,7 +219,10 @@ type SculptQueueItem =
     }
   | { kind: 'end' };
 
+const PrintWorkspace = lazy(() => import('./modelBuilder/ModelBuilder'));
+
 export default function App() {
+  const [printing, setPrinting] = useState(false);
   const clientRef = useRef<CoreClient | null>(null);
   const inputRef = useRef<HTMLInputElement>(null);
   const appendInputRef = useRef<HTMLInputElement>(null);
@@ -3634,6 +3637,9 @@ export default function App() {
             <small>{!crownBuffers ? '待设计' : blocked || needsContactReview ? '待复核' : '本地设计'}</small></span>
           </button> : <p className="hint">没有匹配的本地案例</p>}
       </aside>}
+      {printing && <Suspense fallback={<div role="status">正在加载打印模型…</div>}>
+        <PrintWorkspace close={() => setPrinting(false)} />
+      </Suspense>}
       <header className="app-header">
         <div className="wordmark">
           <i>
@@ -3653,6 +3659,7 @@ export default function App() {
           >
             设计需求
           </button>
+          {showSetup && <button disabled={locked} onClick={() => setPrinting(true)}>打印模型</button>}
           {!showSetup && (
             <>
               {!direct && (

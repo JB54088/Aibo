@@ -1,0 +1,53 @@
+export type Arch = 'upper' | 'lower'
+export type XY = [number, number]
+export type Finish = {
+  mode: 'solid' | 'hollow' | 'die'
+  wall: number
+  diameter: number
+  drains: (XY | null)[]
+  center: XY | null
+  width: number
+  depth: number
+  angle: number
+  clearance: number
+}
+export const initialFinish = (): Finish => ({
+  mode: 'solid', wall: 2, diameter: 3, drains: [null, null], center: null,
+  width: 9, depth: 11, angle: 0, clearance: 0.12,
+})
+export type Options = {
+  finish: Finish
+  automatic: boolean
+  trim: number
+  profile: number[]
+  tilt: number[]
+  flip: boolean
+  height: number
+  thickness: number
+  outset: number
+  plate: boolean
+}
+export const defaults = (): Options => ({
+  finish: initialFinish(),
+  automatic: true, trim: 0.4, profile: Array(16).fill(0), tilt: [0, 0, 0], flip: false,
+  height: 6, thickness: 2, outset: 1.5, plate: false,
+})
+export type Scan = { removed: number; patched: number; repaired: number; votes: number; closed: boolean; original: number }
+export type Report = {
+  wall?: number; outlets?: XY[]; dieFaces?: number; dieVolume?: number
+  faces: number; scanFaces: number; size: number[]; volume: number; patched: number; boundary: number; adjustment: number
+}
+export type Geometry = {
+  positions: Float32Array; indices: Uint32Array; boundary: Float32Array; handles: Float32Array
+}
+export type Request = { id: number } & (
+  | { action: 'open'; bytes: ArrayBuffer; kind: string }
+  | { action: 'build'; settings: Options }
+  | { action: 'export'; die?: boolean }
+)
+export type Reply = { id: number } & (
+  | { action: 'open'; info: Scan; geometry: Geometry }
+  | { action: 'build'; report: Report; geometry: Geometry; die?: Geometry }
+  | { action: 'export'; bytes: Uint8Array<ArrayBuffer> }
+  | { action: 'error'; error: string }
+)

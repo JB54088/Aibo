@@ -7,14 +7,14 @@ use glam::DVec3;
 
 type Triangle = [DVec3; 3];
 
-fn bounds([a, b, c]: Triangle) -> Aabb {
+pub(crate) fn bounds([a, b, c]: Triangle) -> Aabb {
     Aabb {
         min: a.min(b).min(c),
         max: a.max(b).max(c),
     }
 }
 
-fn overlaps(a: Aabb, b: Aabb) -> bool {
+pub(crate) fn overlaps(a: Aabb, b: Aabb) -> bool {
     a.min.cmple(b.max).all() && b.min.cmple(a.max).all()
 }
 
@@ -51,7 +51,7 @@ fn intersects(a: Triangle, b: Triangle, eps: f64) -> bool {
     !ea.into_iter().chain(eb).any(|e| separated(na.cross(e)))
 }
 
-fn collision(a: Triangle, b: Triangle) -> bool {
+pub(crate) fn collision(a: Triangle, b: Triangle) -> bool {
     // Match equal positions as well as indices for STL triangle soups. Never
     // weld *nearby* vertices; a narrow gap may be intentional.
     let mut shared = 0;
