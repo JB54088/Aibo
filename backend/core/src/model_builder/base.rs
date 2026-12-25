@@ -181,10 +181,13 @@ pub(super) fn stitch(m: &mut TriMesh, top: &[u32], bottom: &[u32]) {
 pub(super) fn finish(m: &mut TriMesh, join: &[u32], cfg: &Settings) -> Result<(), String> {
     let pts: Vec<_> = join
         .iter()
-        .map(|&i| m.positions[i as usize].truncate().extend(cfg.thickness))
+        .map(|&i| m.positions[i as usize].truncate().extend(cfg.skirt_floor()))
         .collect();
     let foot = ring(m, &pts);
     stitch(m, join, &foot);
+    if cfg.flush {
+        return cap(m, &foot, &[]);
+    }
     let mut poly = outline(&pts, cfg)?;
     let flange = ring(m, &poly);
     cap(m, &flange, &foot)?;

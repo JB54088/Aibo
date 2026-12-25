@@ -1,4 +1,5 @@
 import init, { ModelBuilder } from '../wasm/aier_core.js'
+import { registeredFinish } from './range'
 import type { Request, Reply, Geometry, Report } from './types'
 
 let builder: ModelBuilder | undefined
@@ -6,7 +7,57 @@ let key = '', cachedReport = ''
 let approved = false
 let baseBytes: Uint8Array | undefined, dieBytes: Uint8Array | undefined
 const ready = init()
+// A flat end cap has a sharp crease. Sharing its normals with the side wall
+// makes the long cap triangles look like vertical stripes. Duplicate only
+// preview attributes on the crease, never the welded manufacturing mesh.
+function creaseFloor(part: Geometry) {
+  const { positions, indices } = part
+  const bed = new Map<number, number>()
+  for (let i=0; i<indices.length; i+=3) {
+    if (positions[3*indices[i]+2] || positions[3*indices[i+1]+2] || positions[3*indices[i+2]+2]) continue
+    for (let j=i; j<i+3; j++) {
+      const k = indices[j]
+      if (!bed.has(k)) bed.set(k, positions.length/3 + bed.size)
+      indices[j] = bed.get(k)!
+    }
+  }
+  if (!bed.size) return
+  const points = new Float32Array(positions.length + bed.size * 3)
+  points.set(positions)
+  for (const [from,to] of bed) points.set(positions.subarray(3*from, 3*from+3),3*to)
+  part.positions = points
+}
+
 function send(message: Reply) {
+  // Match indexed BufferGeometry's area-weighted normals off the UI thread.
+  // Transfer with the preview, leaving the export and the source scan untouched.
+  if (message.action === 'build') {
+    for (const part of [message.geometry, message.die]) {
+      if (!part) continue
+      creaseFloor(part)
+      const { positions: p, indices } = part
+      const n = new Float32Array(p.length)
+      for (let i = 0; i < indices.length; i += 3) {
+        const a = 3 * indices[i], b = 3 * indices[i+1], c = 3 * indices[i+2]
+        const x = p[c]-p[b], y = p[c+1]-p[b+1], z = p[c+2]-p[b+2]
+        const u = p[a]-p[b], v = p[a+1]-p[b+1], w = p[a+2]-p[b+2]
+        const nx = y*w-z*v, ny = z*u-x*w, nz = x*v-y*u
+        for (let j = i; j < i+3; ++j) {
+          const k = 3 * indices[j]
+          n[k] += nx
+          n[k+1] += ny
+          n[k+2] += nz
+        }
+      }
+      for (let i = 0; i < n.length; i += 3) {
+        const length = Math.hypot(n[i], n[i+1], n[i+2]) || 1
+        n[i] /= length
+        n[i+1] /= length
+        n[i+2] /= length
+      }
+      part.normals = n
+    }
+  }
   const buffers = 'geometry' in message ? Object.values(message.geometry).map(a => a.buffer)
     : 'bytes' in message ? [message.bytes.buffer] : []
   if ('die' in message && message.die) buffers.push(...Object.values(message.die).map(a => a.buffer))
@@ -30,7 +81,9 @@ self.onmessage = async ({ data }: MessageEvent<Request>) => {
       key = ''
       builder?.free()
       builder = undefined
-      builder = new ModelBuilder(new Uint8Array(data.bytes), data.kind)
+      const raw = new Uint8Array(data.bytes)
+      const scan = data.sample ? (await import('./sample')).continuousSample(raw, data.sample === 'upper') : raw
+      builder = new ModelBuilder(scan, data.kind)
       send({ id, action, info: JSON.parse(builder.details()), geometry: read(builder) })
       return
     }
@@ -45,9 +98,10 @@ self.onmessage = async ({ data }: MessageEvent<Request>) => {
       }
       const report: Report = JSON.parse(cachedReport)
       const geometry = read(builder)
-      if (options && options.mode !== 'solid') {
+      const settings = options && registeredFinish(options, report.toScan)
+      if (settings && (settings.mode !== 'solid' || settings.extra || settings.planes?.length)) {
         const { finish } = await import('./finish')
-        const { base, insert } = await finish(builder, geometry, options, params.height ?? 6, report)
+        const { base, insert } = await finish(builder, geometry, settings, params.height ?? 6, report)
         baseBytes = base.bytes
         dieBytes = insert?.bytes
         send({ id, action, report, geometry: base.geometry, die: insert?.geometry })

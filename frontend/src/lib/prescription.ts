@@ -38,34 +38,34 @@ export const fields: Field[] = [
     key: 'die',
     label: '代型类型',
     options: ['额外代型', '可拆卸代型', '一体代型'],
-    help: '指定预备体与打印牙模的装配形式。',
+    help: '额外代型单独导出副本，原弓保留。一体代型不分件。可拆卸代型带定位柱，仅支持实心。',
     modelOnly: true,
   },
   {
     key: 'range',
     label: '打印范围',
     options: ['全颌', '半颌', '局部'],
-    help: '选择牙弓中要打印的范围。',
+    help: '双颌共用同一裁剪范围。半颌按扫描左右中线分侧，局部取目标牙中心周围 30 × 30 mm。请复核切口。',
     modelOnly: true,
   },
   {
     key: 'base',
     label: '底座',
     options: ['无底座模型', '带底座模型'],
-    help: '牙模下方的支撑结构。',
+    help: '无底座沿牙龈边界封平，带底座增加外扩台阶。生成后可分别调整高度及外形。',
     modelOnly: true,
   },
   {
     key: 'model',
     label: '模型类型',
     options: ['贯穿蜂窝', '空心', '实心'],
-    help: '指定打印模型的内部结构。',
+    help: '选择实心、带排液孔的空心，或从底部开孔、保留牙面和侧壁的贯穿蜂窝。',
     modelOnly: true,
   },
   {
     key: 'wall',
     label: '壁厚',
-    range: [0.1, 10],
+    range: [1, 4],
     help: '打印模型的外壳厚度，和牙冠的最小厚度分开设置。',
     modelOnly: true,
   },
@@ -188,6 +188,7 @@ export function validate(p: Plan) {
     if (f.range && (!Number.isFinite(+value) || +value < f.range[0] || +value > f.range[1]))
       return f.label + '应在 ' + f.range.join(' – ') + (f.key === 'angle' ? '°' : ' mm') + ' 之间';
   }
+  if (p.die === '可拆卸代型' && p.model !== '实心') return '模型类型请选择实心，以便生成可拆卸代型和定位孔';
   if (+p.cement + +p.extra > 0.50000001) return '粘接剂间隙与额外间隙之和不能超过 0.50 mm';
   if (+p.edge > +p.minimum) return '边缘厚度不能超过最小厚度';
   if (p.groove === '是' && +p.gingival + +p.top === 0) return '开沟时向龈端和向颌面距离不能同时为零';
@@ -211,7 +212,7 @@ export const calculationKey = (p: Plan) => JSON.stringify(crownInputs(p));
 
 type Fragment = { fdi: number; component: number; bounds: number[] };
 
-// Model-only changes re-evaluate the scan coverage without discarding sculpting.
+// Scan coverage is an estimate. Physical print results are reported per arch.
 // Never infer a device's resolution or a shrink factor from a free-text name.
 export function modelReview(p: Plan, tooth: number, selected: Fragment, teeth: Fragment[]) {
   const arch = tooth < 30 ? [1, 2] : [4, 3];
@@ -234,7 +235,7 @@ export function modelReview(p: Plan, tooth: number, selected: Fragment, teeth: F
     span([selected]).map(v => v.toFixed(2)).join(' × ') + ' mm';
   const base = p.base === '带底座模型' ? '带底座，底座高度另计' : p.base;
   return [p.range + ' · ' + coverage, '扫描范围 ' + size.map(v => v.toFixed(2)).join(' × ') + ' mm',
-    die, shell, base, p.printer.trim() + '，未进行设备标定或牙模切片'].join('。');
+    die, shell, base, p.printer.trim() + '，未进行设备标定。实际牙模以各颌生成结果为准'].join('。');
 }
 
 export function exportPlan(p: Plan, tooth: number, report?: string, review?:unknown, generation?: unknown) {

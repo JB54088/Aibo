@@ -10,6 +10,7 @@ import { MarginProbe } from '../src/viewer/MarginProbe.ts';
 import { makeChannel, throughPoint } from '../src/lib/channel.ts';
 import { ChannelHandle } from '../src/viewer/ChannelHandle.ts';
 import { visibleBounds } from '../src/viewer/standardView.ts';
+import { PrintAssembly } from '../src/viewer/PrintAssembly.ts';
 
 const frames = new Map();
 let frameId = 0, time = 0, renderer, rays = 0, profiles = 0;
@@ -325,6 +326,82 @@ for(const side of [-1,1]) {
   assert.deepEqual(tilted.cut,makeChannel(crown.bounds,side,null,tilted.tilt,.75,10).cut);
   unmount();
 }
+function printPart(key,x,y,z) {
+  const geometry=box(10);
+  // The bed origin and axes differ from both the camera's and the scan's.
+  const toScan=new THREE.Matrix4().makeRotationZ(Math.PI/2).setPosition(x,y,z).toArray();
+  return {key,geometry,toScan};
+}
+for(const id of [11,0,2]) {
+  const source=box(14);
+  source.bounds=[0,-7,-1,14,7,1];
+  for(let i=0;i<source.positions.length;i+=3) source.positions[i]+=7;
+  const layers=[printPart('upper',24,0,9),printPart('lower',24,0,-9),printPart('printDie',90,0,0)];
+  const {send,api,direction,unmount}=mount({
+    mesh:source,showModel:true,view:{id,animate:true},printLayers:layers,
+    alpha:{source0:0,lower:35,printDie:0},
+  });
+  for(let i=0;i<12;i++) frame();
+  assert.deepEqual(api.printInfo().map(p=>[p.key,p.visible,p.opacity,p.faces]),
+    [['upper',true,1,12],['lower',true,.35,12],['printDie',false,0,12]]);
+  const upper=renderer.scene.getObjectByName('upper');
+  const lower=renderer.scene.getObjectByName('lower');
+  assert.equal(upper.material.depthWrite,true);
+  assert.equal(lower.material.depthWrite,false);
+  assert(upper.localToWorld(new THREE.Vector3(2,0,0)).distanceTo(new THREE.Vector3(17,2,9))<1e-6,
+    'apply the build inverse exactly once, inside the centered scan group');
+  const [x,y]=api.modelScreenPoint([24,0,0]);
+  assert(Math.hypot(x-500,y-300)<1e-5,'fit both visible jaws without hidden scan and die');
+  for(const z of [-10,10]) for(const u of [19,29]) for(const v of [-5,5]) {
+    const [sx,sy]=api.modelScreenPoint([u,v,z]);
+    assert(sx>1&&sx<999&&sy>1&&sy<599,'fit full visible print geometry');
+  }
+  if(id===11) {
+    assert(new THREE.Vector3(...direction()).distanceTo(new THREE.Vector3(0,-1,0))<1e-6);
+    const point=[23,-5,9];
+    send('dblclick',...api.modelScreenPoint(point));
+    for(let i=0;i<15;i++) frame();
+    const [u,v]=api.modelScreenPoint(point);
+    assert(Math.hypot(u-500,v-300)<.01,'focus a printable surface with scans hidden');
+  }
+  let releases=0;
+  for(const item of [upper.geometry,upper.material,lower.geometry,lower.material]) {
+    item.addEventListener('dispose',()=>releases++);
+  }
+  unmount();
+  assert.equal(releases,4,'release GPU objects when leaving the case');
+}
+{
+  const assembly=new PrintAssembly(), parent=new THREE.Group(), top=printPart('upper',0,0,2);
+  assembly.update(parent,[top],{});
+  const original=assembly.parts.get('upper');
+  let releases=0;
+  original.geometry.addEventListener('dispose',()=>releases++);
+  original.material.addEventListener('dispose',()=>releases++);
+  assembly.update(parent,[{...top},printPart('lower',0,0,-2)],{upper:0});
+  assert.equal(original,assembly.parts.get('upper'),'reuse output while computing the other arch');
+  assert.equal(original.visible,false);
+  assembly.update(parent,[printPart('upper',0,0,3)],{upper:90});
+  assert.equal(original.parent,null);
+  assert.equal(releases,2);
+  assert.equal(parent.children.length,1);
+  assembly.update(parent,[],{});
+  assert.equal(parent.children.length,0);
+  assert.equal(frames.size,0,'cancel pending index preparation');
+}
+for (const opacity of [0,50,100]) {
+  const strokes=[];
+  const {send,api,unmount}=mount({
+    view:{id:2},crown:box(6),showCrown:true,sculptMode:true,
+    printLayers:[printPart('upper',0,0,6)],alpha:{upper:opacity},
+    onSculptStart:()=>strokes.push('start'),onSculptEnd:()=>strokes.push('end'),
+  });
+  send('pointermove'); frame();
+  assert.equal(api.sculptInfo().cursorVisible,opacity<100);
+  send('pointerdown'); send('pointerup');
+  assert.deepEqual(strokes,opacity===100?[]:['start','end'],'do not sculpt through an opaque jaw');
+  unmount();
+}
 for (const picking of [false,true]) {
   const {send,api,unmount}=mount({
     crown:box(6),showCrown:true,localOrbit:true,onPickSeed:picking?()=>{}:undefined,
@@ -338,4 +415,4 @@ for (const picking of [false,true]) {
   assert(Math.hypot(x-u,y-v)<.01,picking?'double-click must respect seed mode':'double-click should center the hit');
   unmount();
 }
-console.log('PASS six views, scan masks, hover, idle drawing, strokes, local pull, channel tilt/cancel, margin drag and focus');
+console.log('PASS six views, scan masks, registered print layers, assembly framing, occlusion, hover, idle drawing, strokes, local pull, channel tilt/cancel, margin drag and focus');

@@ -3,6 +3,7 @@ import * as THREE from 'three';
 import { MarginProbe, type MarginScene } from '../viewer/MarginProbe';
 import { DentalCameraControls } from '../viewer/DentalCameraControls';
 import { SurfacePicker } from '../viewer/SurfacePicker';
+import { PrintAssembly, type PrintLayer } from '../viewer/PrintAssembly';
 import { standardDirections, standardDistance, visibleBounds } from '../viewer/standardView';
 import { ChannelHandle } from '../viewer/ChannelHandle';
 import { BrushPreview } from '../viewer/BrushPreview';
@@ -13,6 +14,8 @@ import type { AxisAnalyzeResult, CrownPlacementData, MeshBuffers, OpenStlResult 
 import type { CrownTransform, TransformMode } from '../lib/transform';
 
 import type { SectionPlane } from './Inspection';
+
+export type { PrintLayer };
 
 interface ViewportProps {
   directionRef: { current: (() => number[] | undefined) | null };
@@ -30,6 +33,7 @@ interface ViewportProps {
   tooth: number;
   crownPlacement?: CrownPlacementData;
   alpha: Record<string, number>;
+  printLayers?: PrintLayer[];
   view: { id: number; animate?: boolean };
   mesh: OpenStlResult | null;
   inner: MeshBuffers | null;
@@ -104,6 +108,7 @@ interface Live extends MarginScene {
   transformControls: TransformControls | null;
   content: THREE.Group | null;
   meshObj: THREE.Mesh | null;
+  print: PrintAssembly;
   innerObj: THREE.Mesh | null;
   crownObj: THREE.Mesh | null;
   /** 牙冠变换外层组（TransformControls 挂载对象；位于当前就位枢轴） */
@@ -177,6 +182,7 @@ export default function Viewport({
   tooth,
   crownPlacement,
   alpha,
+  printLayers,
   view,
   inner,
   crown,
@@ -234,6 +240,7 @@ export default function Viewport({
     transformControls: null,
     content: null,
     meshObj: null,
+    print: new PrintAssembly(),
     innerObj: null,
     crownObj: null,
     crownOuter: null,
@@ -477,6 +484,17 @@ export default function Viewport({
 
     // 原生指针事件：控制点拖动 + 种子点选择 + 牙冠雕刻笔刷
     const raycaster = new THREE.Raycaster();
+    const pickEditable = (obj: THREE.Mesh) => {
+      const hit = picker.pick(obj, raycaster);
+      if (!hit) return null;
+      // An aligned copy of the same tooth must not capture the stroke. An
+      // opaque arch in front of it, however, must not allow painting through.
+      for (const part of live.print.parts.values()) {
+        if (part.visible && !part.material.transparent &&
+            picker.blocked(part, raycaster, hit.distance - 0.02)) return null;
+      }
+      return hit;
+    };
     const dragRef: {
       current: { sample: number; start: THREE.Vector3; origin: THREE.Vector2;
         pointerId: number; loop: Float32Array;
@@ -548,12 +566,12 @@ export default function Viewport({
       }
       if (!sculptMode && !readings) return;
       raycaster.setFromCamera(cursor, camera);
-      const brushHit = sculptMode && crownObj ? picker.pick(crownObj, raycaster) : null;
+      const brushHit = sculptMode && crownObj ? pickEditable(crownObj) : null;
       if (sculptMode) updateBrush(brushHit);
       if (!readings || !label) return;
       const obj = readings.prep ? focusObj : crownObj;
       if (!obj?.visible) return;
-      const hit = sculptMode && obj === crownObj ? brushHit : picker.pick(obj, raycaster);
+      const hit = sculptMode && obj === crownObj ? brushHit : pickEditable(obj);
       if (!hit?.face || !hit.barycoord) return;
       if (readings.checkFront && meshObj?.visible) {
         if (live.preparing && !cachedSurface(meshObj.geometry)) {
@@ -605,7 +623,7 @@ export default function Viewport({
       if (st.sculptMode) {
         if (!st.crownObj || !st.crownObj.visible || !st.content) return;
         raycaster.setFromCamera(toNdc(e, st.renderer), st.camera);
-        const hit = picker.pick(st.crownObj, raycaster);
+        const hit = pickEditable(st.crownObj);
         if (!hit) return;
         const p = hit.point.clone().sub(st.content.position);
         const normal = st.camera.getWorldDirection(camDir).clone().negate();
@@ -669,7 +687,7 @@ export default function Viewport({
         // A local pull stays at the depth where it began. Crossing a cusp
         // must not introduce a sudden jump along the viewing direction.
         if (!st.deformBrush && st.crownObj?.visible) {
-          hit = picker.pick(st.crownObj, raycaster);
+          hit = pickEditable(st.crownObj);
           if (hit) next = hit.point.clone().sub(st.content.position);
         }
         if (!next) {
@@ -770,7 +788,7 @@ export default function Viewport({
       if (!st.onChannelPick && !st.reconBrushMode && !st.onPickSeed) return;
       raycaster.setFromCamera(toNdc(e, st.renderer), st.camera);
       if (st.onChannelPick && st.crownObj?.visible) {
-        const hit = picker.pick(st.crownObj, raycaster);
+        const hit = pickEditable(st.crownObj);
         if (hit && !(st.meshObj.visible && picker.blocked(st.meshObj, raycaster, hit.distance - 0.02))) {
           const p = hit.point.clone().sub(st.content.position);
           st.onChannelPick([p.x, p.y, p.z]);
@@ -780,13 +798,13 @@ export default function Viewport({
       // 任务 9：模型编辑笔刷命中选中牙（叠加网格优先）后回调笔刷中心点
       if (st.reconBrushMode) {
         if (!st.focusObj?.visible) return;
-        const hit = picker.pick(st.focusObj, raycaster);
+        const hit = pickEditable(st.focusObj);
         if (!hit) return;
         const fp = hit.point.clone().sub(st.content.position);
         st.onReconBrush([fp.x, fp.y, fp.z]);
         return;
       }
-      const hit = picker.pick(st.focusObj ?? st.meshObj, raycaster);
+      const hit = pickEditable(st.focusObj ?? st.meshObj);
       if (!hit) return;
       const p = hit.point.sub(st.content.position);
       st.onPickSeed?.([p.x, p.y, p.z]);
@@ -798,7 +816,7 @@ export default function Viewport({
           live.onChannelPick || live.marginEditMode || transformControls.object) return;
       raycaster.setFromCamera(toNdc(event, renderer), camera);
       let closest: THREE.Intersection | null = null;
-      for (const obj of [live.crownObj, live.innerObj, live.focusObj, live.meshObj]) {
+      for (const obj of [live.crownObj, live.innerObj, live.focusObj, live.meshObj, ...live.print.parts.values()]) {
         if (!obj?.visible) continue;
         const hit = picker.pick(obj, raycaster);
         if (hit && (!closest || hit.distance < closest.distance)) closest = hit;
@@ -863,6 +881,10 @@ export default function Viewport({
     renderer.domElement.addEventListener('lostpointercapture', cancelDrag);
 
     (window as unknown as Record<string, unknown>).__aierViewport = {
+      printInfo: () => Array.from(live.print.parts, ([key, part]) => ({
+        key, visible: part.visible, opacity: part.material.opacity,
+        faces: part.geometry.index!.count / 3, toScan: part.matrix.toArray(),
+      })),
       visibility: () => {
         const st = liveRef.current;
         return {
@@ -1087,6 +1109,7 @@ export default function Viewport({
       transformControls.dispose();
       scene.remove(transformControls.getHelper());
       disposeObject(content);
+      live.print.parts.clear();
       controls.dispose();
       renderer.dispose();
       if (renderer.domElement.parentElement === host) {
@@ -1652,6 +1675,15 @@ export default function Viewport({
     if (crownRef.current) opacity(crownRef.current.material as THREE.Material, alpha.crown ?? 100);
   }, [alpha, mesh, focus, inner, crown, crownXray, showCrown, showInner]);
 
+  // Print results are in bed coordinates. The scan's parent already applies
+  // scene centering, so only the inverse build transform belongs on each part.
+  useEffect(() => {
+    const live = liveRef.current;
+    if (!live.content || (!printLayers?.length && !live.print.parts.size)) return;
+    live.print.update(live.content, printLayers ?? [], alpha);
+    live.refreshHover?.();
+  }, [printLayers, alpha]);
+
   useEffect(() => {
     const obj = liveRef.current.meshObj;
     if (!obj || !mesh || !Array.isArray(obj.material)) return;
@@ -1803,9 +1835,10 @@ export default function Viewport({
       dir = multi
         ? new THREE.Vector3(0, -0.08, workingSide).normalize()
         : new THREE.Vector3(0, -0.78, 0.68).normalize();
-    } else if (standardDirections[id]) {
-      dir = new THREE.Vector3(...standardDirections[id]);
-      const box = visibleBounds([meshObj, focusRef.current, crownRef.current, innerRef.current]);
+    } else if (id === 11 || standardDirections[id]) {
+      const parts = liveRef.current.print.parts;
+      dir = new THREE.Vector3(...standardDirections[id === 11 ? 0 : id]);
+      const box = visibleBounds([meshObj, focusRef.current, crownRef.current, innerRef.current, ...parts.values()]);
       if (channelPreview && showCrown) {
         const { axis, center: pivot, height, radius } = channelPreview;
         const half = new THREE.Vector3(...axis).multiplyScalar(height / 2);
@@ -1816,7 +1849,18 @@ export default function Viewport({
       }
       if (!box.isEmpty()) {
         box.getCenter(center);
-        distance = standardDistance(box, camera);
+        if (id === 11) {
+          // Frame the assembly on explicit request. Receiving worker results
+          // or changing layer visibility must never reset a user's camera.
+          const size = box.getSize(new THREE.Vector3());
+          distance = size.y / 2 + Math.max(size.x / camera.aspect, size.z, 1) *
+            0.63 / Math.tan(THREE.MathUtils.degToRad(camera.fov / 2));
+        } else distance = standardDistance(box, camera);
+        if (parts.size) {
+          controls.maxDistance = Math.max(controls.maxDistance, distance * 3);
+          camera.far = Math.max(camera.far, controls.maxDistance + box.getSize(new THREE.Vector3()).length());
+          camera.updateProjectionMatrix();
+        }
       }
     } else {
       const target =

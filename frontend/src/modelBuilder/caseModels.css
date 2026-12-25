@@ -1,0 +1,27 @@
+.case-models {
+  margin: 10px 0 0;
+  padding: 10px 0 2px;
+  border-top: 1px solid #e1e9f6;
+  color: #53698b;
+  font-size: 13px;
+}
+.case-models p { margin: 5px 0; line-height: 1.65; overflow-wrap: anywhere }
+.case-models .model-title { display: flex; align-items:center; gap:5px; padding: 2px 0; min-height: 23px }
+.case-models .model-title strong { color: #334b72; font-size: 14px }
+.case-models .model-title > :first-child { flex: 1 }
+.case-models .model-title button { color: #305de0; font-size: 13px; padding: 2px 0 }
+.case-models small { display:block; line-height:1.55; margin-top:7px; color:#637590 }
+.case-models .fit-models {
+  width: 100%; margin-top: 6px; justify-content: center;
+  font-weight: 500; color: #305de0; padding: 8px; border-radius: 6px;
+  background: #edf3ff; border: 1px solid #d5e0ff;
+}
+.case-models .btn { margin: 4px 0 }
+.case-overview .left-dock:has(.case-models) .layer { min-height: 31px; height: 32px; margin: 3px 0 }
+.case-overview .left-dock:has(.case-models) .views { margin: 8px 0; padding-block: 6px }
+.case-overview .left-dock:has(.case-models) .view-preferences { margin-bottom: 5px }
+.case-overview .left-dock:has(.case-models) .dock-title { margin-bottom: 4px }
+.case-overview .left-dock .case-models { margin-top: 7px; padding-top: 6px }
+.case-overview .case-models .model-title span { font-size: 12px }
+.case-overview .case-models .model-title button { font-size: 12px; white-space: nowrap }
+.case-models .fit-models:hover:not(:disabled) { background: #e2ecff }

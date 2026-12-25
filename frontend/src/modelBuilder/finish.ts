@@ -3,6 +3,8 @@ import Module, { type Manifold, type ManifoldToplevel, type Vec3 } from 'manifol
 import url from 'manifold-3d/manifold.wasm?url'
 import { checked_print_part, type ModelBuilder } from '../wasm/aier_core.js'
 import type { Finish, Geometry, Report, XY } from './types'
+import { honeycomb } from './honeycomb'
+import { cutRange } from './range'
 
 // The advanced kernel is loaded on demand, in the print worker only.
 let library: Promise<ManifoldToplevel> | undefined
@@ -35,6 +37,19 @@ function hollow(lib: ManifoldToplevel, own: Own, outer: Manifold, grid: Float32A
   const { wall, drains, diameter } = s
   if (!(wall >= 1 && wall <= 4 && diameter >= 1.5 && diameter <= 6 && drains.length && drains.length <= 6))
     throw Error('请检查壁厚、孔径及排液孔数')
+  // The Rust SDF describes the whole arch. Intersect its interior with
+  // each retained half-space before offsetting the cavity. Keep the
+  // final solid-to-solid distance check against the actual cut mesh.
+  if (s.planes?.length) {
+    const [x0, y0, z0, h, nx, ny, nz] = grid
+    for (const [a,b,c,d] of s.planes) {
+      let i = 7
+      for (let z = 0; z < nz; z++) for (let y = 0; y < ny; y++) {
+        const row = a*x0 + b*(y0+y*h) + c*(z0+z*h) - d
+        for (let x = 0; x < nx; x++, i++) grid[i] = Math.min(grid[i], row + a*x*h)
+      }
+    }
+  }
   const { at, min, max } = field(grid)
   // Isosurface extraction can leave microscopic edges that collapse in
   // binary32. Simplify the internal cutter only, before measuring the gap.
@@ -123,12 +138,14 @@ function hollow(lib: ManifoldToplevel, own: Own, outer: Manifold, grid: Float32A
   return result
 }
 
-function separate(lib: ManifoldToplevel, own: Own, outer: Manifold, s: Finish, height: number) {
+function separate(lib: ManifoldToplevel, own: Own, outer: Manifold, s: Finish, height: number, copy = false) {
   const { Manifold: M } = lib
   if (!s.center) throw Error('请在预览中点选代型中心')
   const [x,y] = s.center
   const { width, depth, angle, clearance: c } = s
-  if (!(height >= 5 && width >= 5 && width <= 16 && depth >= 5 && depth <= 18 && c >= 0.05 && c <= 0.4))
+  if (!(Number.isFinite(x) && Number.isFinite(y) && Number.isFinite(angle) &&
+    width >= 5 && width <= 16 && depth >= 5 && depth <= 18)) throw Error('请核对代型中心、角度与分区尺寸')
+  if (!copy && !(height >= 5 && c >= 0.05 && c <= 0.4))
     throw Error('代型需至少 5 mm 的底座高度及有效的配合参数')
   const seat = height - 0.75
   const length = Math.min(5, seat - 1.3)
@@ -138,7 +155,20 @@ function separate(lib: ManifoldToplevel, own: Own, outer: Manifold, s: Finish, h
   // socket gives clearance on each side and at the tip of the pin.
   function body(extra: number) {
     const a = width/2+extra, b = depth/2+extra, d = 0.8 + (2-Math.SQRT2)*extra
-    return transform([[-a+d,-b],[a-d,-b],[a,-b+d],[a,b-d],[a-d,b],[-a+d,b],[-a,b-d],[-a,-b+d]],seat,outer.boundingBox().max[2]+2)
+    return transform([[-a+d,-b],[a-d,-b],[a,-b+d],[a,b-d],[a-d,b],[-a+d,b],[-a,b-d],[-a,-b+d]],
+      copy ? -1 : seat,outer.boundingBox().max[2]+2)
+  }
+  if (copy) {
+    // Independent full-height replica. Intersect the unperforated solid
+    // without cutting the original arch or inheriting any drain channels.
+    const hits = outer.rayCast([x,y,-1], [x,y,outer.boundingBox().max[2]+1])
+    if (!hits.some(hit => hit.position[2] >= height))
+      throw Error('目标位置未覆盖牙面，请复核目标牙位与打印范围')
+    const die = own(outer.intersect(body(0)))
+    requireSolid(die)
+    if (die.volume() < 20 || Math.abs(die.boundingBox().min[2]) > 1e-5)
+      throw Error('额外代型未延伸到平底或体积过小，请调整分区')
+    return { model: outer, die }
   }
   function pin(extra: number) {
     const r = 1.55+extra/Math.cos(Math.PI/64)
@@ -180,12 +210,28 @@ export async function finish(builder: ModelBuilder, source: Geometry, s: Finish,
   const parts: Manifold[] = []
   const own: Own = p => { parts.push(p); return p }
   try {
-    const outer = own(new lib.Manifold(new lib.Mesh({ numProp: 3, vertProperties: source.positions, triVerts: source.indices })))
+    const arch = own(new lib.Manifold(new lib.Mesh({ numProp: 3, vertProperties: source.positions, triVerts: source.indices })))
+    requireSolid(arch)
+    const outer = s.planes?.length ? cutRange(lib,own,arch,s) : arch
     requireSolid(outer)
-    const { model, die } = s.mode === 'die' ? separate(lib,own,outer,s,height)
-      : { model: hollow(lib,own,outer,builder.cavity_field(),s,report), die: undefined }
+    let model: Manifold, die: Manifold | undefined
+    switch (s.mode) {
+      case 'solid': model = outer; break
+      case 'hollow': model = hollow(lib,own,outer,builder.cavity_field(),s,report); break
+      case 'honeycomb': model = honeycomb(lib,own,outer,s.wall,report); break
+      case 'die': ({ model, die } = separate(lib,own,outer,s,height)); break
+      default: throw Error('无效的打印模型结构')
+    }
     const base = check(model,source,true)
-    const insert = die && check(die,source,false)
+    let insert = die && check(die,source,false)
+    if (s.extra && !die) {
+      try {
+        insert = check(separate(lib,own,outer,s,height,true).die,source,false)
+      } catch (e) {
+        if (e instanceof WebAssembly.RuntimeError) throw e
+        report.dieError = String(e)
+      }
+    }
     const bounds = model.boundingBox()
     report.size = bounds.max.map((v,i) => v - bounds.min[i])
     report.volume = base.volume

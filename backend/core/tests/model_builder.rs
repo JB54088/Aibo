@@ -1,6 +1,6 @@
 use aier_core::model_builder::{ModelBuilder, Settings};
 use dentcraft_mesh::TriMesh;
-use glam::DVec3;
+use glam::{DMat4, DQuat, DVec3};
 
 fn grid() -> TriMesh {
     let mut m = TriMesh::new(vec![], vec![]);
@@ -21,6 +21,77 @@ fn grid() -> TriMesh {
 }
 fn load(m: &TriMesh) -> Result<ModelBuilder, String> {
     ModelBuilder::load(&dentcraft_io::write_stl_binary(m), "stl")
+}
+
+#[test]
+fn assembled_case_recovers_original_scan_pose_on_each_build() {
+    let mut scan = grid();
+    let rot = DQuat::from_rotation_x(0.35) * DQuat::from_rotation_z(0.41);
+    for p in &mut scan.positions {
+        *p = (rot * *p + DVec3::new(21., -35., 13.)).as_vec3().as_dvec3();
+    }
+    let mut builder = load(&scan).unwrap();
+    for flip in [false, true] {
+        let report = builder
+            .build(&Settings {
+                tilt: [4., -3., 29.],
+                flip,
+                height: if flip { 9. } else { 6. },
+                flush: flip,
+                ..Settings::default()
+            })
+            .unwrap();
+        let report: serde_json::Value = serde_json::from_str(&report).unwrap();
+        let cols = serde_json::from_value(report["toScan"].clone()).unwrap();
+        let to_scan = DMat4::from_cols_array(&cols);
+        assert!((to_scan.determinant() - 1.).abs() < 1e-10);
+        let mesh = builder.mesh().unwrap();
+        let recovered: Vec<_> = mesh
+            .positions
+            .iter()
+            .map(|&p| to_scan.transform_point3(p))
+            .collect();
+        // Verify retained anatomy against the original binary32 scan, not
+        // against the re-centred preview or the generated skirt.
+        for j in 8..24 {
+            for i in 8..32 {
+                let expected = scan.positions[j * 41 + i];
+                assert!(recovered.iter().any(|q| q.distance(expected) < 1e-5));
+            }
+        }
+    }
+}
+
+#[test]
+fn flush_model_is_watertight_without_a_projecting_flange() {
+    let mut builder = load(&grid()).unwrap();
+    let mut cfg: Settings = serde_json::from_str("{}").unwrap();
+    assert!(!cfg.flush);
+    builder.build(&cfg).unwrap();
+    let standard = builder.mesh().unwrap().clone();
+    let boundary = builder.boundary();
+    cfg.flush = true;
+    builder.build(&cfg).unwrap();
+    let flush = builder.mesh().unwrap();
+    assert_eq!(builder.boundary(), boundary);
+    assert_eq!(
+        flush.bounds().unwrap().max.z,
+        standard.bounds().unwrap().max.z
+    );
+    assert_eq!(flush.bounds().unwrap().min.z, 0.);
+    assert!(flush.bounds().unwrap().size().x < standard.bounds().unwrap().size().x);
+    assert!(flush.signed_volume() < standard.signed_volume());
+    assert!(flush.is_closed() && flush.is_consistently_oriented());
+    assert_eq!(flush.non_manifold_edge_count(), 0);
+    // Every floor vertex lies directly below a retained wall vertex.
+    for p in flush.positions.iter().filter(|p| p.z == 0.) {
+        assert!(
+            flush
+                .positions
+                .iter()
+                .any(|q| q.z > 0. && q.truncate() == p.truncate())
+        );
+    }
 }
 
 #[test]
