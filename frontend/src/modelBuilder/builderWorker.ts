@@ -104,6 +104,8 @@ self.onmessage = async ({ data }: MessageEvent<Request>) => {
         const { base, insert } = await finish(builder, geometry, settings, params.height ?? 6, report)
         baseBytes = base.bytes
         dieBytes = insert?.bytes
+        // Overlay the input curve on the independent die only, never on the STL.
+        if (insert && settings.margin) insert.geometry.boundary = new Float32Array(settings.margin)
         send({ id, action, report, geometry: base.geometry, die: insert?.geometry })
       } else {
         send({ id, action, report, geometry })

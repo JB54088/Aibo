@@ -23,10 +23,11 @@ async function call(action, input = {}, expected = action) {
   return reply
 }
 
-function example() {
+function example(preparation = false) {
   const lines = []
   for (let j = 0; j < 17; j++) for (let i = 0; i < 21; i++) {
-    lines.push('v ' + i + ' ' + j + ' ' + Math.sin(i / 3) * Math.sin(j / 5))
+    const z = preparation ? Math.max(0, 2-Math.hypot(i-10,j-8)) : Math.sin(i / 3) * Math.sin(j / 5)
+    lines.push('v ' + i + ' ' + j + ' ' + z)
     const b = j * 21 + i + 1
     if (i && j) {
       lines.push('f ' + [b-22,b-21,b].join(' '))
@@ -176,6 +177,68 @@ for (const [i, file] of (scans.length ? scans : [null]).entries()) {
       await call('export',{ die:true },'error')
       await advanced({ ...honey, wall: 0.1 }, { flush: true }, 'error')
       await call('export', {}, 'error')
+    }
+    if (!file) {
+      // A symmetric preparation on a flat collar. Both loops have the same
+      // centroid. Only the full outline distinguishes their STL footprints.
+      await call('open', { kind:'obj', bytes: example(true).buffer })
+      const ellipse = (a,b) => Array.from({length:64},(_,i) => {
+        const t = 2*Math.PI*i/64
+        return [10+a*Math.cos(t),8+b*Math.sin(t),0]
+      }).flat()
+      const margin = ellipse(4.1,3.2)
+      const target = { point:[10,8,0], mid:[10,8,0], axis:[1,0,0], range:'全颌', margin }
+      const opts = { ...solid, center:null, target, taper:3, offset:0.8 }
+      const groove = { width:0.5, gingival:0.5, top:0.5 }
+      async function replica(f) {
+        const { report, die } = await advanced(f)
+        assert(die,report.dieError)
+        assert.equal(report.dieMethod,'margin')
+        assert.equal(die.boundary.length,margin.length)
+        const jaw = Buffer.from((await call('export')).bytes)
+        const insert = Buffer.from((await call('export',{die:true})).bytes)
+        assert.equal(insert.length,84+50*report.dieFaces)
+        // The prepared summit must still occur at its exact scan coordinate.
+        const m = report.toScan
+        let peak = Infinity
+        for (let k=84; k<insert.length; k+=50) for (let j=k+12; j<k+48; j+=12) {
+          const point = [0,1,2].map(i => m[i]*insert.readFloatLE(j) + m[i+4]*insert.readFloatLE(j+4) +
+            m[i+8]*insert.readFloatLE(j+8) + m[i+12])
+          peak = Math.min(peak,Math.hypot(point[0]-10, point[1]-8, point[2]-2))
+        }
+        assert(peak < 1e-5, 'the preparation summit changed')
+        return { jaw, insert, report }
+      }
+      const first = await replica(opts)
+      const variants = [
+        await replica({...opts,target:{...target,margin:ellipse(3.2,4.1)}}),
+        await replica({...opts,taper:0}), await replica({...opts,offset:1.0}),
+        await replica({...opts,groove}),
+        await replica({...opts,groove:{...groove,width:0.25}}),
+        await replica({...opts,groove:{...groove,gingival:0.25}}),
+      ]
+      for (const { jaw, insert } of variants) {
+        assert(first.jaw.equals(jaw),'copy changed the original arch')
+        assert(!first.insert.equals(insert),'die parameter had no effect on STL')
+      }
+      const [,,,ditched,narrow,shallow] = variants
+      assert(ditched.report.grooveVolume > narrow.report.grooveVolume)
+      assert(ditched.report.grooveVolume > shallow.report.grooveVolume)
+      assert(Math.abs(first.report.dieVolume-ditched.report.dieVolume-ditched.report.grooveVolume) < 0.001)
+      const split = { ...opts, extra:false, mode:'die', groove }
+      for (const clearance of [0.12,0.2]) {
+        const { report } = await replica({...split,clearance})
+        assert(report.dieTravel > 0 && Math.abs(report.dieGap-clearance) < 0.00001)
+      }
+      const bad = { ...target, margin:[6,5,0, 14,11,0, 6,11,0, 14,5,0] }
+      const rejected = await advanced({...opts,target:bad})
+      assert(!rejected.die && /自交/.test(rejected.report.dieError))
+      await call('export',{die:true},'error')
+      assert(first.jaw.equals(Buffer.from((await call('export')).bytes)))
+      await advanced({...split,target:bad},{},'error')
+      await call('export',{},'error')
+      await call('export',{die:true},'error')
+      console.log('Margin profiles, draft, ditch volume, intact summit, socket and stale export checks passed')
     }
   }
   if (!file) {

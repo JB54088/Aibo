@@ -5,6 +5,8 @@ import { checked_print_part, type ModelBuilder } from '../wasm/aier_core.js'
 import type { Finish, Geometry, Report, XY } from './types'
 import { honeycomb } from './honeycomb'
 import { cutRange } from './range'
+import { separate } from './dieSolid'
+import { auditDie } from './dieAudit'
 
 // The advanced kernel is loaded on demand, in the print worker only.
 let library: Promise<ManifoldToplevel> | undefined
@@ -138,59 +140,6 @@ function hollow(lib: ManifoldToplevel, own: Own, outer: Manifold, grid: Float32A
   return result
 }
 
-function separate(lib: ManifoldToplevel, own: Own, outer: Manifold, s: Finish, height: number, copy = false) {
-  const { Manifold: M } = lib
-  if (!s.center) throw Error('请在预览中点选代型中心')
-  const [x,y] = s.center
-  const { width, depth, angle, clearance: c } = s
-  if (!(Number.isFinite(x) && Number.isFinite(y) && Number.isFinite(angle) &&
-    width >= 5 && width <= 16 && depth >= 5 && depth <= 18)) throw Error('请核对代型中心、角度与分区尺寸')
-  if (!copy && !(height >= 5 && c >= 0.05 && c <= 0.4))
-    throw Error('代型需至少 5 mm 的底座高度及有效的配合参数')
-  const seat = height - 0.75
-  const length = Math.min(5, seat - 1.3)
-  const transform = (profile: XY[], z: number, h: number) =>
-    own(own(own(M.extrude(profile,h)).rotate([0,0,angle])).translate([x,y,z]))
-  // Vertical, chamfered envelope and a keyed D-shaped pin. An expanded
-  // socket gives clearance on each side and at the tip of the pin.
-  function body(extra: number) {
-    const a = width/2+extra, b = depth/2+extra, d = 0.8 + (2-Math.SQRT2)*extra
-    return transform([[-a+d,-b],[a-d,-b],[a,-b+d],[a,b-d],[a-d,b],[-a+d,b],[-a,b-d],[-a,-b+d]],
-      copy ? -1 : seat,outer.boundingBox().max[2]+2)
-  }
-  if (copy) {
-    // Independent full-height replica. Intersect the unperforated solid
-    // without cutting the original arch or inheriting any drain channels.
-    const hits = outer.rayCast([x,y,-1], [x,y,outer.boundingBox().max[2]+1])
-    if (!hits.some(hit => hit.position[2] >= height))
-      throw Error('目标位置未覆盖牙面，请复核目标牙位与打印范围')
-    const die = own(outer.intersect(body(0)))
-    requireSolid(die)
-    if (die.volume() < 20 || Math.abs(die.boundingBox().min[2]) > 1e-5)
-      throw Error('额外代型未延伸到平底或体积过小，请调整分区')
-    return { model: outer, die }
-  }
-  function pin(extra: number) {
-    const r = 1.55+extra/Math.cos(Math.PI/64)
-    const end = Math.acos((1.55/Math.SQRT2 + extra)/r)
-    const pts: XY[] = Array.from({length: 49}, (_,i) => {
-      const t = end+(Math.PI-end)*i/24
-      return [r*Math.cos(t),r*Math.sin(t)]
-    })
-    return transform(pts,seat-length-extra,length+extra+0.4)
-  }
-  const peg = pin(0), socket = pin(c)
-  if (own(socket.subtract(outer)).volume() > 1e-6) throw Error('定位孔将穿透侧壁，请移动代型中心')
-  const cut = body(0)
-  const die = own(own(outer.intersect(cut)).add(peg))
-  const model = own(outer.subtract(own(body(c).add(socket))))
-  requireSolid(die)
-  requireSolid(model)
-  if (die.volume() < peg.volume()+20 || own(model.intersect(die)).volume() > 1e-5)
-    throw Error('代型尺寸不足或与底座干涉，请调整位置')
-  return { model, die }
-}
-
 function check(part: Manifold, source: Geometry, scan: boolean) {
   requireSolid(part)
   const mesh = part.getMesh()
@@ -219,14 +168,17 @@ export async function finish(builder: ModelBuilder, source: Geometry, s: Finish,
       case 'solid': model = outer; break
       case 'hollow': model = hollow(lib,own,outer,builder.cavity_field(),s,report); break
       case 'honeycomb': model = honeycomb(lib,own,outer,s.wall,report); break
-      case 'die': ({ model, die } = separate(lib,own,outer,s,height)); break
+      case 'die': ({ model, die } = separate(lib,own,outer,s,height,report,source)); break
       default: throw Error('无效的打印模型结构')
     }
     const base = check(model,source,true)
     let insert = die && check(die,source,false)
+    if (insert) Object.assign(report, auditDie(base.geometry,insert.geometry,height-0.75,s.clearance))
     if (s.extra && !die) {
       try {
-        insert = check(separate(lib,own,outer,s,height,true).die,source,false)
+        const extra = { ...report }
+        insert = check(separate(lib,own,outer,s,height,extra,source,true).die,source,false)
+        Object.assign(report,extra)
       } catch (e) {
         if (e instanceof WebAssembly.RuntimeError) throw e
         report.dieError = String(e)

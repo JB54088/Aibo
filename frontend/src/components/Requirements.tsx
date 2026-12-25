@@ -270,7 +270,7 @@ export default function Requirements({
             : inactive(plan, key)
               ? '当前设置下不参与计算'
             : ['groove','width','gingival','top'].includes(key)
-              ? '代型开沟 · 生成时检查冠颈部干涉'
+              ? '冠颈部干涉核查 · 有边缘线的独立代型同步开沟'
             : field.key === 'angle'
               ? '牙冠参数 · 近似过渡'
               : '牙冠参数 · 参与生成'}

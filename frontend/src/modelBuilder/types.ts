@@ -4,7 +4,13 @@ export type Finish = {
   mode: 'solid' | 'hollow' | 'die' | 'honeycomb'
   extra?: boolean
   planes?: [number, number, number, number][]
-  target?: { point: number[]; range: '全颌' | '半颌' | '局部'; mid: number[]; axis: number[] }
+  // Target and its margin use the original scan frame. Only the worker sets
+  // the top-level margin, after registration in the current print frame.
+  target?: { point: number[]; range: '全颌' | '半颌' | '局部'; mid: number[]; axis: number[]; margin?: number[] }
+  margin?: number[]
+  groove?: { width: number; gingival: number; top: number } | null
+  offset: number
+  taper: number
   wall: number
   diameter: number
   drains: (XY | null)[]
@@ -16,7 +22,7 @@ export type Finish = {
 }
 export const initialFinish = (): Finish => ({
   mode: 'solid', wall: 2, diameter: 3, drains: [null, null], center: null,
-  width: 9, depth: 11, angle: 0, clearance: 0.12,
+  width: 9, depth: 11, angle: 0, clearance: 0.12, offset: 0.8, taper: 3,
 })
 export type Options = {
   finish: Finish
@@ -41,6 +47,16 @@ export type Report = {
   toScan: number[]
   cells?: number
   dieError?: string
+  dieMethod?: 'margin' | 'manual'
+  dieOffset?: number
+  dieTaper?: number
+  grooveVolume?: number
+  dieClearance?: number
+  dieTravel?: number
+  dieGap?: number
+  marginDeviation?: number
+  dieWarning?: string
+  dieRiskPoint?: [number, number, number]
   wall?: number; outlets?: XY[]; dieFaces?: number; dieVolume?: number
   faces: number; scanFaces: number; size: number[]; volume: number; patched: number; boundary: number; adjustment: number
 }

@@ -12,7 +12,7 @@ function Slider({ label, value, min, max, step = 0.1, unit = 'mm', change }: {
 }) {
   return <label className="mb-control">
     <span>{label}</span>
-    <input type="range" min={min} max={max} step={step} value={value}
+    <input type="range" aria-label={label} min={min} max={max} step={step} value={value}
       onChange={event => change(event.target.valueAsNumber)} />
     <output>{value.toFixed(step === 1 ? 0 : step < 0.1 ? 2 : 1)} {unit}</output>
   </label>
@@ -26,9 +26,10 @@ function Jaw({ job, visible }: { job: Builder; visible: boolean }) {
   const [insert, showInsert] = useState(false)
   const [placing, setPlacing] = useState<number | 'die' | null>(null)
   const f = s.finish
+  const byMargin = !!f.target?.margin
   const update = (patch: Partial<Options>) => {
     showOriginal(false)
-    showInsert(false)
+    if (!patch.finish || patch.tilt || patch.flip != null) showInsert(false)
     setPlacing(null)
     if (patch.tilt || patch.flip != null) {
       patch.finish = { ...s.finish, center: null, drains: f.drains.map(() => null) }
@@ -49,17 +50,19 @@ function Jaw({ job, visible }: { job: Builder; visible: boolean }) {
   const info = source?.info
   const message = busy || error || (report ? '网格检查通过' : info ? '等待重新计算' : '等待导入')
   const result = original ? undefined : output
-  const preview = (insert && result?.die) || result?.geometry || source?.geometry
+  const viewingDie = insert && !!result?.die
+  const preview = (viewingDie && result.die) || result?.geometry || source?.geometry
   const manual = !info?.closed && !s.automatic
   return <section className="mb-jaw" hidden={!visible}>
     <main>
       {visible && preview ? <>
-        <Preview key={(name ?? '') + (insert ? '-insert' : '')} geometry={preview}
+        <Preview key={(name ?? '') + (viewingDie ? '-insert' : '')} geometry={preview}
           place={placing != null ? place : undefined}
-          scanFaces={insert ? preview.indices.length / 3 : result?.report.scanFaces ?? preview.indices.length / 3}
+          risk={!original && placing == null ? report?.dieRiskPoint : undefined}
+          scanFaces={viewingDie ? preview.indices.length / 3 : result?.report.scanFaces ?? preview.indices.length / 3}
           active={active} select={select} boundary={boundary} />
         <div className="mb-controls">
-          <label><input type="checkbox" checked={boundary} onChange={e => showBoundary(e.target.checked)} />裁剪线</label>
+          {(!viewingDie || byMargin) && <label><input type="checkbox" checked={boundary} onChange={e => showBoundary(e.target.checked)} />{viewingDie ? '边缘线' : '裁剪线'}</label>}
           <label><input type="checkbox" checked={original} onChange={e => {
             showOriginal(e.target.checked); showInsert(false); setPlacing(null)
           }} />查看口扫</label>
@@ -68,7 +71,7 @@ function Jaw({ job, visible }: { job: Builder; visible: boolean }) {
           }} />查看代型</label>}
         </div>
         <div className="mb-legend">
-          <i />{!result ? '口扫表面' : insert ? '独立代型' : result.settings.finish.mode === 'die' ? '带定位孔模型'
+          <i />{!result ? '口扫表面' : viewingDie ? '独立代型' : result.settings.finish.mode === 'die' ? '带定位孔模型'
             : result.settings.finish.mode === 'hollow' ? '空心模型'
             : result.settings.finish.mode === 'honeycomb' ? '贯穿蜂窝' : '实心模型'}
           {result && !valid && <strong>上一次的预览</strong>}
@@ -141,13 +144,32 @@ function Jaw({ job, visible }: { job: Builder; visible: boolean }) {
           </>}
           {(f.mode === 'die' || f.extra) && <>
             <h3>{f.extra ? '额外代型' : '可拆卸代型'}</h3>
-            <button onClick={() => choose('die')}>{f.center ? '重新选点　' + f.center.map(a => a.toFixed(2)).join(', ') : '调整自动定位的代型中心'}</button>
-            {f.center && <button onClick={() => finish({center:null})}>恢复自动定位</button>}
-            <Slider label="宽度" min={5} max={16} value={f.width} change={width => finish({ width })} />
-            <Slider label="深度" min={5} max={18} value={f.depth} change={depth => finish({ depth })} />
-            <Slider label="旋转" min={-90} max={90} step={1} unit="°" value={f.angle} change={angle => finish({ angle })} />
-            {f.extra ? <p>复制所选分区，保留完整牙弓。请检查边界是否包含邻牙。</p> : <><Slider label="单侧间隙" min={0.05} max={0.4} step={0.01} value={f.clearance} change={clearance => finish({ clearance })} />
-            <p>单个倒角矩形分区，沿垂直方向拔出。底座高度至少 5 mm。请复核切口、D 形定位柱和实际打印公差。</p></>}
+            {byMargin ? <>
+              <p>沿预备体边缘线分割。勾选「查看代型」可核对蓝色边缘线与实际切口。</p>
+              {report?.marginDeviation != null && <p>边缘点距口扫表面最大 {report.marginDeviation < 0.001
+                ? '< 0.001' : report.marginDeviation.toFixed(3)} mm</p>}
+              {report?.dieWarning && <strong>{report.dieWarning}</strong>}
+              <Slider label="轮廓外扩" min={0.2} max={2} step={0.05} value={f.offset} change={offset => finish({ offset })} />
+              <Slider label="侧壁锥度" min={0} max={8} step={0.5} unit="°" value={f.taper} change={taper => finish({ taper })} />
+              {f.groove ? <>
+                <p>开沟宽 {f.groove.width.toFixed(2)} mm，向龈端 {f.groove.gingival.toFixed(2)} mm，向颌面 {f.groove.top.toFixed(2)} mm。可在设计需求中修改。</p>
+                {f.groove.width > f.offset && <p><strong>沟宽超过外扩量，沟槽会延伸至代型外沿。</strong></p>}
+                {valid?.die && report?.grooveVolume != null && <p>实际开沟去除 {report.grooveVolume.toFixed(3)} mm³</p>}
+              </> : <p>未启用开沟。</p>}
+            </> : <>
+              <p>未提供确认的边缘线，采用倒角矩形分区，不开沟。请核对是否包含邻牙。</p>
+              <button onClick={() => choose('die')}>{f.center ? '重新选点　' + f.center.map(a => a.toFixed(2)).join(', ') : '调整自动定位的代型中心'}</button>
+              {f.center && <button onClick={() => finish({center:null})}>恢复自动定位</button>}
+              <Slider label="宽度" min={5} max={16} value={f.width} change={width => finish({ width })} />
+              <Slider label="深度" min={5} max={18} value={f.depth} change={depth => finish({ depth })} />
+              <Slider label="旋转" min={-90} max={90} step={1} unit="°" value={f.angle} change={angle => finish({ angle })} />
+            </>}
+            {f.extra ? <p>独立复制分区，保留完整牙弓。</p> : <>
+              <Slider label="单侧间隙" min={0.05} max={0.4} step={0.01} value={f.clearance} change={clearance => finish({ clearance })} />
+              {report?.dieTravel != null && <p>沿打印 Z 轴拔出 {report.dieTravel.toFixed(2)} mm 未检出碰撞。
+                {report.dieGap != null && <>侧面与柱底最小间隙 {report.dieGap.toFixed(6)} mm。</>}</p>}
+              <p>底座高度至少 5 mm。请复核切口、D 形定位柱和实际打印公差。</p>
+            </>}
           </>}
         </section>
       </fieldset>

@@ -26,9 +26,9 @@ export function useBuilder(arch: Arch, job?: Job) {
     return {
       ...bed, flush: job.initial.flush,
       finish: {
-        ...finish, ...next,
+        ...next,
         ...samePoint && { center:finish.center, width:finish.width, depth:finish.depth,
-          angle:finish.angle, clearance:finish.clearance },
+          angle:finish.angle, clearance:finish.clearance, offset:finish.offset, taper:finish.taper },
         ...next.mode === 'hollow' && finish.mode === 'hollow' &&
           { drains:finish.drains, diameter:finish.diameter },
       },

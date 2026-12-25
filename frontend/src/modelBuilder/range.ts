@@ -12,6 +12,17 @@ export function registeredFinish(options: Finish, m: number[]): Finish {
   const toLocal = (v: number[], k: number) => v[0]*m[k]+v[1]*m[k+1]+v[2]*m[k+2]
   const relative = point.map((x,i) => x - m[12+i])
   const result = { ...options }
+  if (target.margin && (options.extra || options.mode === 'die')) {
+    const points = target.margin
+    if (points.length < 9 || points.length % 3 || !points.every(Number.isFinite))
+      throw Error('边缘线坐标无效，请重新确认边缘线')
+    const ring: number[] = []
+    for (let i=0; i<points.length; i+=3) {
+      const v = [points[i]-m[12], points[i+1]-m[13], points[i+2]-m[14]]
+      ring.push(toLocal(v,0), toLocal(v,4), toLocal(v,8))
+    }
+    result.margin = ring
+  }
   if (!options.center && (options.extra || options.mode === 'die')) {
     result.center = [toLocal(relative, 0), toLocal(relative, 4)]
   }

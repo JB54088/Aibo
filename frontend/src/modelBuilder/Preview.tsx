@@ -27,7 +27,9 @@ function sceneFor(canvas: HTMLCanvasElement, select: (i: number) => void, locate
   const model = new T.Mesh(new T.BufferGeometry(), materials)
   const line = new T.LineLoop(new T.BufferGeometry(), new T.LineBasicMaterial({ color: 0x234dff }))
   const dots = new T.InstancedMesh(new T.SphereGeometry(0.55, 16, 10), new T.MeshBasicMaterial(), 16)
-  scene.add(model, line, dots)
+  const marker = new T.Mesh(new T.SphereGeometry(0.18, 20, 12), new T.MeshBasicMaterial({ color:0xee5109 }))
+  marker.visible = false
+  scene.add(model, line, dots, marker)
   let current: Geometry | undefined
   let fitted = false
   let sized = false
@@ -73,7 +75,9 @@ function sceneFor(canvas: HTMLCanvasElement, select: (i: number) => void, locate
   }
   canvas.addEventListener('pointerdown', pick, true)
   return {
-    update(data: Geometry, scanFaces: number, active: number, boundary: boolean) {
+    update(data: Geometry, scanFaces: number, active: number, boundary: boolean, risk?: [number,number,number]) {
+      marker.visible = !!risk
+      if (risk) marker.position.fromArray(risk)
       if (current !== data) {
         const g = new T.BufferGeometry()
         g.setAttribute('position', new T.BufferAttribute(data.positions, 3))
@@ -103,6 +107,9 @@ function sceneFor(canvas: HTMLCanvasElement, select: (i: number) => void, locate
       if (dots.instanceColor) dots.instanceColor.needsUpdate = true
       draw()
     },
+    focusBoundary() {
+      if (marker.visible) controls.transitionTo(new T.Vector3(0,0,1), 18, marker.position.clone())
+    },
     view(index: number) {
       const box = model.geometry.boundingBox!
       controls.transitionTo(new T.Vector3(...standardDirections[index]), standardDistance(box, camera), box.getCenter(new T.Vector3()))
@@ -113,14 +120,15 @@ function sceneFor(canvas: HTMLCanvasElement, select: (i: number) => void, locate
       controls.dispose()
       grid.dispose()
       dots.dispose()
-      for (const o of [model, line, dots]) o.geometry.dispose()
-      for (const m of [...materials, line.material, dots.material]) m.dispose()
+      for (const o of [model, line, dots, marker]) o.geometry.dispose()
+      for (const m of [...materials, line.material, dots.material, marker.material]) m.dispose()
       renderer.dispose()
     },
   }
 }
 
-export default function Preview({ geometry, scanFaces, active, select, boundary, place }: {
+export default function Preview({ geometry, scanFaces, active, select, boundary, place, risk }: {
+  risk?: [number,number,number]
   place?: (p: XY) => void
   geometry: Geometry; scanFaces: number; active: number; select: (i: number) => void; boundary: boolean
 }) {
@@ -133,9 +141,12 @@ export default function Preview({ geometry, scanFaces, active, select, boundary,
     scene.current = s
     return () => s.dispose()
   }, [select])
-  useEffect(() => { scene.current?.update(geometry, scanFaces, active, boundary) }, [geometry, scanFaces, active, boundary, select])
+  useEffect(() => {
+    scene.current?.update(geometry, scanFaces, active, boundary, risk)
+  }, [geometry, scanFaces, active, boundary, select, risk])
   return <>
     <canvas ref={ref} aria-label="打印模型三维预览" />
+    {risk && <button className="mb-risk" onClick={() => scene.current?.focusBoundary()}>定位切口高点</button>}
     <div className="mb-views">{['正视', '后视', '顶视', '底视', '左视', '右视'].map((name, i) =>
       <button key={name} onClick={() => scene.current?.view(i)}>{name}</button>)}</div>
   </>
