@@ -34,7 +34,8 @@ export function useBuilder(arch: Arch, files: File[], job?: Job) {
       ...bed, flush: job.initial.flush,
       finish: {
         ...next,
-        ...sameTooth && { clearance:finish.clearance, offset:finish.offset, taper:finish.taper },
+        ...sameTooth && { clearance:finish.clearance, offset:finish.offset, taper:finish.taper,
+          adaptive:finish.adaptive, variableGroove:finish.variableGroove },
         ...samePoint && { center:finish.center, width:finish.width, depth:finish.depth, angle:finish.angle },
         ...manual.job.preparation === job.preparation && next.mode === 'hollow' && finish.mode === 'hollow' &&
           { drains:finish.drains, diameter:finish.diameter },

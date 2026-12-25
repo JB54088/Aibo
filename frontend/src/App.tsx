@@ -3395,7 +3395,8 @@ export default function App() {
     }
   }, [mesh, targetPoint, direct, focus, selected, patchFaces, sources]);
   const models = useCaseModels(caseFiles, sources, tooth, plan, sampleActive, targetPoint,
-    direct ? null : marginPoints, prep, crownBuffers, inOverview || tool === 'export' || tool === 'result' || !!adjustArch);
+    direct ? null : marginPoints, prep, crownBuffers, inOverview || tool === 'export' || tool === 'result' || !!adjustArch,
+    direct ? null : axis);
   // Only the assembly hides duplicate scans by default. Editing, contact
   // analysis and jaw motion retain their existing original-mesh inputs.
   const assembly = inOverview && !detection;

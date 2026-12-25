@@ -1,5 +1,6 @@
 import type { Manifold, Vec3 } from 'manifold-3d'
-import type { Finish } from './types'
+import type { Finish, XY } from './types'
+import { firstExit } from './variableGroove.ts'
 
 // Convert the oriented crossings of a complete vertical ray into occupied
 // intervals. A single top hit cannot distinguish a roof over a cut channel
@@ -19,7 +20,7 @@ function intervals(solid: Manifold, low: Vec3, high: Vec3) {
 // Check the actual boolean output against the actual non-planar cutter.
 // This is a sampled +Z accessibility check, not a crown seating analysis.
 export function auditGroove(stock: Manifold, result: Manifold, cutter: Manifold,
-  rim: Vec3[], { width }: NonNullable<Finish['groove']>) {
+  rim: Vec3[], { width }: NonNullable<Finish['groove']>, path?: XY[]) {
   const material = stock.boundingBox(), tool = cutter.boundingBox()
   const z0 = Math.min(material.min[2],tool.min[2])-1
   const z1 = Math.max(material.max[2],tool.max[2])+1
@@ -49,10 +50,11 @@ export function auditGroove(stock: Manifold, result: Manifold, cutter: Manifold,
   }
   // Sample outward normals along the oriented margin. Also cover rounded
   // convex corners, where normals of adjacent segments leave a sector out.
-  const across = Math.max(3, Math.ceil(width/0.15))
   function strip(x: number, y: number, nx: number, ny: number) {
+    const local = path ? Math.min(width,firstExit(path,x,y,nx,ny)) : width
+    const across = Math.max(3,Math.ceil(local/0.15))
     for (let k=0; k<across; k++) {
-      const r = (k+0.5)*width/across
+      const r = (k+0.5)*local/across
       probe(x+r*nx,y+r*ny)
     }
   }

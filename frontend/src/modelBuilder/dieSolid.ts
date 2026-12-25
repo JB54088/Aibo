@@ -2,6 +2,7 @@ import type { Manifold, ManifoldToplevel } from 'manifold-3d'
 import type { Finish, Geometry, Report, XY } from './types'
 import { dieProfile, grooveCutter } from './dieProfile.ts'
 import { checkCollar } from './dieCollar.ts'
+import { adaptiveContour } from './adaptiveContour.ts'
 import { marginDeviation } from './dieRegistration.ts'
 import { auditGroove } from './grooveAudit.ts'
 
@@ -93,8 +94,11 @@ export function separate(lib: ManifoldToplevel, own: Own, outer: Manifold, s: Fi
       [[-a+d,-b],[a-d,-b],[a,-b+d],[a,b-d],[a-d,b],[-a+d,b],[-a,b-d],[-a,-b+d]]
     return copy ? [path] : [path, expanded(lib,path,gap)]
   }
-  const paths = contours(offset)
-  if (profile) checkCollar(outer,profile.rim,paths,offset,contours,report)
+  const fixed = contours(offset)
+  const paths = profile ? checkCollar(outer,profile.rim,fixed,offset,contours,report,s.adaptive ? avoid => {
+    const {path,min,max} = adaptiveContour(lib,profile.rim,fixed[0],offset,copy ? 0 : gap,avoid)
+    return {paths:copy ? [path] : [path,expanded(lib,path,gap)],min,max}
+  } : undefined) : fixed
   const body = (path: XY[]) => profile ? drafted(lib,own,path,bottom,knee,top,slope) :
     transform(path,bottom,top-bottom)
   let die = own(outer.intersect(body(paths[0])))
@@ -102,7 +106,8 @@ export function separate(lib: ManifoldToplevel, own: Own, outer: Manifold, s: Fi
   if (profile && die.decompose().map(own).length !== 1)
     throw Error('代型分区包含独立碎片或邻牙，请减小外扩或调整方向')
   if (profile && s.groove) {
-    const cutter = grooveCutter(lib,own,profile,s.groove,refine)
+    report.dieTaper = taper
+    const cutter = grooveCutter(lib,own,profile,s.groove,refine,s.variableGroove ? paths[0] : undefined,report)
     const relieved = own(die.subtract(cutter))
     attached(relieved)
     if (relieved.decompose().map(own).length !== 1)
@@ -110,7 +115,7 @@ export function separate(lib: ManifoldToplevel, own: Own, outer: Manifold, s: Fi
     const removed = die.volume()-relieved.volume()
     if (!(removed > 1e-6)) throw Error('开沟未切到代型，请复核边缘线、模型方向和开沟距离')
     report.grooveVolume = removed
-    report.grooveAudit = auditGroove(die, relieved, cutter, profile.rim, s.groove)
+    report.grooveAudit = auditGroove(die, relieved, cutter, profile.rim, s.groove, report.grooveWidths?.path)
     if (report.grooveAudit.residual)
       throw Error('开沟后刀具范围内仍有残留材料，请复核沟槽尺寸和边缘线')
     die = relieved

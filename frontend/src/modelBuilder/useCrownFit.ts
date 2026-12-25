@@ -9,12 +9,12 @@ function surface({positions, indices, floorSources}: Surface): Surface {
 // Keep heavy CSG outside both editors and outside the print export queue.
 // A new geometry immediately invalidates the old readout. An interrupted
 // check is discarded, including a late message from the previous case.
-export function useCrownFit(crown: Surface | null, output: Builder['valid'], enabled: boolean) {
+export function useCrownFit(crown: Surface | null, output: Builder['valid'], enabled: boolean, axis: number[] | null) {
   const input = useMemo<FitInput | undefined>(() => {
     if (!crown || !output) return
-    return { crown:surface(crown), jaw:surface(output.geometry),
+    return { crown:surface(crown), axis, jaw:surface(output.geometry),
       die:output.die && surface(output.die), toScan:output.report.toScan }
-  },[crown?.positions,crown?.indices,output])
+  },[crown?.positions,crown?.indices,output,axis])
   const [last, setLast] = useState<{ input: FitInput; result: FitState }>()
   const result = last?.input === input ? last?.result : undefined
   useEffect(() => {

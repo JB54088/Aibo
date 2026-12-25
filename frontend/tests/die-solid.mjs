@@ -121,3 +121,63 @@ test('射线间的细棱、保留区牙尖和最小外扩时残余高差分别�
   assert.match(changed.report.dieWarning,/邻牙/)
   assert.equal(changed.report.dieRiskRise,report.dieSuggestedRise)
 })
+
+test('局部外扩保护邻牙，远离高点仍为原宽，锥度及定位孔沿新轮廓重建', t => {
+  const { build, own, base } = fixture(t)
+  const bump = own(own(lib.Manifold.cube([3,1,2.2])).translate([19.5,10,11.8]))
+  const scan = own(base.add(bump))
+  const nominal = build({offset:0.8},true,scan)
+  assert.ok(Math.abs(nominal.report.dieRiskRise-2)<1e-6)
+  assert.equal(nominal.report.contour,undefined)
+  for (const copy of [true,false]) {
+    const { die, model, report } = build({adaptive:true},copy,scan)
+    const {min,max,adjusted,originalRise,path} = report.contour
+    assert.ok(adjusted && min>=0.2 && min<0.5 && max===0.8)
+    assert.ok(Math.abs(originalRise-2)<1e-6)
+    assert.equal(report.dieRiskRise,0)
+    assert.equal(report.dieWarning,undefined)
+    assert.ok(path.length>4 && path.flat().every(Number.isFinite))
+    const cut = (y,z) => die.rayCast([15,y,z],[30,y,z])[0].position[0]
+    assert.ok(cut(10.5,11.99) < (copy?19.5:19.38))
+    assert.ok(Math.abs(cut(13.8,11.99)-19.8)<0.005)
+    assert.ok(Math.abs(cut(10.5,11.99)-cut(10.5,11)-0.99*Math.tan(Math.PI/60))<0.002)
+    assert.equal(die.rayCast([19.51,10.5,15],[19.51,10.5,0]).length,0)
+    assert.equal(die.rayCast([18.99,10.5,15],[18.99,10.5,0])[0].position[2],12)
+    assert.equal(model.rayCast([19.51,10.5,15],[19.51,10.5,0])[0].position[2],14)
+    if (!copy) assert.ok(Math.abs(auditDie(surface(model),surface(die),5.25,0.12).dieGap-0.12)<5e-6)
+  }
+})
+
+test('无邻牙风险时保留固定轮廓，触及外扩下限仍显示残余风险', t => {
+  const { build, own, base } = fixture(t)
+  const fixed = build()
+  const clear = build({adaptive:true})
+  assert.deepEqual(surface(clear.die),surface(fixed.die))
+  assert.equal(clear.report.contour.adjusted,false)
+  const low = own(own(lib.Manifold.cube([1.2,0.05,0.8])).translate([19.11,9.23,11.8]))
+  const high = own(own(lib.Manifold.cube([0.7,0.05,2])).translate([19.43,12.12,11.8]))
+  const scan = own(own(base.add(low)).add(high))
+  const { report } = build({adaptive:true},true,scan)
+  assert.equal(report.contour.min,0.2)
+  assert.ok(report.dieRiskRise>0.35 && report.dieRiskRise<report.contour.originalRise)
+  assert.match(report.dieWarning,/邻牙/)
+})
+
+test('局部避让保持非凸边缘，真实变宽沟槽跟随收窄后的外沿', t => {
+  const { build, own, base } = fixture(t)
+  const tooth = own(own(lib.Manifold.cube([1.5,0.8,2])).translate([19.47,9.3,11.8]))
+  const scan = own(base.add(tooth))
+  const concave = [11,8,12, 19,8,12, 19,11,12, 15,11,12, 15,14,12, 11,14,12]
+  const opts = {margin:concave,adaptive:true,variableGroove:true,groove}
+  const {die,report} = build(opts,true,scan)
+  assert.ok(report.contour.adjusted && report.contour.min<groove.width)
+  assert.ok(report.grooveWidths.min<report.contour.min-0.1)
+  assert.ok(Math.abs(report.grooveWidths.max-groove.width)<0.002)
+  assert.equal(report.grooveAudit.residual,0)
+  assert.equal(report.grooveAudit.roof,0)
+  const hits = (x,y) => die.rayCast([x,y,13],[x,y,0]).map(hit=>hit.position[2])
+  assert.deepEqual(hits(17,12.2),[])
+  assert.equal(hits(18.9,9.7)[0],12)
+  assert.equal(hits(19.1,9.7)[0],11.5)
+  assert.equal(hits(19.36,9.7)[0],12)
+})

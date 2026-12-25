@@ -1,5 +1,6 @@
 import type { Manifold, ManifoldToplevel, Vec3 } from 'manifold-3d'
-import type { Finish, XY } from './types'
+import type { Finish, Report, XY } from './types'
+import { variableGroove } from './variableGroove.ts'
 
 type Groove = NonNullable<Finish['groove']>
 type Profile = {
@@ -102,17 +103,18 @@ export function heightAt(rim: Vec3[], [x,y]: XY) {
 // their vertical separation is constant. The inner wall follows every sample
 // of the original 3D margin and leaves the entire projected interior intact.
 export function grooveCutter(lib: ManifoldToplevel, own: (part: Manifold) => Manifold,
-  profile: Profile, {width, gingival, top}: Groove, refine = false): Manifold {
+  profile: Profile, {width, gingival, top}: Groove, refine = false, contour?: XY[], report?: Report): Manifold {
   if (!(width >= 0.01 && width <= 5 && gingival >= 0 && gingival <= 5 &&
         top >= 0 && top <= 5 && gingival+top > 0))
     throw Error('代型开沟宽度须为 0.01–5 mm，向龈端和向颌面距离须为 0–5 mm，且不能同时为零')
   const inner = profile.rim.slice().reverse()
-  function offsetRing(width: number, exact: boolean) {
+  const adaptive = contour && variableGroove(lib,profile.rim,contour,width,gingival,report?.dieTaper ?? 0)
+  function offsetRing(width: number, exact: boolean, fraction: number) {
     // Even a perfectly straight XY span can hide a narrow peak in Z.
     // Project the original breakpoints onto their offset span, then refine
     // between them. Quantise only the corners so inserted samples stay on
     // one line until the cap triangulation is fixed.
-    const path = profile.offset(width,exact)
+    const path = adaptive?.ring?.(fraction) ?? profile.offset(width,exact)
     const outer: Vec3[] = path.map(([x,y]) => [Math.fround(x),Math.fround(y),heightAt(profile.rim,[x,y])])
     const points: Vec3[] = []
     function sample(a: Vec3, b: Vec3) {
@@ -131,7 +133,7 @@ export function grooveCutter(lib: ManifoldToplevel, own: (part: Manifold) => Man
         const s = ((px-x)*dx+(py-y)*dy)/length
         if (s <= 0.001 || s >= length-0.001) continue
         const d = ((py-y)*dx-(px-x)*dy)/length
-        if (Math.abs(d-width) <= 0.002) probe(s/length)
+        if (Math.abs(d-width) <= 0.002 || (adaptive?.ring && d>0 && d<width)) probe(s/length)
       }
       for (let k=1; k<count; k++) probe(k/count)
       if (split) {
@@ -146,8 +148,27 @@ export function grooveCutter(lib: ManifoldToplevel, own: (part: Manifold) => Man
   // the full groove can bridge two crests and cut past an intervening trough.
   // Interior rings share indices on both sides. Do not simplify those seams.
   const rings: Vec3[][] = []
-  const bands = (profile.maxZ === profile.minZ ? 1 : Math.ceil(width/0.125)) + Number(refine)
-  for (let i=bands; i>0; i--) rings.push(offsetRing(width*i/bands,i!==bands))
+  // Narrow, warped strips need shorter spans across the groove to keep
+  // the lateral slope from shifting the interpolated floor at the seam.
+  const span = adaptive?.ring ? 0.08 : 0.125
+  const bands = (profile.maxZ === profile.minZ ? 1 : Math.ceil(width/span)) + Number(refine)
+  for (let i=bands; i>0; i--) rings.push(offsetRing(width*i/bands,i!==bands,i/bands))
+  if (adaptive) {
+    const measure = () => adaptive.measure(rings[0].map(([x,y])=>[Math.fround(x),Math.fround(y)]))
+    let widths = measure()
+    if (!adaptive.ring && widths.max > width) {
+      // A nominal fixed offset can exceed the requested cap after polygon
+      // simplification. Reconstruct only its outer ring, without simplifying
+      // and budgeting for the final binary32 coordinates. Re-measure it.
+      const scale = profile.rim.reduce((m,[x,y]) => Math.max(m,Math.abs(x),Math.abs(y)),1)
+      const inset = (scale+width)*2**-22
+      if (width-inset <= width*(bands-1)/bands) throw Error('坐标精度不足以构建指定沟宽')
+      rings[0] = offsetRing(width-inset,true,1)
+      widths = measure()
+    }
+    if (widths.max>width) throw Error('沟宽实测超过处方上限，请复核边缘线与模型单位')
+    if (report) report.grooveWidths = widths
+  }
   const points = rings.flat()
   const count = points.length
   points.push(...inner)

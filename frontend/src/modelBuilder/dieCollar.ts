@@ -52,11 +52,17 @@ function collarSurvey(arch: Manifold, rim: Vec3[], limit: XY[]) {
     }
   }
   let serial = 0
-  return (paths: XY[][]) => {
-    let peak = peaks.find(({point:[x,y]}) => inside(paths[paths.length-1],x,y))
+  return (paths: XY[][], avoid?: XY[]) => {
+    const wall = paths[paths.length-1]
+    let peak = peaks.find(({point:[x,y]}) => inside(wall,x,y))
+    if (avoid) for (const {point:[x,y],rise} of peaks) {
+      if (rise<=warning) break
+      if (inside(wall,x,y)) avoid.push([x,y])
+    }
     function sample(x: number, y: number, z: number) {
-      if (z-low <= (peak?.rise ?? 0)) return
+      if (z-low <= (avoid ? 0 : (peak?.rise ?? 0))) return
       const rise = z-heightAt(rim,[x,y])
+      if (avoid && rise>warning) avoid.push([x,y])
       if (rise > (peak?.rise ?? 0)) peak = {rise,point:[x,y,z]}
     }
     for (const path of paths) path.forEach(([x,y],k) => {
@@ -92,18 +98,41 @@ function collarSurvey(arch: Manifold, rim: Vec3[], limit: XY[]) {
   }
 }
 
-// Suggestions are explicit opt-in. Prefer the largest lower setting with no
-// warning; if none qualifies, show the measured residual at the best setting.
-// The full CSG, topology and extraction checks rerun when the user applies it.
+type Adapt = (avoid: XY[]) => {paths: XY[][]; min:number; max:number}
+
+// Fixed mode keeps the original and only suggests a trial. Adaptive mode
+// remeasures the actual contour and its matching socket before cutting.
 export function checkCollar(arch: Manifold, rim: Vec3[], current: XY[][], offset: number,
-  contours: (offset: number) => XY[][], report: Report) {
+  contours: (offset: number) => XY[][], report: Report, adapt?: Adapt) {
   const measure = collarSurvey(arch,rim,current[current.length-1])
-  const peak = measure(current)
+  const avoid: XY[] = []
+  let peak = measure(current,adapt ? avoid : undefined)
+  const originalRise = peak?.rise ?? 0
+  let paths = current
+  if (adapt) report.contour = {min:offset,max:offset,originalRise,adjusted:false,path:current[0]}
+  if (adapt && originalRise>warning && offset>0.2) {
+    // Probe intermediate contours to catch a broad sloping face that has
+    // no scan vertices in the collar, even on a sparse triangulation.
+    for (let step=4; step/20<offset; step+=2) measure(contours(step/20),avoid)
+    // A broad sloping triangle may still cross the swept wall between
+    // probes. Feed the newly measured intersections back once, keeping the
+    // better contour. Avoid iterating against the 0.20 mm lower limit.
+    for (let k=0; k<2; k++) {
+      const trial = adapt(avoid)
+      const next = measure(trial.paths,k===0 ? avoid : undefined)
+      if ((next?.rise ?? 0) >= (peak?.rise ?? 0)) break
+      peak = next
+      paths = trial.paths
+      report.contour = {min:trial.min,max:trial.max,originalRise,adjusted:true,path:paths[0]}
+      if (!peak || peak.rise<=warning || trial.min<=0.2) break
+    }
+  }
   report.dieRiskRise = peak?.rise ?? 0
-  if (!peak || peak.rise <= warning) return
+  if (!peak || peak.rise <= warning) return paths
   report.dieRiskPoint = peak.point
   report.dieWarning = '分区内或切口处高出局部边缘线 ' + peak.rise.toFixed(2) + ' mm（打印坐标 XYZ ' +
     peak.point.map(v => v.toFixed(2)).join(', ') + ' mm），请复核是否切到邻牙，必要时试用较小外扩或调整方向'
+  if (adapt) return paths
   let best = peak.rise
   for (let step=Math.ceil(offset*20)-1; step>=4; step--) {
     const trial = step/20
@@ -122,4 +151,5 @@ export function checkCollar(arch: Manifold, rim: Vec3[], current: XY[][], offset
       if (rise <= warning) break
     }
   }
+  return paths
 }
