@@ -26,10 +26,10 @@ import {
   type TransformMode,
 } from './lib/transform';
 import Viewport from './components/Viewport';
-import { ModelDownloads, ModelLayers, useCaseModels } from './modelBuilder/CaseModels';
-import { centerOfMargin, dieKey, names, printKey } from './modelBuilder/casePlan';
-import type { Arch } from './modelBuilder/types';
-import { preparationSync } from './modelBuilder/preparationSync';
+import {
+  ModelDownloads, ModelLayers, useCaseModels, centerOfMargin, dieKey, names, printKey,
+  preparationSync, loadModelBuilder, type Arch,
+} from './features/model-builder';
 import JawSimulator from './components/JawSimulator';
 import Requirements from './components/Requirements';
 import { Icon } from './components/Icon';
@@ -223,7 +223,7 @@ type SculptQueueItem =
     }
   | { kind: 'end' };
 
-const PrintWorkspace = lazy(() => import('./modelBuilder/ModelBuilder'));
+const PrintWorkspace = lazy(loadModelBuilder);
 
 export default function App() {
   const [printing, setPrinting] = useState(

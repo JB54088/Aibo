@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {readFileSync} from 'node:fs';
-import init,{open_mesh,make_crown_editor} from '../src/wasm/aier_core.js';
+import init,{open_mesh,make_crown_editor} from '../generated/wasm/aier_core.js';
 import {liveOverlay} from '../src/lib/liveContacts.ts';
 import {contactOverlay,reviewCrown,reviewTicket} from '../src/lib/crownReview.ts';
 import {occlusionMap} from '../src/lib/occlusion.ts';
@@ -11,7 +11,7 @@ const input=(...values)=>({values:Float32Array.from(values),sampled:values.lengt
 const points=new Float32Array(12);
 
 test('WASM incremental map agrees with full Z-ray detection through a brush stroke and undo',async()=>{
-  await init({module_or_path:readFileSync(new URL('../src/wasm/aier_core_bg.wasm',import.meta.url))});
+  await init({module_or_path:readFileSync(new URL('../generated/wasm/aier_core_bg.wasm',import.meta.url))});
   const obj=vertices=>open_mesh(new TextEncoder().encode(
     vertices.map(v=>'v '+v.join(' ')).join('\n')+'\nf 1 2 3\n'),'obj');
   const scan=obj([[-2,-2,0],[2,-2,0],[0,2,0]]);

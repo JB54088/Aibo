@@ -26,7 +26,7 @@ import init, {
   type LiveContactMap,
   type AxisUndercutResult,
   type HeatmapResult,
-} from '../wasm/aier_core.js';
+} from '../../generated/wasm/aier_core.js';
 
 /// `open_stl` 返回给主线程的数据（typed array 通过 transfer 零拷贝传递）。
 export interface OpenStlResult {

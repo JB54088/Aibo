@@ -3,12 +3,12 @@
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { BufferAttribute, BufferGeometry, Group, Mesh, PerspectiveCamera, Vector2, Vector3 } from 'three';
-import init, { demo_jaw, make_margin_tracer, open_mesh } from '../src/wasm/aier_core.js';
+import init, { demo_jaw, make_margin_tracer, open_mesh } from '../generated/wasm/aier_core.js';
 import { DentalCameraControls } from '../src/viewer/DentalCameraControls.ts';
 import { MarginProbe } from '../src/viewer/MarginProbe.ts';
 import { marginHandles, MarginStroke, moveMarginAt, rememberMargin, restoreMargin } from '../src/lib/margin.ts';
 
-await init({module_or_path:readFileSync(new URL('../src/wasm/aier_core_bg.wasm',import.meta.url))});
+await init({module_or_path:readFileSync(new URL('../generated/wasm/aier_core_bg.wasm',import.meta.url))});
 const width = 1910, height = 830;
 let chart, marker;
 const context = {

@@ -15,7 +15,8 @@ Aibo 是一个在浏览器中运行的单冠设计与牙科打印模型工作台
 | [frontend/](frontend/) | React、TypeScript、Three.js 界面和 Web Worker | [App.tsx](frontend/src/App.tsx) · [算法客户端](frontend/src/services/coreClient.ts) |
 | [backend/](backend/) · [core/](backend/core/) | Rust 几何算法、WASM 接口、原生测试和示例生成器 | [lib.rs](backend/core/src/lib.rs) · [api.rs](backend/core/src/api.rs) |
 | [backend/vendor/dentcraft/](backend/vendor/dentcraft/) | 随仓库提供的六个 DentCraft 算法库 | [上游版本与许可](backend/vendor/dentcraft/README.md) |
-| [backend/server/](backend/server/) | 预留给后续服务端 API | [当前状态](backend/server/README.md) |
+| [牙模功能](frontend/src/features/model-builder/) | 牙模与代型的组件、任务调度、几何运算和 Worker | [index.ts](frontend/src/features/model-builder/index.ts) |
+| [tests/](tests/) | 跨层集成、浏览器验收和历史脚本 | [测试说明](tests/README.md) |
 
 当前版本在浏览器的 Web Worker 内运行 Rust 编译生成的 WASM，无需单独启动 API 服务。开发服务器默认使用 5174 端口。生产构建可以静态部署。
 
@@ -28,8 +29,7 @@ git clone https://github.com/JB54088/Aibo.git
 cd Aibo
 rustup target add wasm32-unknown-unknown
 cargo install wasm-pack --version 0.15.2 --locked
-npm ci --prefix frontend
-npm run build:core
+npm run setup
 npm run dev
 ```
 
@@ -41,21 +41,25 @@ npm run dev
 
 | 命令 | 用途 |
 | --- | --- |
-| `npm run build:core` | 首次使用或修改 Rust 后，生成 `frontend/src/wasm/` |
+| `npm run setup` | 首次安装前端依赖并生成 WASM |
+| `npm run build:core` | 修改 Rust 后或从旧目录结构更新时，生成 `frontend/generated/wasm/` |
 | `npm run dev` | 启动前端开发服务 |
 | `npm run build` | 检查 TypeScript 并生成 `frontend/dist/` |
+| `npm run build:all` | 顺序构建 Rust WASM 与前端 |
 | `npm run preview -- --host 127.0.0.1` | 在本机预览生产构建，默认端口为 4174 |
 | `npm run test:core` | 运行 Aibo 计算核心的 Rust 原生测试 |
 | `npm run test:builder` | 使用已构建的打印模型 Worker 验证实心、空心、蜂窝、范围、代型和 STL |
 | `npm run test:vendor` | 单独运行六个 DentCraft 算法库的测试 |
 | `npm test` | 使用已生成的 WASM 构建前端，运行前端测试和工作台集成验证 |
+| `npm run test:frontend` · `npm run test:integration` | 构建后分别运行前端测试和跨层集成测试 |
+| `npm run test:e2e` | 使用本机浏览器验证牙冠与牙模联合设计，见[环境准备](tests/README.md) |
 
 Windows 完成首次依赖安装与 WASM 构建后，也可以双击 [启动牙科工作台.cmd](启动牙科工作台.cmd) 预览。脚本会复用已有的生产构建，修改源码后请先重新构建。部署时请保留完整的 `frontend/dist/`，其中 `licenses/dentcraft/` 包含上游许可与声明。
 
 ## 文档和数据
 
 - [工作台操作与参数](docs/设计需求与工作台.md) · [动态咬合](docs/动态咬合.md) · [架构与调用关系](docs/architecture.md)
-- [模拟样本及生成方式](fixtures/README.md) · [构建和验证脚本](scripts/) · [旧版工作台验收记录](docs/旧版工作台与验收.md)
+- [模拟样本及生成方式](fixtures/README.md) · [构建脚本](scripts/) · [测试说明](tests/README.md) · [旧版工作台验收记录](docs/旧版工作台与验收.md)
 - [提交与分支约定](CONTRIBUTING.md)
 
 仓库样本由程序生成，仅用于演示和测试。请将真实病例保存在项目外或本地 `scratch/` 中。不要将病例、含身份信息的截图或设计单提交到公开仓库。

@@ -2,7 +2,7 @@
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import * as T from 'three';
-import init, { open_mesh } from '../src/wasm/aier_core.js';
+import init, { open_mesh } from '../generated/wasm/aier_core.js';
 import { cachedSurface, getSurface, prepareSurface } from '../src/lib/marginSection.ts';
 import { SurfacePicker } from '../src/viewer/SurfacePicker.ts';
 
@@ -148,7 +148,7 @@ surface.geometry = surface.geometry.toNonIndexed();
 compare(surface);
 
 // Compare populated production buffers with Three.js on the repository crown fixture.
-await init({module_or_path:readFileSync(new URL('../src/wasm/aier_core_bg.wasm',import.meta.url))});
+await init({module_or_path:readFileSync(new URL('../generated/wasm/aier_core_bg.wasm',import.meta.url))});
 const part = open_mesh(readFileSync(new URL('../../fixtures/crown-16.ply',import.meta.url)), 'ply');
 const geo = new T.BufferGeometry();
 geo.setAttribute('position',new T.BufferAttribute(part.positions(),3));

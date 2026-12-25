@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import { seatingPath } from '../src/modelBuilder/seatingPath.ts'
+import { seatingPath } from '../src/features/model-builder/geometry/seatingPath.ts'
 
 function box(lo, hi) {
   const positions = []

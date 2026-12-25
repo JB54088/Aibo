@@ -1,0 +1,59 @@
+import { useMemo } from 'react'
+import type { PrintLayer } from '../../../viewer/PrintAssembly'
+import type { Plan } from '../../../lib/prescription'
+import type { Arch } from '../types'
+import type { PreparationDelta } from '../preparationSync'
+import { fitSummary, type Surface } from '../geometry/crownFit'
+import { useCrownFit } from './useCrownFit'
+import { dieKey, matchArches, names, printKey, printOptions } from '../casePlan'
+import { useBuilder, type Job } from './useBuilder'
+
+export function useCaseModels(files: File[], sources: { bounds: number[] }[], tooth: number,
+  plan: Plan, sample: boolean, target: number[] | undefined, margin: Float32Array | null,
+  prep: PreparationDelta | string | undefined, crown: Surface | null, inspectFit: boolean, axis: number[] | null) {
+  const arch: Arch = tooth < 30 ? 'upper' : 'lower'
+  const { range, base, die, model, wall, groove, width, gingival, top } = plan
+  const [x,y,z] = target ?? []
+  const { inputs, jobs, issue } = useMemo(() => {
+    const jobs: Partial<Record<Arch, Job>> = {}
+    const bounds = sources.map(s => s.bounds)
+    const inputs = matchArches(bounds, arch)
+    if (!target || !files.length || files.length !== sources.length) return { inputs: [], jobs }
+    if (!inputs.length) return { inputs, jobs, issue: '无法区分上下颌，请使用一份同颌扫描或两份已配准的上下颌扫描。' }
+    const source = inputs.find(a => a.arch === arch)!.index
+    if (typeof prep === 'string' || (prep && prep.source !== source)) {
+      return { inputs:[], jobs, issue:typeof prep === 'string' ? prep : '修整网格不属于预备颌，请复核目标牙位与上下颌配准。' }
+    }
+    const b = bounds[source]
+    const mid = [0,1,2].map(i => (b[i]+b[3+i])/2)
+    for (const { arch: side, index } of inputs) {
+      jobs[side] = { file: files[index], sample, tooth, preparation:side === arch ? prep : undefined,
+        initial: printOptions({ range, base, die, model, wall, groove, width, gingival, top },
+          side === arch, [x,y,z], mid, margin) }
+    }
+    return { inputs, jobs }
+  }, [files, sources, arch, tooth, sample, range, base, die, model, wall, x, y, z,
+    margin, groove, width, gingival, top, prep])
+  const upper = useBuilder('upper', files, jobs.upper)
+  const lower = useBuilder('lower', files, jobs.lower)
+  const byArch = { upper, lower }
+  const fit = useCrownFit(crown,byArch[arch].valid,inspectFit,axis)
+  const parts = inputs.map(i => ({ ...i, job: byArch[i.arch] }))
+  const layers = useMemo(() => {
+    const list: PrintLayer[] = []
+    for (const { arch: side, job: { valid } } of parts) {
+      if (!valid) continue
+      const { geometry, die, report: { toScan } } = valid
+      list.push({ key: printKey(side), geometry, toScan })
+      if (die) list.push({ key: dieKey(side), geometry: die, toScan })
+    }
+    return list
+  }, [inputs, upper.valid, lower.valid])
+  const ticket = parts.map(({arch: side,job}) => ({
+    牙颌: names[side], 状态: job.error || job.valid?.report.dieError || (job.valid ? '牙模已生成' : '计算中'),
+    几何核查: job.valid?.report, 构建参数: job.valid?.settings,
+    当前牙冠装配: side === arch ? fitSummary(fit) : undefined,
+  }))
+  return { parts, layers, ticket, issue, arch, plan, sample, fit }
+}
+export type CaseModels = ReturnType<typeof useCaseModels>

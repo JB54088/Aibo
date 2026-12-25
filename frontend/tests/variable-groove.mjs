@@ -1,8 +1,8 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import Module from 'manifold-3d'
-import { dieProfile, grooveCutter } from '../src/modelBuilder/dieProfile.ts'
-import { auditGroove } from '../src/modelBuilder/grooveAudit.ts'
+import { dieProfile, grooveCutter } from '../src/features/model-builder/geometry/dieProfile.ts'
+import { auditGroove } from '../src/features/model-builder/geometry/grooveAudit.ts'
 
 const lib = await Module()
 lib.setup()
