@@ -1,7 +1,9 @@
-import type { Manifold, ManifoldToplevel, Vec3 } from 'manifold-3d'
+import type { Manifold, ManifoldToplevel } from 'manifold-3d'
 import type { Finish, Geometry, Report, XY } from './types'
-import { dieProfile, grooveCutter, heightAt } from './dieProfile.ts'
+import { dieProfile, grooveCutter } from './dieProfile.ts'
+import { checkCollar } from './dieCollar.ts'
 import { marginDeviation } from './dieRegistration.ts'
+import { auditGroove } from './grooveAudit.ts'
 
 type Own = (part: Manifold) => Manifold
 const facets = 64
@@ -41,34 +43,6 @@ function drafted(lib: ManifoldToplevel, own: Own, path: XY[], bottom: number, kn
   return own(M.difference(cuts))
 }
 
-// Sample the cut boundary, including long straight spans. A high surface
-// there can be gingiva or a neighbouring tooth. Height alone cannot label
-// tissue, so report its location without silently moving the user's cut.
-function checkBoundary(outer: Manifold, rim: Vec3[], path: XY[], top: number, report: Report) {
-  const last = report.dieRiskPoint
-  let rise = last ? last[2]-heightAt(rim,[last[0],last[1]]) : 0.35
-  let site: Vec3 | undefined
-  path.forEach(([x,y],i) => {
-    const [u,v] = path[(i+1)%path.length]
-    const n = Math.ceil(Math.hypot(u-x,v-y)/0.1)
-    for (let j=0; j<n; j++) {
-      const a = x+(u-x)*j/n, b = y+(v-y)*j/n
-      const z = heightAt(rim,[a,b])
-      for (const {position} of outer.rayCast([a,b,-1],[a,b,top])) {
-        if (position[2]-z > rise) {
-          rise = position[2]-z
-          site = position
-        }
-      }
-    }
-  })
-  if (site) {
-    report.dieRiskPoint = site
-    report.dieWarning = '分区边界高出局部边缘线 ' + rise.toFixed(2) + ' mm（打印坐标 XYZ ' +
-      site.map(v => v.toFixed(2)).join(', ') + ' mm），请复核是否切到邻牙，必要时减小外扩或调整方向'
-  }
-}
-
 function attached(part: Manifold) {
   if (part.status() !== 'NoError' || part.isEmpty() || !(part.volume() > 0))
     throw Error('代型布尔结果为空或不完整，请检查边缘线、打印范围与参数')
@@ -77,7 +51,7 @@ function attached(part: Manifold) {
 // The die and the socket share one footprint, seat, and vertical axis.
 // No margin in the source case means an explicit manual chamfered section.
 export function separate(lib: ManifoldToplevel, own: Own, outer: Manifold, s: Finish,
-  height: number, report: Report, source: Geometry, copy = false) {
+  height: number, report: Report, source: Geometry, copy = false, refine = false) {
   const M = lib.Manifold
   const { width, depth, angle, clearance: c, offset = 0.8, taper = 3 } = s
   const profile = s.margin ? dieProfile(lib,s.margin) : undefined
@@ -104,30 +78,31 @@ export function separate(lib: ManifoldToplevel, own: Own, outer: Manifold, s: Fi
   const transform = (section: XY[], z: number, h: number) =>
     own(own(own(M.extrude(section,h)).rotate([0,0,angle])).translate([x,y,z]))
   const a = width/2, b = depth/2, d = 0.8
-  // Quantise the shared generated collar once, before drafting and offsetting
-  // its socket. Separate rounding of the two tools can invert tiny triangles
-  // where long cut walls meet the scan. Never round the margin itself.
-  const path: XY[] = profile ? profile.offset(offset).map(([x,y]) => [Math.fround(x),Math.fround(y)]) :
-    [[-a+d,-b],[a-d,-b],[a,-b+d],[a,b-d],[a-d,b],[-a+d,b],[-a,b-d],[-a,-b+d]]
   const knee = profile?.minZ ?? bottom
   const slope = profile ? Math.tan(taper*Math.PI/180) : 0
   if (profile && (knee <= Math.max(0,bottom) || profile.maxZ >= top))
     throw Error('代型边缘线未对齐牙模，请检查配准或模型方向')
-  function body(extra: number) {
-    if (!profile) return transform(expanded(lib,path,extra),bottom,top-bottom)
-    // Keep at least the requested normal clearance. Bound the polygonal
-    // cone approximation by its sagitta, and use the exact same draft.
-    const gap = extra && (extra*Math.hypot(1,slope)+(knee-bottom)*slope*(1-Math.cos(Math.PI/facets)))
-    const section = expanded(lib,path,gap)
-    checkBoundary(outer,profile.rim,section,top,report)
-    return drafted(lib,own,section,bottom,knee,top,slope)
+  // Keep the requested normal clearance. Bound the polygonal cone by
+  // its sagitta, and use the exact same draft on both tools.
+  const gap = c*Math.hypot(1,slope)+(knee-bottom)*slope*(1-Math.cos(Math.PI/facets))
+  function contours(distance: number): XY[][] {
+    // Quantise the shared generated collar once, before drafting and offsetting
+    // its socket. Separate rounding of the two tools can invert tiny triangles
+    // where long cut walls meet the scan. Never round the margin itself.
+    const path: XY[] = profile ? profile.offset(distance).map(([x,y]) => [Math.fround(x),Math.fround(y)]) :
+      [[-a+d,-b],[a-d,-b],[a,-b+d],[a,b-d],[a-d,b],[-a+d,b],[-a,b-d],[-a,-b+d]]
+    return copy ? [path] : [path, expanded(lib,path,gap)]
   }
-  let die = own(outer.intersect(body(0)))
+  const paths = contours(offset)
+  if (profile) checkCollar(outer,profile.rim,paths,offset,contours,report)
+  const body = (path: XY[]) => profile ? drafted(lib,own,path,bottom,knee,top,slope) :
+    transform(path,bottom,top-bottom)
+  let die = own(outer.intersect(body(paths[0])))
   attached(die)
   if (profile && die.decompose().map(own).length !== 1)
     throw Error('代型分区包含独立碎片或邻牙，请减小外扩或调整方向')
   if (profile && s.groove) {
-    const cutter = grooveCutter(lib,own,profile,s.groove)
+    const cutter = grooveCutter(lib,own,profile,s.groove,refine)
     const relieved = own(die.subtract(cutter))
     attached(relieved)
     if (relieved.decompose().map(own).length !== 1)
@@ -135,6 +110,9 @@ export function separate(lib: ManifoldToplevel, own: Own, outer: Manifold, s: Fi
     const removed = die.volume()-relieved.volume()
     if (!(removed > 1e-6)) throw Error('开沟未切到代型，请复核边缘线、模型方向和开沟距离')
     report.grooveVolume = removed
+    report.grooveAudit = auditGroove(die, relieved, cutter, profile.rim, s.groove)
+    if (report.grooveAudit.residual)
+      throw Error('开沟后刀具范围内仍有残留材料，请复核沟槽尺寸和边缘线')
     die = relieved
   }
   report.dieMethod = profile ? 'margin' : 'manual'
@@ -157,7 +135,7 @@ export function separate(lib: ManifoldToplevel, own: Own, outer: Manifold, s: Fi
   if (own(own(socket.trimByPlane([0,0,1],seat)).subtract(die)).volume() > 1e-6)
     throw Error('代型座面不足以容纳定位孔，请减小锥度或增加外扩')
   die = own(die.add(peg))
-  const housing = own(body(c).add(socket))
+  const housing = own(body(paths[1]).add(socket))
   const [cutout,model] = outer.split(housing).map(own)
   if (profile && cutout.decompose().map(own).length !== 1)
     throw Error('配合孔分区包含独立碎片或邻牙，请减小外扩或调整方向')

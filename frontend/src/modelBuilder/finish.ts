@@ -163,22 +163,37 @@ export async function finish(builder: ModelBuilder, source: Geometry, s: Finish,
     requireSolid(arch)
     const outer = s.planes?.length ? cutRange(lib,own,arch,s) : arch
     requireSolid(outer)
-    let model: Manifold, die: Manifold | undefined
+    // A very thin CSG triangle can fold when rounded to STL precision. Only
+    // retry a rejected insert, with a finer tool at identical dimensions.
+    // Always start from uncut stock and recheck the complete new result.
+    function partition(copy: boolean, refine = false): { model: Manifold; insert: ReturnType<typeof check> } {
+      const trial = { ...report }
+      const { model, die } = separate(lib,own,outer,s,height,trial,source,copy,refine)
+      let insert: ReturnType<typeof check>
+      try {
+        insert = check(die,source,false)
+      } catch (e) {
+        if (!refine && s.margin && s.groove && String(e).startsWith('网格自交，'))
+          return partition(copy,true)
+        throw e
+      }
+      if (refine) trial.grooveRefined = true
+      Object.assign(report,trial)
+      return { model, insert }
+    }
+    let model: Manifold, insert: ReturnType<typeof check> | undefined
     switch (s.mode) {
       case 'solid': model = outer; break
       case 'hollow': model = hollow(lib,own,outer,builder.cavity_field(),s,report); break
       case 'honeycomb': model = honeycomb(lib,own,outer,s.wall,report); break
-      case 'die': ({ model, die } = separate(lib,own,outer,s,height,report,source)); break
+      case 'die': ({ model, insert } = partition(false)); break
       default: throw Error('无效的打印模型结构')
     }
     const base = check(model,source,true)
-    let insert = die && check(die,source,false)
     if (insert) Object.assign(report, auditDie(base.geometry,insert.geometry,height-0.75,s.clearance))
-    if (s.extra && !die) {
+    if (s.extra && !insert) {
       try {
-        const extra = { ...report }
-        insert = check(separate(lib,own,outer,s,height,extra,source,true).die,source,false)
-        Object.assign(report,extra)
+        insert = partition(true).insert
       } catch (e) {
         if (e instanceof WebAssembly.RuntimeError) throw e
         report.dieError = String(e)

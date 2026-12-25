@@ -3,6 +3,7 @@ import * as T from 'three'
 import { DentalCameraControls } from '../viewer/DentalCameraControls'
 import { standardDirections, standardDistance } from '../viewer/standardView'
 import type { Geometry, XY } from './types'
+import type { Overlap } from './crownFit'
 
 function sceneFor(canvas: HTMLCanvasElement, select: (i: number) => void, locate: () => ((p: XY) => void) | undefined) {
   const renderer = new T.WebGLRenderer({ canvas, antialias: true, alpha: true })
@@ -29,7 +30,18 @@ function sceneFor(canvas: HTMLCanvasElement, select: (i: number) => void, locate
   const dots = new T.InstancedMesh(new T.SphereGeometry(0.55, 16, 10), new T.MeshBasicMaterial(), 16)
   const marker = new T.Mesh(new T.SphereGeometry(0.18, 20, 12), new T.MeshBasicMaterial({ color:0xee5109 }))
   marker.visible = false
-  scene.add(model, line, dots, marker)
+  const obstruction = new T.Mesh(new T.SphereGeometry(0.13,16,12),
+    new T.MeshBasicMaterial({ color:0x7d37ca }))
+  obstruction.visible = false
+  // The actual boolean intersection is inside both solids. Show it as
+  // an X-ray overlay, separate from the printable mesh and all picking.
+  const collision = new T.Mesh(new T.BufferGeometry(),new T.MeshBasicMaterial({
+    color:0xe83146, side:T.DoubleSide, depthTest:false, depthWrite:false,
+    transparent:true, opacity:0.72,
+  }))
+  collision.renderOrder = 2
+  collision.visible = false
+  scene.add(model, line, dots, marker, obstruction, collision)
   let current: Geometry | undefined
   let fitted = false
   let sized = false
@@ -107,8 +119,20 @@ function sceneFor(canvas: HTMLCanvasElement, select: (i: number) => void, locate
       if (dots.instanceColor) dots.instanceColor.needsUpdate = true
       draw()
     },
-    focusBoundary() {
-      if (marker.visible) controls.transitionTo(new T.Vector3(0,0,1), 18, marker.position.clone())
+    details(roof?: [number,number,number], overlap?: Overlap) {
+      obstruction.visible = !!roof
+      if (roof) obstruction.position.fromArray(roof)
+      collision.visible = !!overlap?.mesh
+      collision.geometry.dispose()
+      collision.geometry = new T.BufferGeometry()
+      if (overlap?.mesh) {
+        collision.geometry.setAttribute('position',new T.BufferAttribute(overlap.mesh.positions,3))
+        collision.geometry.setIndex(new T.BufferAttribute(overlap.mesh.indices,1))
+      }
+      draw()
+    },
+    locatePoint(point: [number,number,number]) {
+      controls.transitionTo(new T.Vector3(0,0,1),18,new T.Vector3(...point))
     },
     view(index: number) {
       const box = model.geometry.boundingBox!
@@ -120,14 +144,16 @@ function sceneFor(canvas: HTMLCanvasElement, select: (i: number) => void, locate
       controls.dispose()
       grid.dispose()
       dots.dispose()
-      for (const o of [model, line, dots, marker]) o.geometry.dispose()
-      for (const m of [...materials, line.material, dots.material, marker.material]) m.dispose()
+      for (const o of [model, line, dots, marker, obstruction, collision]) o.geometry.dispose()
+      for (const m of [...materials, line.material, dots.material, marker.material, obstruction.material, collision.material]) m.dispose()
       renderer.dispose()
     },
   }
 }
 
-export default function Preview({ geometry, scanFaces, active, select, boundary, place, risk }: {
+export default function Preview({ geometry, scanFaces, active, select, boundary, place, risk, roof, overlap }: {
+  roof?: [number,number,number]
+  overlap?: Overlap
   risk?: [number,number,number]
   place?: (p: XY) => void
   geometry: Geometry; scanFaces: number; active: number; select: (i: number) => void; boundary: boolean
@@ -144,9 +170,14 @@ export default function Preview({ geometry, scanFaces, active, select, boundary,
   useEffect(() => {
     scene.current?.update(geometry, scanFaces, active, boundary, risk)
   }, [geometry, scanFaces, active, boundary, select, risk])
+  useEffect(() => { scene.current?.details(roof,overlap) },[roof,overlap,select])
   return <>
     <canvas ref={ref} aria-label="打印模型三维预览" />
-    {risk && <button className="mb-risk" onClick={() => scene.current?.focusBoundary()}>定位切口高点</button>}
+    <div className="mb-points">
+      {risk && <button className="mb-risk" onClick={() => scene.current?.locatePoint(risk)}>定位切口高点</button>}
+      {roof && <button className="mb-risk mb-roof" onClick={() => scene.current?.locatePoint(roof)}>定位沟顶遮挡</button>}
+      {overlap?.point && <button className="mb-risk mb-overlap" onClick={() => scene.current?.locatePoint(overlap.point!)}>定位牙冠重叠</button>}
+    </div>
     <div className="mb-views">{['正视', '后视', '顶视', '底视', '左视', '右视'].map((name, i) =>
       <button key={name} onClick={() => scene.current?.view(i)}>{name}</button>)}</div>
   </>

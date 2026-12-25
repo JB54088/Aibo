@@ -340,7 +340,7 @@ fn sniff_format(bytes: &[u8]) -> &'static str {
 ///
 /// STL 由解析器按位焊接重合顶点；PLY / OBJ 由文件自身共享顶点索引，但常见导出器会
 /// 在接缝处复制顶点，这里再按 1e-6 mm 焊接一次，保证连通分片、曲率与邻接关系正确。
-fn parse_mesh(bytes: &[u8], format: &str) -> Result<TriMesh, JsValue> {
+pub(crate) fn parse_mesh(bytes: &[u8], format: &str) -> Result<TriMesh, JsValue> {
     if bytes.is_empty() {
         return Err(JsValue::from_str("文件为空，无法解析"));
     }

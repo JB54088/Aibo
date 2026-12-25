@@ -7,7 +7,7 @@ type Profile = {
   center: XY
   minZ: number
   maxZ: number
-  offset: (distance: number) => XY[]
+  offset: (distance: number, exact?: boolean) => XY[]
 }
 
 const project = ([x,y]: Vec3): XY => [x,y]
@@ -63,20 +63,20 @@ export function dieProfile(lib: ManifoldToplevel, margin: number[]): Profile {
   if (area2 < 0) rim.reverse()
   const center: XY = [cx/(3*area2),cy/(3*area2)]
   const polygon = rim.map(project)
-  function offset(distance: number): XY[] {
+  function offset(distance: number, exact=false): XY[] {
     if (!Number.isFinite(distance)) throw Error('代型轮廓偏移无效')
     if (!distance) return polygon.slice()
     // Rounded parallel offsets also handle concavities. Simplify only the
     // generated outer contour (at most 1 µm), never the preparation margin.
     const src = new lib.CrossSection(polygon)
     const expanded = src.offset(distance,'Round',2,96)
-    const clean = expanded.simplify(Math.min(0.001,Math.abs(distance)/100))
+    const clean = exact ? undefined : expanded.simplify(Math.min(0.001,Math.abs(distance)/100))
     try {
-      const paths = clean.toPolygons()
+      const paths = (clean ?? expanded).toPolygons()
       if (paths.length !== 1 || paths[0].length < 3)
         throw Error('代型轮廓偏移后断裂或形成内孔，请减小偏移或检查边缘线')
       return paths[0]
-    } finally { clean.delete(); expanded.delete(); src.delete() }
+    } finally { clean?.delete(); expanded.delete(); src.delete() }
   }
   return { rim, center, minZ, maxZ, offset }
 }
@@ -102,33 +102,53 @@ export function heightAt(rim: Vec3[], [x,y]: XY) {
 // their vertical separation is constant. The inner wall follows every sample
 // of the original 3D margin and leaves the entire projected interior intact.
 export function grooveCutter(lib: ManifoldToplevel, own: (part: Manifold) => Manifold,
-  profile: Profile, {width, gingival, top}: Groove): Manifold {
+  profile: Profile, {width, gingival, top}: Groove, refine = false): Manifold {
   if (!(width >= 0.01 && width <= 5 && gingival >= 0 && gingival <= 5 &&
         top >= 0 && top <= 5 && gingival+top > 0))
     throw Error('代型开沟宽度须为 0.01–5 mm，向龈端和向颌面距离须为 0–5 mm，且不能同时为零')
   const inner = profile.rim.slice().reverse()
-  // A straight XY span can still have a strongly varying Z on the margin.
-  // Probe at 0.25 mm intervals and subdivide where the measured elevation
-  // differs by over 1 µm from the linear edge. Quantise corners before
-  // subdivision so all inserted points on one straight edge stay collinear.
-  const path = profile.offset(width)
-  const outer: Vec3[] = path.map(([x,y]) => [Math.fround(x),Math.fround(y),heightAt(profile.rim,[x,y])])
-  const points: Vec3[] = []
-  function sample(a: Vec3, b: Vec3) {
-    const [x,y,z] = a, [u,v,w] = b
-    const count = Math.ceil(Math.hypot(u-x,v-y)/0.25)
-    let split: Vec3 | undefined, error = 0.001
-    for (let k=1; k<count; k++) {
-      const t = k/count, p: XY = [x+(u-x)*t,y+(v-y)*t]
-      const h = heightAt(profile.rim,p), d = Math.abs(h-z-(w-z)*t)
-      if (d > error) { error = d; split = [p[0],p[1],h] }
+  function offsetRing(width: number, exact: boolean) {
+    // Even a perfectly straight XY span can hide a narrow peak in Z.
+    // Project the original breakpoints onto their offset span, then refine
+    // between them. Quantise only the corners so inserted samples stay on
+    // one line until the cap triangulation is fixed.
+    const path = profile.offset(width,exact)
+    const outer: Vec3[] = path.map(([x,y]) => [Math.fround(x),Math.fround(y),heightAt(profile.rim,[x,y])])
+    const points: Vec3[] = []
+    function sample(a: Vec3, b: Vec3) {
+      const [x,y,z] = a, [u,v,w] = b
+      const dx = u-x, dy = v-y, length = Math.hypot(dx,dy)
+      const count = Math.ceil(length/0.25)
+      let split: Vec3 | undefined, error = 0.001
+      function probe(t: number) {
+        const p: XY = [x+dx*t,y+dy*t]
+        const h = heightAt(profile.rim,p), d = Math.abs(h-z-(w-z)*t)
+        if (d > error) { error = d; split = [p[0],p[1],h] }
+      }
+      // A vertex whose foot lies on the parallel edge can support a height
+      // change even if neither of the regular samples flanking it does.
+      if (length > 0.002) for (const [px,py] of profile.rim) {
+        const s = ((px-x)*dx+(py-y)*dy)/length
+        if (s <= 0.001 || s >= length-0.001) continue
+        const d = ((py-y)*dx-(px-x)*dy)/length
+        if (Math.abs(d-width) <= 0.002) probe(s/length)
+      }
+      for (let k=1; k<count; k++) probe(k/count)
+      if (split) {
+        sample(a,split)
+        sample(split,b)
+      } else points.push(a)
     }
-    if (split) {
-      sample(a,split)
-      sample(split,b)
-    } else points.push(a)
+    outer.forEach((p,i)=>sample(p,outer[(i+1)%outer.length]))
+    return points
   }
-  outer.forEach((p,i)=>sample(p,outer[(i+1)%outer.length]))
+  // Subdivide across the annulus as well as around it. A triangle spanning
+  // the full groove can bridge two crests and cut past an intervening trough.
+  // Interior rings share indices on both sides. Do not simplify those seams.
+  const rings: Vec3[][] = []
+  const bands = (profile.maxZ === profile.minZ ? 1 : Math.ceil(width/0.125)) + Number(refine)
+  for (let i=bands; i>0; i--) rings.push(offsetRing(width*i/bands,i!==bands))
+  const points = rings.flat()
   const count = points.length
   points.push(...inner)
   const n = points.length, positions = new Float32Array(6*n)
@@ -140,9 +160,23 @@ export function grooveCutter(lib: ManifoldToplevel, own: (part: Manifold) => Man
   // Triangulate the original bends at STL precision. Keep intermediate
   // samples on the straight outer edges until the triangulation is fixed.
   const projected = points.map((p,i): XY => i<count ? project(p) : [positions[3*i],positions[3*i+1]])
-  const caps = lib.triangulate([projected.slice(0,count),projected.slice(count)],1e-8,false)
-  for (const [a,b,c] of caps) faces.push(c,b,a, a+n,b+n,c+n)
-  for (const [start,end] of [[0,count],[count,n]]) {
+  let off = 0
+  for (let i=0; i<bands; i++) {
+    const mid = off+rings[i].length
+    const last = i+1 === bands
+    const end = last ? n : mid+rings[i+1].length
+    const poly = projected.slice(mid,end)
+    // Each inner path must run clockwise here; only the last already does.
+    if (!last) poly.reverse()
+    const caps = lib.triangulate([projected.slice(off,mid),poly],1e-8,false)
+    const index = (j: number) => j+off < mid || last ? j+off : end-1-(j+off-mid)
+    for (const face of caps) {
+      const [a,b,c] = face.map(index)
+      faces.push(c,b,a, a+n,b+n,c+n)
+    }
+    off = mid
+  }
+  for (const [start,end] of [[0,rings[0].length],[count,n]]) {
     for (let a=start; a<end; a++) {
       const b = a+1 === end ? start : a+1
       faces.push(a,b,b+n, a,b+n,a+n)
