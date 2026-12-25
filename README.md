@@ -54,7 +54,7 @@ npm run dev
 | `npm run test:frontend` · `npm run test:integration` | 构建后分别运行前端测试和跨层集成测试 |
 | `npm run test:e2e` | 使用本机浏览器验证牙冠与牙模联合设计，见[环境准备](tests/README.md) |
 
-Windows 完成 `npm run setup` 后，可以双击 [启动牙科工作台.cmd](启动牙科工作台.cmd)。它和 `npm run preview` 使用[同一启动脚本](frontend/scripts/preview.mjs)，会检查构建产物与源码的修改时间。在当前目录已启动预览的情况下，重复打开会复用同一端口。端口被其他服务占用时，可明确指定 `npm run preview -- --port 4180`。首次启动的窗口负责运行服务，关闭它会停止预览。
+Windows 完成 `npm run setup` 后，可以双击 [启动牙科工作台.cmd](启动牙科工作台.cmd)。它和 `npm run preview` 使用[同一启动脚本](frontend/scripts/preview.mjs)，会检查构建产物与源码的修改时间。首次启动请保留运行服务的窗口。再次双击会复用同一服务，调用默认浏览器后显示地址，提示窗口约 10 秒后关闭。若浏览器未自动弹出，可直接打开 [本机工作台](http://127.0.0.1:4174/)。端口被其他服务占用时，可明确指定 `npm run preview -- --port 4180 --open`。
 
 如复制文件时保留了原时间戳，请执行 `npm run build:all` 重建。部署时保留完整的 `frontend/dist/`，其中 `licenses/dentcraft/` 包含上游许可与声明。
 

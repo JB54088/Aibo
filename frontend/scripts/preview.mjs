@@ -4,6 +4,7 @@ import { spawn, spawnSync } from 'node:child_process'
 import { existsSync, readFileSync, readdirSync, realpathSync, statSync } from 'node:fs'
 import { fileURLToPath } from 'node:url'
 import { parseArgs } from 'node:util'
+import { openWindowsPreview } from './open-windows-preview.mjs'
 
 const root = realpathSync(fileURLToPath(new URL('../..',import.meta.url)))
 process.chdir(root)
@@ -59,10 +60,11 @@ async function reuse() {
   if (page.headers.get('x-aibo-preview') !== identity || !page.ok || await page.text() !== readFileSync(entry,'utf8'))
     throw Error('The active preview does not match this build. Restart the preview.')
   console.log('Reusing Aibo preview at '+url)
-  if (values.open) {
-    const [cmd,...args] = process.platform === 'win32' ? ['rundll32.exe','url.dll,FileProtocolHandler'] :
-      [process.platform === 'darwin' ? 'open' : 'xdg-open']
-    const browser = spawn(cmd,[...args,url],{stdio:'ignore',windowsHide:true})
+  if (values.open && process.platform === 'win32') {
+    openWindowsPreview(url)
+  } else if (values.open) {
+    const cmd = process.platform === 'darwin' ? 'open' : 'xdg-open'
+    const browser = spawn(cmd,[url],{stdio:'ignore'})
     browser.on('error',() => console.log('Open '+url+' in your browser.'))
     browser.unref()
   }
@@ -81,16 +83,22 @@ async function main() {
   }
   if (existing) return reuse()
   const { preview } = await import('vite')
+  const windowsOpen = values.open && local && process.platform === 'win32' && !process.env.BROWSER
   try {
     const server = await preview({
       root:root+'/frontend',
-      preview:{host,port,strictPort:true,open:!!values.open,headers:{'X-Aibo-Preview':identity}},
+      preview:{host,port,strictPort:true,open:!!values.open && !windowsOpen,headers:{'X-Aibo-Preview':identity}},
     })
     server.printUrls()
   } catch (e) {
     // Another launcher might have reached listen() after the first probe.
     if (await probe()) return reuse()
     throw e
+  }
+  // Keep the new server available for manual navigation even if there is
+  // no default Windows browser. A browser error is not a port collision.
+  if (windowsOpen) {
+    try { openWindowsPreview(url) } catch (e) { console.error(e.message) }
   }
 }
 
