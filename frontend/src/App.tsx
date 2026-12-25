@@ -222,7 +222,16 @@ type SculptQueueItem =
 const PrintWorkspace = lazy(() => import('./modelBuilder/ModelBuilder'));
 
 export default function App() {
-  const [printing, setPrinting] = useState(false);
+  const [printing, setPrinting] = useState(
+    () => new URLSearchParams(window.location.search).get('module') === 'model-builder',
+  );
+  function showPrinting(open: boolean) {
+    const url = new URL(window.location.href);
+    if (open) url.searchParams.set('module', 'model-builder');
+    else url.searchParams.delete('module', 'model-builder');
+    window.history.replaceState(window.history.state, '', url);
+    setPrinting(open);
+  }
   const clientRef = useRef<CoreClient | null>(null);
   const inputRef = useRef<HTMLInputElement>(null);
   const appendInputRef = useRef<HTMLInputElement>(null);
@@ -245,7 +254,7 @@ export default function App() {
   const [draft, setDraft] = useState<Plan>({ ...defaults });
   // The explicitly linked demo uses only the built-in synthetic arches.
   // Normal cases still require selecting a tooth and confirming the margin.
-  const [demoName]=useState(()=>new URLSearchParams(window.location.search).get('demo'));
+  const [demoName]=useState(()=>printing ? null : new URLSearchParams(window.location.search).get('demo'));
   const exampleTooth=demoName==='motion' ? 46 : 16;
   const [demoStage,setDemoStage] = useState<'load'|'generate'|'running'|null>(
     demoName==='occlusion' || demoName==='motion' ? 'load' : null);
@@ -3638,7 +3647,7 @@ export default function App() {
           </button> : <p className="hint">没有匹配的本地案例</p>}
       </aside>}
       {printing && <Suspense fallback={<div role="status">正在加载打印模型…</div>}>
-        <PrintWorkspace close={() => setPrinting(false)} />
+        <PrintWorkspace close={() => showPrinting(false)} />
       </Suspense>}
       <header className="app-header">
         <div className="wordmark">
@@ -3651,7 +3660,7 @@ export default function App() {
           <button className={tool==='result'?'chosen':''} disabled={locked} onClick={()=>openTool('result')}>案例详情</button>
           <button className={tool!=='export' && tool!=='result'?'chosen':''} disabled={locked} onClick={()=>openTool(null)}>影像数据</button>
           <button className={tool==='export'?'chosen':''} disabled={!crownBuffers || locked} onClick={()=>openTool('export')}>数据下载</button>
-        </nav> : <nav className="flow-nav">
+        </nav> : <nav className={showSetup ? 'flow-nav setup-nav' : 'flow-nav'}>
           <button
             className={showSetup ? 'chosen' : ''}
             onClick={settings}
@@ -3659,7 +3668,14 @@ export default function App() {
           >
             设计需求
           </button>
-          {showSetup && <button disabled={locked} onClick={() => setPrinting(true)}>打印模型</button>}
+          {showSetup && (
+            <button type="button" className="builder-entry" aria-haspopup="dialog"
+              title="Dental Model Builder · 导入口扫、生成底座及导出 STL"
+              disabled={locked} onClick={() => showPrinting(true)}>
+              <Icon name="cube" size={19} />
+              打印模型 <small>Dental Model Builder</small>
+            </button>
+          )}
           {!showSetup && (
             <>
               {!direct && (
@@ -3763,6 +3779,7 @@ export default function App() {
             setError(null);
           }}
           upload={() => inputRef.current?.click()}
+          openBuilder={() => showPrinting(true)}
           demo={demo}
           submit={applyPlan}
           pending={loadingExample}

@@ -207,7 +207,7 @@ export default function ModelBuilder({ close }: { close: () => void }) {
       if (f) setFiles({ ...files, [arch]: f })
     }}>
     <header>
-      <div><b>艾珀</b> 打印模型</div>
+      <div><b>艾珀</b> 打印模型 <small>Dental Model Builder</small></div>
       <div className="mb-tabs">{(Object.keys(names) as Arch[]).map(k =>
         <button key={k} aria-pressed={arch === k} onClick={() => setArch(k)}>{names[k]}</button>)}</div>
       <button onClick={close}>返回设计需求　×</button>

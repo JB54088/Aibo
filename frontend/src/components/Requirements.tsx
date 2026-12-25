@@ -114,6 +114,7 @@ interface Props {
   choose: (n: number) => void;
   file: string;
   upload: () => void;
+  openBuilder: () => void;
   demo: (arch?: boolean) => void;
   submit: () => void;
   mode: 'crown' | 'prep';
@@ -131,6 +132,7 @@ export default function Requirements({
   choose,
   file,
   upload,
+  openBuilder,
   demo,
   submit,
   mode,
@@ -449,6 +451,14 @@ export default function Requirements({
                         </button>
                       </div>
                       <div className="plan-scroll" key={String(modelTab)}>
+                        {modelTab && (
+                          <button type="button" className="plan-builder" aria-haspopup="dialog"
+                            onClick={openBuilder} disabled={pending}>
+                            <Icon name="cube" size={20} />
+                            <span>打开打印模型<small>独立导入口扫，生成底座并导出 STL</small></span>
+                            <Icon name="arrow" size={17} />
+                          </button>
+                        )}
                         {(modelTab
                           ? fields.slice(0, 6)
                           : [
