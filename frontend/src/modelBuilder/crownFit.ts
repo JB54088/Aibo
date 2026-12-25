@@ -1,10 +1,12 @@
 import type { Manifold, ManifoldToplevel, Mat4, Vec3 } from 'manifold-3d'
 import type { Geometry } from './types'
+import { seatingPath, type SeatingPath } from './seatingPath.ts'
 
 export type Surface = Pick<Geometry, 'positions' | 'indices' | 'floorSources'>
-export type FitInput = { crown: Surface; jaw: Surface; die?: Surface; toScan: number[] }
-export type Overlap = { volume: number; point?: Vec3; mesh?: Surface }
-export type FitReport = { jaw: Overlap; die?: Overlap }
+export type FitInput = { crown: Surface; jaw: Surface; die?: Surface; toScan: number[]; axis?: number[] | null }
+export type Overlap = { volume: number; point?: Vec3; mesh?: Surface; path?: SeatingPath }
+export type SeatingPreview = { axis: Vec3; crown: Surface }
+export type FitReport = { jaw: Overlap; die?: Overlap; motion?: SeatingPreview; pathError?: string }
 export type FitState = { report?: FitReport; error?: string }
 
 // Undo only the explicitly recorded display crease. Proximity welding can
@@ -31,12 +33,33 @@ function toBed(m: number[]): Mat4 {
   for (const i of [0,4,8]) for (const j of [0,4,8]) {
     if (Math.abs(dot(i,j)-Number(i===j)) > 1e-6) throw Error('牙模配准含非刚体变换')
   }
+  const det = m[0]*(m[5]*m[10]-m[6]*m[9]) - m[4]*(m[1]*m[10]-m[2]*m[9]) + m[8]*(m[1]*m[6]-m[2]*m[5])
+  if (det < 0 || m[3] || m[7] || m[11] || m[15] !== 1) throw Error('牙模配准含镜像或透视变换')
   return [m[0],m[4],m[8],0, m[1],m[5],m[9],0, m[2],m[6],m[10],0,
     -dot(12,0),-dot(12,4),-dot(12,8),1]
 }
 
-// Static, as-designed material overlap. Do not equate this with a seating
-// path test, a minimum wall thickness or a crown-to-antagonist gap.
+// Use the very same rigid transform as the static overlap. Directions use
+// only its linear part. The crown travels from +axis back to the design pose.
+function seatingPreview(input: FitInput, bed: Mat4): SeatingPreview {
+  const v = input.axis
+  if (!v || v.length !== 3 || !v.every(Number.isFinite) || !(Math.hypot(...v) > 1e-10))
+    throw Error('就位轴无效，请重新确认方向')
+  const length = Math.hypot(...v)
+  const axis = [0,1,2].map(i => (bed[i]*v[0]+bed[i+4]*v[1]+bed[i+8]*v[2])/length) as Vec3
+  const {positions:p, indices} = printSurface(input.crown)
+  const positions = new Float32Array(p.length)
+  for (let k=0; k<p.length; k+=3) for (let i=0; i<3; i++)
+    positions[k+i] = bed[i]*p[k]+bed[i+4]*p[k+1]+bed[i+8]*p[k+2]+bed[i+12]
+  return {axis, crown:{positions,indices}}
+}
+
+function alongAxis(motion: SeatingPreview, target: Surface, overlap: Overlap) {
+  const path = seatingPath(motion.crown,printSurface(target),motion.axis)
+  if (overlap.volume > 0 && path.first == null)
+    throw Error('终点存在体积重叠，未能定位首次接触，请复核就位方向和网格精度')
+  return path
+}
 export function crownFit(lib: ManifoldToplevel, input: FitInput): FitReport {
   const allocations: Manifold[] = []
   const own = (s: Manifold) => { allocations.push(s); return s }
@@ -56,7 +79,8 @@ export function crownFit(lib: ManifoldToplevel, input: FitInput): FitReport {
     return s
   }
   try {
-    const crown = own(solid(input.crown,'牙冠').transform(toBed(input.toScan)))
+    const bed = toBed(input.toScan)
+    const crown = own(solid(input.crown,'牙冠').transform(bed))
     function intersect(surface: Surface, label: string): Overlap {
       const contact = own(crown.intersect(solid(surface,label)))
       if (contact.status() !== 'NoError') throw Error('无法核对牙冠与'+label+'的装配')
@@ -81,7 +105,20 @@ export function crownFit(lib: ManifoldToplevel, input: FitInput): FitReport {
       if (!point) throw Error(label+'重叠区域无法定位')
       return { volume, point, mesh: { positions, indices } }
     }
-    return { jaw:intersect(input.jaw,'牙模'), die:input.die && intersect(input.die,'代型') }
+    const report: FitReport = { jaw:intersect(input.jaw,'牙模'), die:input.die && intersect(input.die,'代型') }
+    if (input.axis) {
+      try {
+        const motion = seatingPreview(input,bed)
+        const jaw = alongAxis(motion,input.jaw,report.jaw)
+        const die = input.die && report.die && alongAxis(motion,input.die,report.die)
+        report.motion = motion
+        report.jaw.path = jaw
+        if (report.die) report.die.path = die
+      } catch (e) {
+        report.pathError = e instanceof Error ? e.message : '就位路径计算中断'
+      }
+    }
+    return report
   } finally {
     for (const entry of allocations.reverse()) entry.delete()
   }
@@ -91,6 +128,10 @@ export function fitSummary(state?: FitState) {
   if (!state) return
   if (state.error) return { 状态:state.error }
   if (!state.report) return { 状态:'待核查' }
-  const stats = ({volume, point}: Overlap) => ({ 重叠体积mm3:volume, 打印坐标mm:point })
-  return { 牙模:stats(state.report.jaw), 代型:state.report.die && stats(state.report.die) }
+  const stats = ({volume, point, path}: Overlap) => ({ 重叠体积mm3:volume, 打印坐标mm:point,
+    动态就位:path && { 总行程mm:path.travel, 检出接触:path.first != null,
+      首次接触距终点mm:path.first, 首次接触打印坐标mm:path.point } })
+  const {motion,pathError,jaw,die} = state.report
+  return { 牙模:stats(jaw), 代型:die && stats(die), 打印坐标拔出方向:motion?.axis,
+    就位路径状态:pathError ?? (motion ? '已检查直线就位' : '无确认就位轴') }
 }

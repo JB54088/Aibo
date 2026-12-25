@@ -5,13 +5,14 @@ import type { Arch, Report } from './types'
 import type { PreparationDelta } from './preparationSync'
 import { fitSummary, type FitState, type Surface } from './crownFit'
 import { useCrownFit } from './useCrownFit'
+import { pathText } from './SeatingInspection'
 import { dieKey, matchArches, names, printKey, printOptions } from './casePlan'
 import { useBuilder, type Job } from './useBuilder'
 import './caseModels.css'
 
 export function useCaseModels(files: File[], sources: { bounds: number[] }[], tooth: number,
   plan: Plan, sample: boolean, target: number[] | undefined, margin: Float32Array | null,
-  prep: PreparationDelta | string | undefined, crown: Surface | null, inspectFit: boolean) {
+  prep: PreparationDelta | string | undefined, crown: Surface | null, inspectFit: boolean, axis: number[] | null) {
   const arch: Arch = tooth < 30 ? 'upper' : 'lower'
   const { range, base, die, model, wall, groove, width, gingival, top } = plan
   const [x,y,z] = target ?? []
@@ -38,7 +39,7 @@ export function useCaseModels(files: File[], sources: { bounds: number[] }[], to
   const upper = useBuilder('upper', files, jobs.upper)
   const lower = useBuilder('lower', files, jobs.lower)
   const byArch = { upper, lower }
-  const fit = useCrownFit(crown,byArch[arch].valid,inspectFit)
+  const fit = useCrownFit(crown,byArch[arch].valid,inspectFit,axis)
   const parts = inputs.map(i => ({ ...i, job: byArch[i.arch] }))
   const layers = useMemo(() => {
     const list: PrintLayer[] = []
@@ -65,9 +66,13 @@ function FitSummary({fit}: {fit?: FitState}) {
   if (!fit) return null
   const {report,error} = fit
   return <small data-testid="fit-summary" role="status">
-    {error || !report ? error || '核查当前牙冠与打印实体…' : <>
+    {error || !report ? error || '核查牙冠就位路径和终点重叠…' : <>
       当前牙冠重叠 · 牙模 {volumeText(report.jaw.volume)}
       {report.die && <> / 代型 {volumeText(report.die.volume)}</>} mm³
+      {report.jaw.path && <span data-testid="path-jaw"><br/>牙模 · {pathText(report.jaw.path)}</span>}
+      {report.die?.path && <span data-testid="path-die"><br/>代型 · {pathText(report.die.path)}</span>}
+      {report.pathError && <strong className="die-warning">未完成就位路径核查。{report.pathError}</strong>}
+      {!report.motion && !report.pathError && <span> · 无确认就位轴，仅核查终点</span>}
       {(report.jaw.volume > 0 || !!report.die?.volume) &&
         <strong className="die-warning">有重叠，请在「调整」中复核红色区域。</strong>}
     </>}
@@ -81,6 +86,8 @@ function DieSummary({ report }: { report?: Report }) {
       ? '按边缘线分割 · ' + (report.grooveVolume != null && report.grooveVolume > 0
         ? '开沟去除 ' + report.grooveVolume.toFixed(2) + ' mm³' : '未开沟')
       : '无确认边缘线 · 矩形分区，未开沟，请复核'}
+    {report.contour && <> · 自适应轮廓</>}
+    {report.grooveWidths && <> · 可变沟宽 {report.grooveWidths.min.toFixed(2)}–{report.grooveWidths.max.toFixed(2)} mm</>}
     {report.dieTravel != null && <> · 拔出检查通过</>}
     {!!report.grooveAudit?.roof && <strong className="die-warning">沟顶有遮挡，最高 {report.grooveAudit.maxRoof.toFixed(2)} mm，请复核。</strong>}
     {report.grooveAudit?.cutSamples === 0 && <strong className="die-warning">抽查未覆盖去料区域，请复核沟槽。</strong>}

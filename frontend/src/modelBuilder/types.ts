@@ -11,6 +11,9 @@ export type Finish = {
   target?: { point: number[]; range: '全颌' | '半颌' | '局部'; mid: number[]; axis: number[]; margin?: number[] }
   margin?: number[]
   groove?: { width: number; gingival: number; top: number } | null
+  // Opt in per tooth. The prescribed offset and groove width are upper limits.
+  adaptive?: boolean
+  variableGroove?: boolean
   offset: number
   taper: number
   wall: number
@@ -52,6 +55,8 @@ export type Report = {
   dieMethod?: 'margin' | 'manual'
   dieOffset?: number
   dieTaper?: number
+  contour?: { min:number; max:number; originalRise:number; adjusted:boolean; path:XY[] }
+  grooveWidths?: { min:number; max:number; limited:number; samples:number; path:XY[] }
   grooveVolume?: number
   grooveRefined?: boolean
   dieClearance?: number

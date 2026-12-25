@@ -225,6 +225,17 @@ for (const [i, file] of (scans.length ? scans : [null]).entries()) {
       assert(ditched.report.grooveVolume > narrow.report.grooveVolume)
       assert(ditched.report.grooveVolume > shallow.report.grooveVolume)
       assert(Math.abs(first.report.dieVolume-ditched.report.dieVolume-ditched.report.grooveVolume) < 0.001)
+      const adaptive = { ...opts, groove, offset:0.35, adaptive:true, variableGroove:true }
+      const reduced = await replica(adaptive)
+      assert(reduced.jaw.equals(first.jaw))
+      const fixed = await replica({...adaptive,variableGroove:false})
+      assert(!reduced.insert.equals(fixed.insert))
+      assert(reduced.report.grooveVolume < fixed.report.grooveVolume)
+      assert(reduced.report.contour.path.length > 3 && !reduced.report.contour.adjusted)
+      assert(reduced.report.grooveWidths.max < 0.25 && reduced.report.grooveWidths.min > 0)
+      assert(reduced.report.grooveWidths.limited > 0)
+      assert.equal(reduced.report.grooveAudit.residual,0)
+      assert(reduced.report.grooveAudit.cutSamples > 0)
       const split = { ...opts, extra:false, mode:'die', groove }
       for (const clearance of [0.12,0.2]) {
         const { report } = await replica({...split,clearance})

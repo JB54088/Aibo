@@ -8,7 +8,13 @@ self.onmessage = async ({ data }: MessageEvent<FitInput>) => {
     const lib = await Module({ locateFile: () => new URL(url,import.meta.url).href })
     lib.setup()
     const report = crownFit(lib,data)
-    self.postMessage({report})
+    const buffers = new Set<ArrayBufferLike>()
+    for (const mesh of [report.motion?.crown, report.jaw.mesh, report.die?.mesh]) {
+      if (!mesh) continue
+      buffers.add(mesh.positions.buffer)
+      buffers.add(mesh.indices.buffer)
+    }
+    self.postMessage({report}, {transfer:[...buffers].filter(b => b instanceof ArrayBuffer)})
   } catch (e) {
     self.postMessage({error:e instanceof Error ? e.message : String(e)})
   }

@@ -3,7 +3,8 @@ import * as T from 'three'
 import { DentalCameraControls } from '../viewer/DentalCameraControls'
 import { standardDirections, standardDistance } from '../viewer/standardView'
 import type { Geometry, XY } from './types'
-import type { Overlap } from './crownFit'
+import type { Overlap, SeatingPreview } from './crownFit'
+import type { SeatingPath } from './seatingPath'
 
 function sceneFor(canvas: HTMLCanvasElement, select: (i: number) => void, locate: () => ((p: XY) => void) | undefined) {
   const renderer = new T.WebGLRenderer({ canvas, antialias: true, alpha: true })
@@ -41,7 +42,14 @@ function sceneFor(canvas: HTMLCanvasElement, select: (i: number) => void, locate
   }))
   collision.renderOrder = 2
   collision.visible = false
-  scene.add(model, line, dots, marker, obstruction, collision)
+  const crown = new T.Mesh(new T.BufferGeometry(),new T.MeshStandardMaterial({
+    color:0x5495ff, roughness:0.6, transparent:true, opacity:0.67, depthWrite:false,
+  }))
+  const touch = new T.Mesh(new T.SphereGeometry(0.14,18,14),
+    new T.MeshBasicMaterial({color:0x008578,transparent:true,depthTest:false,depthWrite:false}))
+  crown.visible = touch.visible = false
+  touch.renderOrder = 3
+  scene.add(model, line, dots, marker, obstruction, collision, crown, touch)
   let current: Geometry | undefined
   let fitted = false
   let sized = false
@@ -131,6 +139,22 @@ function sceneFor(canvas: HTMLCanvasElement, select: (i: number) => void, locate
       }
       draw()
     },
+    prepareMotion(motion?: SeatingPreview) {
+      crown.geometry.dispose()
+      crown.geometry = new T.BufferGeometry()
+      if (motion) {
+        crown.geometry.setAttribute('position',new T.BufferAttribute(motion.crown.positions,3))
+        crown.geometry.setIndex(new T.BufferAttribute(motion.crown.indices,1))
+        crown.geometry.computeVertexNormals()
+      }
+    },
+    pose(motion?: SeatingPreview, path?: SeatingPath, distance?: number) {
+      crown.visible = !!motion && distance != null
+      if (motion && distance != null) crown.position.fromArray(motion.axis).multiplyScalar(distance)
+      touch.visible = !!path?.point && distance === path.first
+      if (touch.visible) touch.position.fromArray(path!.point!)
+      draw()
+    },
     locatePoint(point: [number,number,number]) {
       controls.transitionTo(new T.Vector3(0,0,1),18,new T.Vector3(...point))
     },
@@ -144,14 +168,20 @@ function sceneFor(canvas: HTMLCanvasElement, select: (i: number) => void, locate
       controls.dispose()
       grid.dispose()
       dots.dispose()
-      for (const o of [model, line, dots, marker, obstruction, collision]) o.geometry.dispose()
-      for (const m of [...materials, line.material, dots.material, marker.material, obstruction.material, collision.material]) m.dispose()
+      for (const o of [model, line, dots, marker, obstruction, collision, crown, touch]) o.geometry.dispose()
+      for (const m of [...materials, line.material, dots.material, marker.material, obstruction.material, collision.material,
+        crown.material, touch.material]) m.dispose()
       renderer.dispose()
     },
   }
 }
 
-export default function Preview({ geometry, scanFaces, active, select, boundary, place, risk, roof, overlap }: {
+export default function Preview({ geometry, scanFaces, active, select, boundary, place, risk, roof, overlap,
+  motion, path, distance, seek }: {
+  motion?: SeatingPreview
+  path?: SeatingPath
+  distance?: number
+  seek: (distance:number) => void
   roof?: [number,number,number]
   overlap?: Overlap
   risk?: [number,number,number]
@@ -171,9 +201,15 @@ export default function Preview({ geometry, scanFaces, active, select, boundary,
     scene.current?.update(geometry, scanFaces, active, boundary, risk)
   }, [geometry, scanFaces, active, boundary, select, risk])
   useEffect(() => { scene.current?.details(roof,overlap) },[roof,overlap,select])
+  useEffect(() => { scene.current?.prepareMotion(motion) },[motion,select])
+  useEffect(() => { scene.current?.pose(motion,path,distance) },[motion,path,distance,select])
   return <>
     <canvas ref={ref} aria-label="打印模型三维预览" />
     <div className="mb-points">
+      {path?.point && <button className="mb-risk mb-first" onClick={() => {
+        seek(path.first!)
+        scene.current?.locatePoint(path.point!)
+      }}>定位首次接触</button>}
       {risk && <button className="mb-risk" onClick={() => scene.current?.locatePoint(risk)}>定位切口高点</button>}
       {roof && <button className="mb-risk mb-roof" onClick={() => scene.current?.locatePoint(roof)}>定位沟顶遮挡</button>}
       {overlap?.point && <button className="mb-risk mb-overlap" onClick={() => scene.current?.locatePoint(overlap.point!)}>定位牙冠重叠</button>}
