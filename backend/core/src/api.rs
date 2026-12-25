@@ -9,7 +9,7 @@ use dentcraft_anatomy::{CrownParams as ShapeParams, crown};
 use dentcraft_case::Fdi;
 use dentcraft_design::{
     Crown, CrownParams as BuildParams, CrownPlacement, InnerSurface, InnerSurfaceParams, Margin,
-    MarginTracer, auto_placement, build_crown, inner_surface, jaw_frame, occlusal_direction,
+    MarginTracer, auto_placement, build_crown, jaw_frame, occlusal_direction,
 };
 use dentcraft_io::{read_obj, read_ply, read_stl, write_obj, write_ply_binary, write_stl_binary};
 use dentcraft_mesh::{Bvh, TriMesh};
@@ -536,9 +536,15 @@ mod patch_fit;
 mod live_contacts;
 #[path = "crown_quality.rs"]
 mod crown_quality;
+#[path = "manufacturing.rs"]
+mod manufacturing;
 
 #[derive(Default)]
 struct Prescription {
+    process: manufacturing::Process,
+    relief: manufacturing::Relief,
+    shadow: Option<manufacturing::Shadow>,
+    shadow_gap: Option<f64>,
     local: bool,
     patch_axis: Option<DVec3>,
     shoulder: Vec<DVec3>,
@@ -708,8 +714,20 @@ impl Prescription {
         crown: &mut Crown,
         automatic: Option<(Fdi, &mut TriMesh, &[u32], &mut CrownPlacement)>,
     ) {
+        self.shadow_gap = None;
         if self.local {
             self.fit_patch(inner, params, crown, automatic);
+            if self.shadow.is_some() {
+                match self.adapt(crown, inner, params, &self.contacts, true) {
+                    Ok((_, gap)) => {
+                        self.shadow_gap = gap;
+                        self.fit_patch(inner, params, crown, None);
+                    }
+                    Err(e) => self
+                        .report
+                        .push_str(&format!("。邻牙倒凹约束失败，请复核。{e}")),
+                }
+            }
             return;
         }
         let [m, d, a] = &self.scans;
@@ -718,19 +736,11 @@ impl Prescription {
             return;
         }
         let mut trial = crown.clone();
-        self.report = match dentcraft_design::adapt_to_neighbours(
-            &mut trial,
-            inner,
-            params,
-            &self.contacts,
-            m.as_ref(),
-            d.as_ref(),
-            a.as_ref(),
-        ) {
-            Ok(mut r) => {
+        self.report = match self.adapt(&mut trial, inner, params, &self.contacts, false) {
+            Ok((mut r, mut gap)) => {
                 // Compare actual signed gaps after all mesh checks. Do not trade a
                 // working contact on one side for a smaller error on the other.
-                let errors = |r: &dentcraft_design::AdaptReport| {
+                let errors = |r: &dentcraft_design::AdaptReport, gap: Option<f64>| {
                     [
                         r.mesial_contact
                             .map_or(0., |v| (v - self.contacts.proximal_contact).abs()),
@@ -738,9 +748,10 @@ impl Prescription {
                             .map_or(0., |v| (v - self.contacts.proximal_contact).abs()),
                         r.min_occlusal_distance
                             .map_or(0., |v| (self.contacts.occlusal_clearance - v).max(0.)),
+                        gap.map_or(0., |d| (-d).max(0.)),
                     ]
                 };
-                let improves = |before: [f64; 3], after: [f64; 3]| {
+                let improves = |before: [f64; 4], after: [f64; 4]| {
                     after
                         .iter()
                         .zip(before)
@@ -752,27 +763,20 @@ impl Prescription {
                         influence_radius: radius,
                         ..self.contacts
                     };
-                    dentcraft_design::adapt_to_neighbours(
-                        mesh,
-                        inner,
-                        params,
-                        &settings,
-                        m.as_ref(),
-                        d.as_ref(),
-                        a.as_ref(),
-                    )
+                    self.adapt(mesh, inner, params, &settings, false)
                 };
                 // Retry from the unmodified outer surface. Never accumulate the
                 // displacement budget over multiple passes.
                 for radius in [0.85, 3.0] {
-                    let before = errors(&r);
+                    let before = errors(&r, gap);
                     if before.iter().all(|&e| e < 0.0005) {
                         break;
                     }
                     let mut candidate = crown.clone();
-                    if let Ok(next) = adapt(&mut candidate, radius)
-                        && improves(before, errors(&next))
+                    if let Ok((next, next_gap)) = adapt(&mut candidate, radius)
+                        && improves(before, errors(&next, next_gap))
                     {
+                        gap = next_gap;
                         r = next;
                         trial = candidate;
                     }
@@ -781,7 +785,7 @@ impl Prescription {
                 // reach. Only automatic designs may move the template's origin.
                 if let Some((fdi, template, cervical, pose)) = automatic
                     && let Some(x) = self.template_x(fdi, inner)
-                    && errors(&r).iter().any(|&v| v > 0.01)
+                    && errors(&r, gap).iter().any(|&v| v > 0.01)
                 {
                     let delta =
                         |gap: Option<f64>| gap.map_or(0., |v| v - self.contacts.proximal_contact);
@@ -812,11 +816,12 @@ impl Prescription {
                         .bounds()
                         .map_or(0., |b| (b.max.z - b.min.z) * pose.scale.z);
                     if height > 0. {
-                        adjusted.scale.z *= (1. - errors(&r)[2] * 1.5 / height).clamp(0.94, 1.);
+                        adjusted.scale.z *=
+                            (1. - errors(&r, gap)[2] * 1.5 / height).clamp(0.94, 1.);
                     }
                     if let Ok(mut candidate) =
                         build_crown(inner, template, cervical, adjusted, params)
-                        && let Ok(next) = adapt(
+                        && let Ok((next, next_gap)) = adapt(
                             &mut candidate,
                             if open {
                                 3.
@@ -824,14 +829,16 @@ impl Prescription {
                                 self.contacts.influence_radius
                             },
                         )
-                        && improves(errors(&r), errors(&next))
+                        && improves(errors(&r, gap), errors(&next, next_gap))
                     {
+                        gap = next_gap;
                         *pose = adjusted;
                         r = next;
                         trial = candidate;
                     }
                 }
                 *crown = trial;
+                self.shadow_gap = gap;
                 let mm = |v: Option<f64>| {
                     v.map_or_else(|| "未提供".to_owned(), |v| format!("{v:.3} mm"))
                 };
@@ -882,6 +889,7 @@ pub struct MarginTracerHandle {
     /// 当前牙冠解剖形态参数（跨重新生成保留；`shape_crown` 更新）。
     shape: ShapeParams,
     prescription: Prescription,
+    pending_prescription: Option<Prescription>,
 }
 
 /// 为已导入的网格构建边缘线追踪器（计算主曲率与 BVH 缓存）。
@@ -900,6 +908,7 @@ pub fn make_margin_tracer(mesh: &ImportedMesh) -> Result<MarginTracerHandle, JsV
         crown_cache: None,
         shape: ShapeParams::default(),
         prescription: Prescription::default(),
+        pending_prescription: None,
     })
 }
 
@@ -960,22 +969,31 @@ impl MarginTracerHandle {
                 return Err(JsValue::from_str("设计参数超出范围"));
             }
         }
-        self.prescription.profile = Some([base, smooth, edge, angle]);
-        self.prescription.contacts.proximal_contact = proximal;
-        self.prescription.contacts.influence_radius = 1.5;
-        self.prescription.contacts.max_move = 1.4;
-        self.prescription.contacts.occlusal_clearance = occlusal;
-        self.prescription.scans = [None, None, None];
+        self.pending_prescription = Some(Prescription {
+            profile: Some([base, smooth, edge, angle]),
+            contacts: dentcraft_design::AdaptParams {
+                proximal_contact: proximal,
+                influence_radius: 1.5,
+                max_move: 1.4,
+                occlusal_clearance: occlusal,
+            },
+            ..Prescription::default()
+        });
         Ok(())
     }
 
     pub fn set_local_scan(&mut self, local: bool) {
-        self.prescription.local = local;
+        self.pending_prescription
+            .as_mut()
+            .unwrap_or(&mut self.prescription)
+            .local = local;
     }
 
     pub fn set_contact_scan(&mut self, slot: usize, scan: &ImportedMesh) -> Result<(), JsValue> {
         let item = self
-            .prescription
+            .pending_prescription
+            .as_mut()
+            .unwrap_or(&mut self.prescription)
             .scans
             .get_mut(slot)
             .ok_or_else(|| JsValue::from_str("接触面编号错误"))?;
@@ -1604,6 +1622,42 @@ impl MarginTracerHandle {
         grid_step: f64,
         fitted: Option<Vec<f64>>,
     ) -> Result<DesignResult, JsValue> {
+        // A failed re-generation must leave contact review and subsequent editing
+        // bound to the last successful design, including its original scans.
+        let previous = self
+            .pending_prescription
+            .take()
+            .map(|next| std::mem::replace(&mut self.prescription, next));
+        let result = self.generate(
+            margin_points,
+            tooth_code,
+            cement_gap,
+            seal_width,
+            min_occlusal,
+            min_wall,
+            grid_step,
+            fitted,
+        );
+        if result.is_err()
+            && let Some(previous) = previous
+        {
+            self.prescription = previous;
+        }
+        result
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn generate(
+        &mut self,
+        margin_points: Vec<f64>,
+        tooth_code: u8,
+        cement_gap: f64,
+        seal_width: f64,
+        min_occlusal: f64,
+        min_wall: f64,
+        grid_step: f64,
+        fitted: Option<Vec<f64>>,
+    ) -> Result<DesignResult, JsValue> {
         let curve = parse_points(&margin_points, "边缘线")?;
         if curve.len() < 3 {
             return Err(JsValue::from_str("边缘线点数不足，无法生成修复体"));
@@ -1676,9 +1730,27 @@ impl MarginTracerHandle {
             tools::check_before_inner(&self.mesh, &region, &cand, axis, &inner_params)?;
 
             // 3) 内表面（真实算法：倒凹填补 + 粘接间隙 + 边缘封闭）。
-            let inner = match inner_surface(&self.mesh, &region, &cand.points, axis, &inner_params)
-            {
+            let mut relief = manufacturing::Relief::default();
+            let bur = self.prescription.process.bur;
+            let inner = match dentcraft_design::inner::inner_surface_with_relief(
+                &self.mesh,
+                &region,
+                &cand.points,
+                axis,
+                &inner_params,
+                |inner, distances| {
+                    let Some(radius) = bur else { return Ok(None) };
+                    let lifts = manufacturing::ball_relief(inner, distances, seal_width, radius)?;
+                    relief = manufacturing::Relief::measure(inner, &lifts);
+                    Ok(Some(lifts))
+                },
+            ) {
                 Ok(inner) => inner,
+                Err(dentcraft_design::DesignError::RefinementLimit) if bur.is_some() => {
+                    return Err(JsValue::from_str(
+                        "切削内面计算量超限，请复核车针半径和网格步长",
+                    ));
+                }
                 Err(e) => {
                     if retry {
                         attempt += 1;
@@ -1700,6 +1772,9 @@ impl MarginTracerHandle {
 
             // 4) 自动放置 + 装配（厚度矫正 / 颈缘缝合 / 自交检测都在 build_crown 内完成）。
             self.prescription.set_local_frame(&self.mesh, &inner, fdi);
+            self.prescription.relief = relief;
+            self.prescription.shadow =
+                manufacturing::Shadow::from_scan(&self.prescription, &inner, fdi);
             if self.prescription.local
                 && let Some(data) = fitted.as_deref()
                 && let Some((pose, mesh)) = replay_template(data, fdi, &cand.points, &template.mesh)

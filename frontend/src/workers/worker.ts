@@ -3,6 +3,7 @@
 
 import {reviewCrown, type ReviewRequest, type Feature} from '../lib/crownReview';
 import type {LiveRequest, LiveSamples} from '../lib/liveContacts';
+import { crownInputs, validate, type Plan } from '../lib/prescription';
 import init, {
   version,
   ping,
@@ -132,6 +133,7 @@ export interface MeshBuffers {
 }
 
 export interface DesignGenResult {
+  manufacturingReport: string;
   features?:Feature[];
   contactReport?: string;
   inner: MeshBuffers;
@@ -393,6 +395,7 @@ function packMarginResult(margin: {
 function packDesignResult(
   res: DesignResult,
   elapsedMs: number,
+  tracer: MarginTracerHandle,
 ): {
   out: DesignGenResult;
   transfer: Transferable[];
@@ -406,6 +409,8 @@ function packDesignResult(
   const mPts = res.margin_points();
   const placement = Array.from(res.placement());
   const out: DesignGenResult = {
+    manufacturingReport: tracer.manufacturing_report(),
+    contactReport: tracer.contact_report(),
     inner: { positions: iPos, indices: iIdx, normals: iNrm },
     crown: { positions: cPos, indices: cIdx, normals: cNrm },
     innerTriangleCount: res.inner_triangle_count,
@@ -639,11 +644,7 @@ export type CoreRequest =
         fittedTemplate?: Float64Array;
         marginPoints: number[];
         tooth: number;
-        profile: [number, number, number, number, number, number];
-        cementGap: number;
-        sealWidth: number;
-        minOcclusal: number;
-        minWall: number;
+        plan: Plan;
         gridStep: number;
       };
     }
@@ -1169,16 +1170,20 @@ self.onmessage = async (event: MessageEvent<CoreRequest>) => {
         break;
       }
       case 'design_crown': {
+        const issue = validate(req.args.plan);
+        if (issue) throw new Error(issue);
         ensureToothFresh();
         const mesh = activeMesh();
         if (!mesh) throw new Error('请先导入 STL 模型');
         if (!marginTracer) {
           marginTracer = make_margin_tracer(mesh);
         }
-        const a = req.args;
+        const a = {...req.args, ...crownInputs(req.args.plan)};
         const started = performance.now();
         marginTracer.set_profile(...a.profile);
-        marginTracer.set_local_scan(!!toothMesh && selectedComponent === null && sources.length === 2);
+        marginTracer.set_manufacturing(a.block, a.groove?.width, a.groove?.gingival ?? 0,
+          a.groove?.top ?? 0, a.burRadius ?? undefined);
+        marginTracer.set_local_scan(!!toothMesh && selectedComponent === null);
         if (toothMesh && importedMesh && importedMesh.component_count > 1) {
           const info: { teeth: { fdi: number; component: number; bounds: number[] }[] } = JSON.parse(
             importedMesh.analyze_for_tooth(a.tooth),
@@ -1229,8 +1234,7 @@ self.onmessage = async (event: MessageEvent<CoreRequest>) => {
         // Retain full precision on the private replay record, outside React state.
         fittedTemplate = marginTracer.fitted_template();
         const elapsedMs = performance.now() - started;
-        const packed = packDesignResult(res, elapsedMs);
-        packed.out.contactReport = marginTracer.contact_report();
+        const packed = packDesignResult(res, elapsedMs, marginTracer);
         dropCrownEdit9();
         result = packed.out;
         transfer = packed.transfer;
@@ -1257,8 +1261,7 @@ self.onmessage = async (event: MessageEvent<CoreRequest>) => {
           a.resetFirst,
         );
         const elapsedMs = performance.now() - started;
-        const packed = packDesignResult(res, elapsedMs);
-        packed.out.contactReport = marginTracer.contact_report();
+        const packed = packDesignResult(res, elapsedMs, marginTracer);
         dropCrownEdit9();
         result = packed.out;
         transfer = packed.transfer;
@@ -1279,8 +1282,7 @@ self.onmessage = async (event: MessageEvent<CoreRequest>) => {
           a.minWall,
         );
         const elapsedMs = performance.now() - started;
-        const packed = packDesignResult(res, elapsedMs);
-        packed.out.contactReport = marginTracer.contact_report();
+        const packed = packDesignResult(res, elapsedMs, marginTracer);
         dropCrownEdit9();
         result = packed.out;
         transfer = packed.transfer;

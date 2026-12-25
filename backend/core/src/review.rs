@@ -343,7 +343,7 @@ impl CrownEditor {
     ) -> Result<EditMeshResult, JsValue> {
         let c = self.compatible(tracer)?;
         let rx = &tracer.prescription;
-        let [m, d, a] = &rx.scans;
+        let [m, d, _] = &rx.scans;
         if rx.local
             || (m.is_none() && d.is_none())
             || !(-0.5..=1.).contains(&proximal)
@@ -361,16 +361,8 @@ impl CrownEditor {
             max_move: 0.35,
             ..rx.contacts
         };
-        dentcraft_design::adapt_to_neighbours(
-            &mut trial,
-            &c.inner,
-            &c.build_params,
-            &settings,
-            m.as_ref(),
-            d.as_ref(),
-            a.as_ref(),
-        )
-        .map_err(|e| JsValue::from_str(&format!("接触适配未应用，保留原冠。{e}")))?;
+        rx.adapt(&mut trial, &c.inner, &c.build_params, &settings, false)
+            .map_err(|e| JsValue::from_str(&format!("接触适配未应用，保留原冠。{e}")))?;
         let moved: Vec<_> = self
             .mesh
             .positions

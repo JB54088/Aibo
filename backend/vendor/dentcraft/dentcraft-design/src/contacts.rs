@@ -5,6 +5,7 @@
 //! surface distance, not a winding-number solid classification. Open scan edges
 //! and inconsistent winding consequently cannot define a global inside/outside.
 //! Supply consistently outward-oriented scans covering the contact region.
+//! Aibo modification: optional shrink-only clearance field in the same constrained solve.
 
 use dentcraft_mesh::{Bvh, TriMesh};
 use glam::DVec3;
@@ -292,9 +293,25 @@ struct ScanFace {
     minimum: f64,
 }
 
+/// Signed clearance and its unit outward direction. Positive means clear.
+pub type Clearance<'a> = dyn Fn(DVec3) -> (f64, DVec3) + Sync + 'a;
+
+enum Surface<'a> {
+    Mesh(&'a TriMesh, Bvh),
+    Constraint(&'a Clearance<'a>),
+}
+
+impl Surface<'_> {
+    fn query(&self, p: DVec3) -> (f64, DVec3) {
+        match self {
+            Self::Mesh(mesh, bvh) => distance(p, mesh, bvh),
+            Self::Constraint(query) => query(p),
+        }
+    }
+}
+
 struct Scan<'a> {
-    mesh: &'a TriMesh,
-    bvh: Bvh,
+    surface: Surface<'a>,
     target: f64,
     grow: bool,
     faces: Vec<Option<ScanFace>>,
@@ -316,7 +333,7 @@ impl Scan<'_> {
             .zip(&outer.positions)
             .for_each(|(cached, &p)| {
                 if cached.0 != p {
-                    *cached = (p, distance(p, self.mesh, &self.bvh));
+                    *cached = (p, self.surface.query(p));
                 }
             });
         let queries: Vec<_> = self.vertices.iter().map(|v| v.1).collect();
@@ -339,7 +356,7 @@ impl Scan<'_> {
                 let mut minimum = f64::INFINITY;
                 for w in face_samples(p) {
                     let point = p[0] * w[0] + p[1] * w[1] + p[2] * w[2];
-                    let (d, gradient) = distance(point, self.mesh, &self.bvh);
+                    let (d, gradient) = self.surface.query(point);
                     minimum = minimum.min(d);
                     let missing = self.target - d;
                     if missing <= 0.0001 {
@@ -436,6 +453,25 @@ pub fn adapt_to_neighbours(
     distal: Option<&TriMesh>,
     antagonist: Option<&TriMesh>,
 ) -> Result<AdaptReport, DesignError> {
+    adapt_with_clearance(
+        crown, inner, params, adapt, mesial, distal, antagonist, None,
+    )
+    .map(|(report, _)| report)
+}
+
+/// Keep all three physical measurements independent from the optional
+/// clearance constraint. Its residual is reported separately in millimetres.
+#[allow(clippy::too_many_arguments)]
+pub fn adapt_with_clearance(
+    crown: &mut Crown,
+    inner: &InnerSurface,
+    params: &CrownParams,
+    adapt: &AdaptParams,
+    mesial: Option<&TriMesh>,
+    distal: Option<&TriMesh>,
+    antagonist: Option<&TriMesh>,
+    clearance: Option<&Clearance<'_>>,
+) -> Result<(AdaptReport, Option<f64>), DesignError> {
     if !adapt.proximal_contact.is_finite()
         || !adapt.occlusal_clearance.is_finite()
         || !adapt.influence_radius.is_finite()
@@ -523,8 +559,7 @@ pub fn adapt_to_neighbours(
         .enumerate()
         .map(|(i, mesh)| {
             mesh.map(|mesh| Scan {
-                mesh,
-                bvh: Bvh::build(mesh),
+                surface: Surface::Mesh(mesh, Bvh::build(mesh)),
                 target: if i == 2 {
                     adapt.occlusal_clearance
                 } else {
@@ -537,6 +572,15 @@ pub fn adapt_to_neighbours(
         })
         .collect();
 
+    if let Some(query) = clearance {
+        scans.push(Some(Scan {
+            surface: Surface::Constraint(query),
+            target: 0.0,
+            grow: false,
+            faces: Vec::new(),
+            vertices: Vec::new(),
+        }));
+    }
     let mut thickness_ok = true;
     let mut minimum = initial.0;
     for _ in 0..8 {
@@ -647,11 +691,14 @@ pub fn adapt_to_neighbours(
     }
     crown.mesh = result;
     crown.report.min_thickness = minimum;
-    Ok(AdaptReport {
-        mesial_contact: distances[0],
-        distal_contact: distances[1],
-        min_occlusal_distance: distances[2],
-        moved_area,
-        thickness_ok,
-    })
+    Ok((
+        AdaptReport {
+            mesial_contact: distances[0],
+            distal_contact: distances[1],
+            min_occlusal_distance: distances[2],
+            moved_area,
+            thickness_ok,
+        },
+        distances.get(3).copied().flatten(),
+    ))
 }

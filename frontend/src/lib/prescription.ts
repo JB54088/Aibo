@@ -31,7 +31,7 @@ export interface Field {
   options?: string[];
   range?: [number, number];
   point?: [number, number];
-  ticket?: boolean;
+  modelOnly?: boolean;
 }
 export const fields: Field[] = [
   {
@@ -39,71 +39,66 @@ export const fields: Field[] = [
     label: '代型类型',
     options: ['额外代型', '可拆卸代型', '一体代型'],
     help: '指定预备体与打印牙模的装配形式。',
-    ticket: true,
+    modelOnly: true,
   },
   {
     key: 'range',
     label: '打印范围',
     options: ['全颌', '半颌', '局部'],
     help: '选择牙弓中要打印的范围。',
-    ticket: true,
+    modelOnly: true,
   },
   {
     key: 'base',
     label: '底座',
     options: ['无底座模型', '带底座模型'],
     help: '牙模下方的支撑结构。',
-    ticket: true,
+    modelOnly: true,
   },
   {
     key: 'model',
     label: '模型类型',
     options: ['贯穿蜂窝', '空心', '实心'],
     help: '指定打印模型的内部结构。',
-    ticket: true,
+    modelOnly: true,
   },
   {
     key: 'wall',
     label: '壁厚',
     range: [0.1, 10],
     help: '打印模型的外壳厚度，和牙冠的最小厚度分开设置。',
-    ticket: true,
+    modelOnly: true,
   },
-  { key: 'printer', label: '打印机类型', help: '填写计划使用的打印设备。', ticket: true },
+  { key: 'printer', label: '打印机类型', help: '指定牙模输出设备。未提供设备标定时不做尺寸补偿。', modelOnly: true },
   {
     key: 'block',
     label: '填补邻牙倒凹',
     options: ['是', '否'],
-    help: '记录邻牙靠近预备体一侧的倒凹处理要求。',
-    ticket: true,
+    help: '沿就位方向计算邻牙遮挡，限制牙冠进入邻牙倒凹。缺少邻面数据时会提示复核。',
   },
   {
     key: 'groove',
     label: '是否开沟',
     options: ['是', '否'],
-    help: '在代型颈缘周围预留沟槽，以便辨认边缘线。',
-    ticket: true,
+    help: '模拟代型边缘外侧的开沟空间，检查冠边缘与开沟后模型的干涉。保留原始扫描和冠内缘。',
   },
   {
     key: 'width',
     label: '开沟宽度',
     range: [0.01, 5],
     help: '代型边缘外侧沟槽的横向宽度。',
-    ticket: true,
   },
   {
     key: 'gingival',
     label: '向龈端距离',
     range: [0, 5],
     help: '从边缘线向牙龈方向延伸的距离。',
-    ticket: true,
   },
   {
     key: 'top',
     label: '向颌面距离',
     range: [0, 5],
     help: '从边缘线向咬合面方向延伸的距离。',
-    ticket: true,
   },
   {
     key: 'angle',
@@ -130,8 +125,7 @@ export const fields: Field[] = [
     label: '车针半径',
     range: [0.01, 5],
     point: [222, 578],
-    help: '铣削刀具的半径，供后续加工核对。',
-    ticket: true,
+    help: '仅切削时按球头车针半径估算内表面补偿，保护边缘线和封闭带。打印不使用刀具补偿。',
   },
   {
     key: 'extra',
@@ -171,8 +165,7 @@ export const fields: Field[] = [
     key: 'process',
     label: '加工方式',
     options: ['打印', '切削'],
-    help: '指定牙冠后续的制作工艺。',
-    ticket: true,
+    help: '打印保留设计间隙。切削增加内表面球头车针补偿，并重新检查间隙和厚度。',
   },
   {
     key: 'minimum',
@@ -184,25 +177,67 @@ export const fields: Field[] = [
 ];
 export const inactive = (p: Plan, k: Key) =>
   (p.groove === '否' && ['width', 'gingival', 'top'].includes(k)) ||
+  (k === 'bur' && p.process !== '切削') ||
   (k === 'wall' && p.model === '实心');
 export function validate(p: Plan) {
   for (const f of fields) {
     if (inactive(p, f.key)) continue;
     const value = p[f.key].trim();
     if (!value) return '请填写' + f.label;
+    if (f.options && !f.options.includes(p[f.key])) return '请选择有效的' + f.label;
     if (f.range && (!Number.isFinite(+value) || +value < f.range[0] || +value > f.range[1]))
       return f.label + '应在 ' + f.range.join(' – ') + (f.key === 'angle' ? '°' : ' mm') + ' 之间';
   }
   if (+p.cement + +p.extra > 0.50000001) return '粘接剂间隙与额外间隙之和不能超过 0.50 mm';
   if (+p.edge > +p.minimum) return '边缘厚度不能超过最小厚度';
+  if (p.groove === '是' && +p.gingival + +p.top === 0) return '开沟时向龈端和向颌面距离不能同时为零';
   return '';
 }
-export const calculationKey = (p: Plan) =>
-  fields
-    .filter((f) => !f.ticket)
-    .map((f) => Number(p[f.key]))
-    .join('|');
-export function exportPlan(p: Plan, tooth: number, report?: string, review?:unknown) {
+// One conversion for initial generation, contact overrides and worker replay.
+// Inactive controls may still contain unfinished text from a previous selection.
+export function crownInputs(p: Plan) {
+  return {
+    profile: [+p.cement, +p.smooth, +p.edge, +p.angle, +p.proximal, +p.occlusal] as const,
+    cementGap: Math.min(0.5, +p.cement + +p.extra),
+    sealWidth: +p.height,
+    minOcclusal: +p.minimum,
+    minWall: +p.minimum,
+    block: p.block === '是',
+    groove: p.groove === '是' ? { width: +p.width, gingival: +p.gingival, top: +p.top } : null,
+    burRadius: p.process === '切削' ? +p.bur : null,
+  };
+}
+export const calculationKey = (p: Plan) => JSON.stringify(crownInputs(p));
+
+type Fragment = { fdi: number; component: number; bounds: number[] };
+
+// Model-only changes re-evaluate the scan coverage without discarding sculpting.
+// Never infer a device's resolution or a shrink factor from a free-text name.
+export function modelReview(p: Plan, tooth: number, selected: Fragment, teeth: Fragment[]) {
+  const arch = tooth < 30 ? [1, 2] : [4, 3];
+  const order = Array.from({length: 16}, (_, i) =>
+    i < 8 ? arch[0] * 10 + 8 - i : arch[1] * 10 + i - 7);
+  const matched = teeth.some(t => t.component === selected.component && t.fdi === tooth);
+  const region = matched ? teeth.filter(t => {
+    if (!order.includes(t.fdi)) return false;
+    if (p.range === '半颌') return Math.floor(t.fdi/10) === Math.floor(tooth/10);
+    if (p.range === '局部') return Math.abs(order.indexOf(t.fdi) - order.indexOf(tooth)) <= 1;
+    return true;
+  }) : [selected];
+  const coverage = matched ? '识别到 ' + region.length + ' 个牙位分片' : '仅能测量所选网格，范围待复核';
+  const span = (part: Fragment[]) => [0,1,2].map(i =>
+    Math.max(...part.map(t => t.bounds[i + 3])) - Math.min(...part.map(t => t.bounds[i])));
+  const size = span(region);
+  const shell = p.model === '实心' ? '实心' : p.model + '，壁厚 ' + p.wall + ' mm' +
+    (2 * +p.wall >= Math.min(size[0], size[1]) ? '，双侧壁厚已占满横向范围，请复核' : '');
+  const die = p.die === '一体代型' ? p.die : p.die + '外接尺寸 ' +
+    span([selected]).map(v => v.toFixed(2)).join(' × ') + ' mm';
+  const base = p.base === '带底座模型' ? '带底座，底座高度另计' : p.base;
+  return [p.range + ' · ' + coverage, '扫描范围 ' + size.map(v => v.toFixed(2)).join(' × ') + ' mm',
+    die, shell, base, p.printer.trim() + '，未进行设备标定或牙模切片'].join('。');
+}
+
+export function exportPlan(p: Plan, tooth: number, report?: string, review?:unknown, generation?: unknown) {
   const ticket = Object.fromEntries(
     fields.map((f) => [
       f.label,
@@ -217,10 +252,11 @@ export function exportPlan(p: Plan, tooth: number, report?: string, review?:unkn
           {
             牙位: tooth,
             设计需求: ticket,
-            加工单字段: fields.filter((f) => f.ticket).map((f) => f.label),
+            配套模型字段: fields.filter((f) => f.modelOnly).map((f) => f.label),
+            生成时核查: generation,
             接触复核: report,
             导出复核: review,
-            备注: '边缘角度通过厚度过渡长度近似。加工单字段不改变冠网格。',
+            备注: '边缘角度按厚度过渡近似。开沟在虚拟代型上核查。牙模壳厚与单冠最小厚度分别计算。生成时读数不代表后续编辑结果。',
           },
           null,
           2,

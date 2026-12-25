@@ -1,5 +1,5 @@
 //! A constrained height-field intaglio surface, with exact margin positions.
-//! Aibo modification: expose the original seating and orientation checks before meshing.
+//! Aibo modifications: expose the seating checks and re-certify optional milling relief.
 
 use std::{
     cmp::Ordering,
@@ -95,6 +95,19 @@ pub fn inner_surface(
     axis: DVec3,
     params: &InnerSurfaceParams,
 ) -> Result<InnerSurface, DesignError> {
+    inner_surface_with_relief(mesh, region, margin, axis, params, |_, _| Ok(None))
+}
+
+/// Optional axial relief in mm, computed on the certified intaglio. The callback
+/// cannot change connectivity, lower the surface or override seal/gap constraints.
+pub fn inner_surface_with_relief(
+    mesh: &TriMesh,
+    region: &[u32],
+    margin: &[DVec3],
+    axis: DVec3,
+    params: &InnerSurfaceParams,
+    relief: impl FnOnce(&InnerSurface, &[f64]) -> Result<Option<Vec<f64>>, DesignError>,
+) -> Result<InnerSurface, DesignError> {
     validate(params)?;
     let axis = unit_axis(axis)?;
     let frame = Frame::new(*margin.first().ok_or(DesignError::InvalidMargin)?, axis);
@@ -149,6 +162,23 @@ pub fn inner_surface(
         result.target_gaps[i] = target;
     }
     correct_faces(&mut result, frame, &prep, mesh)?;
+    if let Some(lifts) = relief(&result, &distances)? {
+        if lifts.len() != result.mesh.positions.len() {
+            return Err(DesignError::InvalidParameter("axial relief size"));
+        }
+        for (i, dz) in lifts.into_iter().enumerate() {
+            if !dz.is_finite()
+                || dz < 0.0
+                || (dz > 0.0 && (i < boundary_len || distances[i] <= params.margin_seal_width))
+            {
+                return Err(DesignError::InvalidParameter("axial relief or seal"));
+            }
+            if dz > 0.0 {
+                result.mesh.positions[i] += frame.w * dz;
+            }
+        }
+        correct_faces(&mut result, frame, &prep, mesh)?;
+    }
     // Certify the final assembly contract. Holes, disconnected islands, unused
     // vertices or a split/pinched margin must never escape as a successful
     // intaglio for crown assembly, including after clearance correction.

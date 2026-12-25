@@ -8,6 +8,7 @@
     "build:core": "cd backend/core && wasm-pack build --target web --release --out-dir ../../frontend/src/wasm --out-name aier_core",
     "test": "npm run build && npm --prefix frontend test && node scripts/verify-prescription.mjs && node scripts/verify-target.mjs && node scripts/verify-crown-brush.mjs && node scripts/verify-workbench.mjs --review && npm run test:seating",
     "test:seating": "node scripts/verify-seating.mjs",
+    "test:manufacturing": "node scripts/verify-manufacturing.mjs",
     "test:vendor": "cargo test --manifest-path backend/vendor/dentcraft/Cargo.toml --release --workspace --locked",
     "test:core": "cargo test --manifest-path backend/core/Cargo.toml --release --locked --lib --tests"
   }
