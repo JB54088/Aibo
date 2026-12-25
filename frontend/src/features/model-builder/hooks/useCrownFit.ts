@@ -1,41 +1,78 @@
-import { useEffect, useMemo, useState } from 'react'
-import type { FitInput, FitState, Surface } from '../geometry/crownFit'
+import { useEffect, useMemo, useRef, useState } from 'react'
+import type { FitState, FitTarget, Surface } from '../geometry/crownFit'
+import type { FitReply, FitRequest } from '../workers/fitWorker'
 import type { Builder } from './useBuilder'
 
 function surface({positions, indices, floorSources}: Surface): Surface {
   return {positions, indices, floorSources}
 }
 
-// Keep heavy CSG outside both editors and outside the print export queue.
-// A new geometry immediately invalidates the old readout. An interrupted
-// check is discarded, including a late message from the previous case.
+type Session = { worker: Worker; target?: FitTarget; revision: number }
+
+// Only one job may be in flight. Cancel obsolete CPU work immediately,
+// and release even a healthy worker after a minute without any checks.
 export function useCrownFit(crown: Surface | null, output: Builder['valid'], enabled: boolean, axis: number[] | null) {
-  const input = useMemo<FitInput | undefined>(() => {
-    if (!crown || !output) return
-    return { crown:surface(crown), axis, jaw:surface(output.geometry),
-      die:output.die && surface(output.die), toScan:output.report.toScan }
-  },[crown?.positions,crown?.indices,output,axis])
-  const [last, setLast] = useState<{ input: FitInput; result: FitState }>()
-  const result = last?.input === input ? last?.result : undefined
+  const target = useMemo<FitTarget | undefined>(() => output && ({
+    jaw:surface(output.geometry), die:output.die && surface(output.die), toScan:output.report.toScan,
+  }),[output])
+  const input = useMemo(() => crown && target ? { crown:surface(crown), axis, target } : undefined,
+    [crown?.positions,crown?.indices,crown?.floorSources,target,axis])
+  const [last, setLast] = useState<{ input: typeof input; result: FitState }>()
+  const session = useRef<Session | undefined>(undefined)
+  const sequence = useRef(0)
+  const result = last && last.input === input ? last.result : undefined
+
+  useEffect(() => () => {
+    session.current?.worker.terminate()
+    session.current = undefined
+  },[])
   useEffect(() => {
-    if (!input) { setLast(undefined); return }
-    if (!enabled || result) return
-    let worker: Worker | undefined, live = true
-    const complete = (result: FitState) => {
-      if (live) setLast({input,result})
-      worker?.terminate()
+    const release = () => {
+      session.current?.worker.terminate()
+      session.current = undefined
     }
+    if (!input) setLast(undefined)
+    if (!input || !enabled || result) {
+      if (!session.current) return
+      const idle = window.setTimeout(release,60000)
+      return () => clearTimeout(idle)
+    }
+
+    const id = ++sequence.current
+    let busy = false
     const timer = window.setTimeout(() => {
+      busy = true
+      const complete = (result: FitState) => {
+        if (!busy) return
+        busy = false
+        if (result.error) release()
+        setLast({ input,result })
+      }
       try {
-        worker = new Worker(new URL('../workers/fitWorker.ts', import.meta.url), { type:'module' })
-        worker.onmessage = ({ data }: MessageEvent<FitState>) => complete(data)
-        worker.onerror = () => complete({ error:'装配计算中断，无法判断重叠' })
-        worker.postMessage(input)
+        const slot = session.current ??= {
+          worker:new Worker(new URL('../workers/fitWorker.ts', import.meta.url), { type:'module' }),
+          revision:0,
+        } as Session
+        const sendTarget = slot.target !== input.target
+        if (sendTarget) slot.revision = id
+        slot.worker.onmessage = ({ data }: MessageEvent<FitReply>) => {
+          if (data.id !== id || !busy) return
+          if (!data.error) slot.target = input.target
+          complete(data)
+        }
+        slot.worker.onerror = slot.worker.onmessageerror = () => complete({ error:'装配计算中断，无法判断重叠' })
+        slot.worker.postMessage({
+          id, revision:slot.revision, target:sendTarget ? input.target : undefined,
+          crown:input.crown, axis:input.axis,
+        } satisfies FitRequest)
       } catch {
         complete({ error:'无法启动装配几何核查' })
       }
     },200)
-    return () => { live=false; clearTimeout(timer); worker?.terminate() }
+    return () => {
+      clearTimeout(timer)
+      if (busy) { busy = false; release() }
+    }
   },[input,enabled,result])
   return input ? result ?? {} as FitState : undefined
 }

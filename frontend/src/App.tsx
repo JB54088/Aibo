@@ -26,6 +26,7 @@ import {
   type TransformMode,
 } from './lib/transform';
 import Viewport from './components/Viewport';
+import CrownTransformFields from './components/CrownTransformFields';
 import {
   ModelDownloads, ModelLayers, useCaseModels, centerOfMargin, dieKey, names, printKey,
   preparationSync, loadModelBuilder, type Arch,
@@ -37,7 +38,7 @@ import { occlusionMap } from './lib/occlusion';
 import {liveOverlay, type LiveRequest, type LiveOverlay} from './lib/liveContacts';
 import { displayMap, Profile, type SectionPlane } from './components/Inspection';
 import { Layer, Views, ToolPanel, MarginHelp, Stepper, BrushControls, BrushIcon, type Detector, type Tool } from './components/Workbench';
-import { defaults, type Plan, exportPlan, calculationKey, modelReview } from './lib/prescription';
+import { defaults, type Plan, exportPlan, calculationKey, crownGeometryKey, modelReview } from './lib/prescription';
 import {initialGuidance} from './lib/jawMotion';
 import {contactOverlay,reviewTicket} from './lib/crownReview';
 import {AnatomyPanel,ContactPanel,ReviewPanel,mm,useCrownReview} from './components/CrownReview';
@@ -358,6 +359,7 @@ export default function App() {
   const [design, setDesign] = useState<DesignGenResult | null>(null);
   const [designTooth, setDesignTooth] = useState<number | null>(null);
   const [designBusy, setDesignBusy] = useState(false);
+  const [grooveBusy, setGrooveBusy] = useState(false);
   const [designStatus, setDesignStatus] = useState<string | null>(null);
   const [showInner, setShowInner] = useState(false);
   const [showCrown, setShowCrown] = useState(true);
@@ -2979,6 +2981,7 @@ export default function App() {
   }, [design, importMode]);
   const locked =
     projectingMargin ||
+    grooveBusy ||
     loadingExample ||
     busy ||
     pickBusy ||
@@ -3272,9 +3275,10 @@ export default function App() {
     if (window.innerWidth <= 760) setLayerOpen(false);
   };
   const applyPlan = async () => {
-    if (!draftTooth || !clientRef.current) return;
+    if (!draftTooth || !clientRef.current || locked) return;
     let pendingFiles = files;
-    const recalc = calculationKey(draft) !== calculationKey(plan) || draftTooth !== tooth;
+    const recalc = draftTooth !== tooth || crownGeometryKey(draft) !== crownGeometryKey(plan);
+    const grooveChanged = !recalc && calculationKey(draft) !== calculationKey(plan);
     if (!changingFile && isEditing && draftMode !== importMode) {
       inputRef.current?.click();
       return;
@@ -3306,15 +3310,32 @@ export default function App() {
       await runDesign(draft, false, true);
       return;
     }
+    if (!changingFile && grooveChanged && design && !direct) {
+      // Check the actual committed crown, including sculpting and topology edits.
+      // Until this succeeds the original ticket, models and undo stack stay active.
+      const client = clientRef.current;
+      setGrooveBusy(true);
+      setError(null);
+      try {
+        const manufacturingReport = await client.call<string>('update_groove', { tooth, plan: draft });
+        if (clientRef.current !== client) return;
+        setDesign(previous => previous && { ...previous, manufacturingReport });
+      } catch (err) {
+        setError(err instanceof Error ? err.message : String(err));
+        return;
+      } finally {
+        setGrooveBusy(false);
+      }
+    }
     if (importMode !== draftMode) switchImportMode(draftMode);
     const updateModels = !!crownBuffers && !changingFile && !recalc &&
-      (['model','base','range','die','wall'] as const).some(k => draft[k] !== plan[k]);
+      (grooveChanged || (['model','base','range','die','wall'] as const).some(k => draft[k] !== plan[k]));
     setPlan(draft);
     setTooth(draftTooth);
     toothRef.current = draftTooth;
     paramsRef.current = {plan: draft, gridStep};
     leaveSetup();
-    if (updateModels && multiTooth) showOverview();
+    if (updateModels && multiTooth && !pendingEdit) showOverview();
     setExample(false);
     setInspectBoth(false);
     resetChannel();
@@ -3379,11 +3400,12 @@ export default function App() {
       draftTooth,files.length,sampleActive,designDisabled,tooth]);
 
   const inOverview = overview && !inspectBoth;
+  const hasDesign = !!design;
   const targetPoint = useMemo(() => {
     if (!mesh || !multiTooth) return;
     if (direct) return pairedCrown ? editPivot ?? undefined : undefined;
-    if (design && selected) return centerOfMargin(marginPoints);
-  }, [mesh, multiTooth, direct, pairedCrown, editPivot, design, selected, marginPoints]);
+    if (hasDesign && selected) return centerOfMargin(marginPoints);
+  }, [mesh, multiTooth, direct, pairedCrown, editPivot, hasDesign, selected, marginPoints]);
   // Compare the actual positions, including reset/undo after the undo stack
   // has been truncated. A crown-only edit must not change the preparation.
   const prep = useMemo(() => {
@@ -3860,6 +3882,7 @@ export default function App() {
           demo={demo}
           submit={applyPlan}
           pending={loadingExample}
+          checkingGroove={grooveBusy}
           error={error}
           hasMesh={!changingFile && isEditing}
           ready={!!coreVersion && !locked}
@@ -4077,7 +4100,7 @@ export default function App() {
                 {design.manufacturingReport.split('\n').map((line,i)=>
                   <p key={i} className={/请复核|无法核查/.test(line)?'warn-box':'hint'}>{line}</p>)}
                 <p className="hint">{modelCheck}</p>
-                <small>以上为生成时的采样结果。编辑后请重新检测。</small>
+                <small>冠颈部干涉在生成或调整开沟参数时核查，其余为生成时的采样结果。编辑后请重新检测。</small>
               </details>}
               {textureWarning && <p className="warn-box">{textureWarning}</p>}
               {mesh?.scanColors && <p className="hint">扫描纹理 · 顶点采样</p>}
@@ -4731,98 +4754,8 @@ export default function App() {
                       ) : null}
                       {editCrown ? (
                         <div className="transform-box" data-testid="edit-transform-panel">
-                          <h3>牙冠位置（移动 / 旋转 / 缩放）</h3>
-                          <div className="mode-row" role="group" aria-label="变换模式">
-                            {(
-                              [
-                                ['translate', '移动'],
-                                ['rotate', '旋转'],
-                                ['scale', '缩放'],
-                              ] as [TransformMode, string][]
-                            ).map(([m, label]) => (
-                              <button
-                                key={m}
-                                type="button"
-                                className={`btn mode${transformMode === m ? ' active' : ''}`}
-                                data-testid={`transform-mode-${m}`}
-                                onClick={() => setTransformMode(m)}
-                              >
-                                {label}
-                              </button>
-                            ))}
-                          </div>
-                          <label className="field">
-                            <span>平移 X (mm)</span>
-                            <input
-                              type="number"
-                              step="0.1"
-                              data-testid="transform-tx"
-                              value={numValue(transform.tx, 3)}
-                              onChange={(e) => patchTransform('tx', e.target.value)}
-                            />
-                          </label>
-                          <label className="field">
-                            <span>平移 Y (mm)</span>
-                            <input
-                              type="number"
-                              step="0.1"
-                              data-testid="transform-ty"
-                              value={numValue(transform.ty, 3)}
-                              onChange={(e) => patchTransform('ty', e.target.value)}
-                            />
-                          </label>
-                          <label className="field">
-                            <span>平移 Z (mm)</span>
-                            <input
-                              type="number"
-                              step="0.1"
-                              data-testid="transform-tz"
-                              value={numValue(transform.tz, 3)}
-                              onChange={(e) => patchTransform('tz', e.target.value)}
-                            />
-                          </label>
-                          <label className="field">
-                            <span>旋转 X (°)</span>
-                            <input
-                              type="number"
-                              step="1"
-                              data-testid="transform-rx"
-                              value={numValue(transform.rx, 2)}
-                              onChange={(e) => patchTransform('rx', e.target.value)}
-                            />
-                          </label>
-                          <label className="field">
-                            <span>旋转 Y (°)</span>
-                            <input
-                              type="number"
-                              step="1"
-                              data-testid="transform-ry"
-                              value={numValue(transform.ry, 2)}
-                              onChange={(e) => patchTransform('ry', e.target.value)}
-                            />
-                          </label>
-                          <label className="field">
-                            <span>旋转 Z (°)</span>
-                            <input
-                              type="number"
-                              step="1"
-                              data-testid="transform-rz"
-                              value={numValue(transform.rz, 2)}
-                              onChange={(e) => patchTransform('rz', e.target.value)}
-                            />
-                          </label>
-                          <label className="field">
-                            <span>等比缩放 (×)</span>
-                            <input
-                              type="number"
-                              step="0.01"
-                              min="0.5"
-                              max="2"
-                              data-testid="transform-scale"
-                              value={numValue(transform.scale, 3)}
-                              onChange={(e) => patchTransform('scale', e.target.value)}
-                            />
-                          </label>
+                          <CrownTransformFields mode={transformMode} onMode={setTransformMode}
+                            value={transform} onChange={patchTransform} />
                           <div className="kv">
                             <span className="k">变换状态</span>
                             <span className="v" data-testid="transform-state">
@@ -4876,98 +4809,8 @@ export default function App() {
                         </div>
                       ) : design ? (
                         <div className="transform-box" data-testid="transform-panel">
-                          <h3>牙冠位置（移动 / 旋转 / 缩放）</h3>
-                          <div className="mode-row" role="group" aria-label="变换模式">
-                            {(
-                              [
-                                ['translate', '移动'],
-                                ['rotate', '旋转'],
-                                ['scale', '缩放'],
-                              ] as [TransformMode, string][]
-                            ).map(([m, label]) => (
-                              <button
-                                key={m}
-                                type="button"
-                                className={`btn mode${transformMode === m ? ' active' : ''}`}
-                                data-testid={`transform-mode-${m}`}
-                                onClick={() => setTransformMode(m)}
-                              >
-                                {label}
-                              </button>
-                            ))}
-                          </div>
-                          <label className="field">
-                            <span>平移 X (mm)</span>
-                            <input
-                              type="number"
-                              step="0.1"
-                              data-testid="transform-tx"
-                              value={numValue(transform.tx, 3)}
-                              onChange={(e) => patchTransform('tx', e.target.value)}
-                            />
-                          </label>
-                          <label className="field">
-                            <span>平移 Y (mm)</span>
-                            <input
-                              type="number"
-                              step="0.1"
-                              data-testid="transform-ty"
-                              value={numValue(transform.ty, 3)}
-                              onChange={(e) => patchTransform('ty', e.target.value)}
-                            />
-                          </label>
-                          <label className="field">
-                            <span>平移 Z (mm)</span>
-                            <input
-                              type="number"
-                              step="0.1"
-                              data-testid="transform-tz"
-                              value={numValue(transform.tz, 3)}
-                              onChange={(e) => patchTransform('tz', e.target.value)}
-                            />
-                          </label>
-                          <label className="field">
-                            <span>旋转 X (°)</span>
-                            <input
-                              type="number"
-                              step="1"
-                              data-testid="transform-rx"
-                              value={numValue(transform.rx, 2)}
-                              onChange={(e) => patchTransform('rx', e.target.value)}
-                            />
-                          </label>
-                          <label className="field">
-                            <span>旋转 Y (°)</span>
-                            <input
-                              type="number"
-                              step="1"
-                              data-testid="transform-ry"
-                              value={numValue(transform.ry, 2)}
-                              onChange={(e) => patchTransform('ry', e.target.value)}
-                            />
-                          </label>
-                          <label className="field">
-                            <span>旋转 Z (°)</span>
-                            <input
-                              type="number"
-                              step="1"
-                              data-testid="transform-rz"
-                              value={numValue(transform.rz, 2)}
-                              onChange={(e) => patchTransform('rz', e.target.value)}
-                            />
-                          </label>
-                          <label className="field">
-                            <span>等比缩放 (×)</span>
-                            <input
-                              type="number"
-                              step="0.01"
-                              min="0.5"
-                              max="2"
-                              data-testid="transform-scale"
-                              value={numValue(transform.scale, 3)}
-                              onChange={(e) => patchTransform('scale', e.target.value)}
-                            />
-                          </label>
+                          <CrownTransformFields mode={transformMode} onMode={setTransformMode}
+                            value={transform} onChange={patchTransform} />
                           <div className="kv">
                             <span className="k">变换状态</span>
                             <span className="v" data-testid="transform-state">

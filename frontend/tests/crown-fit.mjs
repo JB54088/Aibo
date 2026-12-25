@@ -1,7 +1,7 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import Module from 'manifold-3d'
-import { crownFit, fitSummary } from '../src/features/model-builder/geometry/crownFit.ts'
+import { crownFit, fitSummary, prepareFit } from '../src/features/model-builder/geometry/crownFit.ts'
 
 const lib = await Module()
 lib.setup()
@@ -70,4 +70,21 @@ test('旋转配准后沿真实轴就位，终点无体积交集仍能定位途�
   assert.equal(invalid.jaw.volume,0)
   assert.match(invalid.pathError,/就位轴/)
   assert.equal(invalid.motion,undefined)
+})
+
+test('复用同一牙模时反复换冠及切换就位方向，结果与独立重算一致', t => {
+  const jaw = box(t,[10,10,5],[0,0,0])
+  const die = box(t,[2,2,6],[2,2,0])
+  const target = { jaw, die, toScan }
+  const prepared = prepareFit(lib,target)
+  t.after(() => prepared.dispose())
+  const low = box(t,[1,1,1],[2,2,4.5],toScan)
+  const high = box(t,[1,1,1],[2,2,8],toScan)
+  for (const [crown,axis] of [[low,[0,-1,0]],[high,[1,0,0]],[low,null]]) {
+    assert.deepEqual(prepared.check({crown,axis}),crownFit(lib,{...target,crown,axis}))
+  }
+  assert.throws(() => prepared.check({crown:{...low,indices:low.indices.slice(3)}}),/闭合/)
+  assert.deepEqual(prepared.check({crown:low}),crownFit(lib,{...target,crown:low}))
+  prepared.dispose()
+  assert.throws(() => prepared.check({crown:low}),/释放/)
 })

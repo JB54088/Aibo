@@ -4,6 +4,8 @@ import { seatingPath, type SeatingPath } from './seatingPath.ts'
 
 export type Surface = Pick<Geometry, 'positions' | 'indices' | 'floorSources'>
 export type FitInput = { crown: Surface; jaw: Surface; die?: Surface; toScan: number[]; axis?: number[] | null }
+export type FitTarget = Pick<FitInput,'jaw' | 'die' | 'toScan'>
+export type FitPose = Pick<FitInput,'crown' | 'axis'>
 export type Overlap = { volume: number; point?: Vec3; mesh?: Surface; path?: SeatingPath }
 export type SeatingPreview = { axis: Vec3; crown: Surface }
 export type FitReport = { jaw: Overlap; die?: Overlap; motion?: SeatingPreview; pathError?: string }
@@ -41,7 +43,7 @@ function toBed(m: number[]): Mat4 {
 
 // Use the very same rigid transform as the static overlap. Directions use
 // only its linear part. The crown travels from +axis back to the design pose.
-function seatingPreview(input: FitInput, bed: Mat4): SeatingPreview {
+function seatingPreview(input: FitPose, bed: Mat4): SeatingPreview {
   const v = input.axis
   if (!v || v.length !== 3 || !v.every(Number.isFinite) || !(Math.hypot(...v) > 1e-10))
     throw Error('就位轴无效，请重新确认方向')
@@ -55,72 +57,106 @@ function seatingPreview(input: FitInput, bed: Mat4): SeatingPreview {
 }
 
 function alongAxis(motion: SeatingPreview, target: Surface, overlap: Overlap) {
-  const path = seatingPath(motion.crown,printSurface(target),motion.axis)
+  const path = seatingPath(motion.crown,target,motion.axis)
   if (overlap.volume > 0 && path.first == null)
     throw Error('终点存在体积重叠，未能定位首次接触，请复核就位方向和网格精度')
   return path
 }
-export function crownFit(lib: ManifoldToplevel, input: FitInput): FitReport {
-  const allocations: Manifold[] = []
-  const own = (s: Manifold) => { allocations.push(s); return s }
-  function solid(surface: Surface, label: string) {
-    const { positions, indices } = printSurface(surface)
-    let s: Manifold
-    try {
-      s = own(new lib.Manifold(new lib.Mesh({
-        numProp:3, vertProperties:positions, triVerts:indices,
-      })))
-    } catch (e) {
-      if (e instanceof WebAssembly.RuntimeError) throw e
-      throw Error(label+'网格无法构造闭合实体，请复核法线、边界及非流形边')
-    }
-    if (s.status() !== 'NoError' || s.isEmpty() || !(s.volume()>0))
-      throw Error(label+'未形成可用于装配检查的正向闭合实体')
-    return s
+function solid(lib: ManifoldToplevel, surface: Surface, label: string, owned: Manifold[]) {
+  const { positions, indices } = surface
+  let s: Manifold
+  try {
+    s = new lib.Manifold(new lib.Mesh({ numProp:3, vertProperties:positions, triVerts:indices }))
+  } catch (e) {
+    if (e instanceof WebAssembly.RuntimeError) throw e
+    throw Error(label+'网格无法构造闭合实体，请复核法线、边界及非流形边')
+  }
+  owned.push(s)
+  if (s.status() !== 'NoError' || s.isEmpty() || !(s.volume()>0))
+    throw Error(label+'未形成可用于装配检查的正向闭合实体')
+  return s
+}
+
+function release(owned: Manifold[]) {
+  while (owned.length) owned.pop()!.delete()
+}
+
+// One immutable print job per worker. Rebuild the moving crown for every
+// pose, but keep the validated jaw and die until their job is replaced.
+export function prepareFit(lib: ManifoldToplevel, target: FitTarget) {
+  const bed = toBed(target.toScan)
+  const fixed: Manifold[] = []
+  function prepare(surface: Surface, label: string) {
+    const mesh = printSurface(surface)
+    return { mesh, label, body:solid(lib,mesh,label,fixed) }
   }
   try {
-    const bed = toBed(input.toScan)
-    const crown = own(solid(input.crown,'牙冠').transform(bed))
-    function intersect(surface: Surface, label: string): Overlap {
-      const contact = own(crown.intersect(solid(surface,label)))
-      if (contact.status() !== 'NoError') throw Error('无法核对牙冠与'+label+'的装配')
-      if (contact.isEmpty()) return {volume:0}
-      const volume = contact.volume()
-      if (!Number.isFinite(volume) || volume < 0) throw Error(label+'重叠体积异常')
-      if (volume === 0) return {volume:0}
-      const { vertProperties: positions, triVerts: indices } = contact.getMesh()
-      // The centroid of the largest triangle lies on the actual intersection.
-      // A centroid of several disjoint patches could lie in empty space.
-      let area = 0, point: Vec3 | undefined
-      for (let i=0; i<indices.length; i+=3) {
-        const a=indices[i]*3, b=indices[i+1]*3, c=indices[i+2]*3, p=positions
-        const x=p[b]-p[a], y=p[b+1]-p[a+1], z=p[b+2]-p[a+2]
-        const u=p[c]-p[a], v=p[c+1]-p[a+1], w=p[c+2]-p[a+2]
-        const size=(y*w-z*v)**2+(z*u-x*w)**2+(x*v-y*u)**2
-        if (size>area) {
-          area = size
-          point = [p[a]+(x+u)/3, p[a+1]+(y+v)/3, p[a+2]+(z+w)/3]
+    const jaw = prepare(target.jaw,'牙模')
+    const die = target.die && prepare(target.die,'代型')
+    return {
+      dispose: () => release(fixed),
+      check(pose: FitPose): FitReport {
+        if (!fixed.length) throw Error('牙模缓存已释放，请重新核查')
+        const temporary: Manifold[] = []
+        try {
+          const crown = solid(lib,printSurface(pose.crown),'牙冠',temporary).transform(bed)
+          temporary.push(crown)
+          function intersect({ body, label }: typeof jaw): Overlap {
+            const contact = crown.intersect(body)
+            temporary.push(contact)
+            if (contact.status() !== 'NoError') throw Error('无法核对牙冠与'+label+'的装配')
+            if (contact.isEmpty()) return {volume:0}
+            const volume = contact.volume()
+            if (!Number.isFinite(volume) || volume < 0) throw Error(label+'重叠体积异常')
+            if (volume === 0) return {volume:0}
+            const { vertProperties: positions, triVerts: indices } = contact.getMesh()
+            // The centroid of the largest triangle lies on the actual intersection.
+            // A centroid of several disjoint patches could lie in empty space.
+            let area = 0, point: Vec3 | undefined
+            for (let i=0; i<indices.length; i+=3) {
+              const a=indices[i]*3, b=indices[i+1]*3, c=indices[i+2]*3, p=positions
+              const x=p[b]-p[a], y=p[b+1]-p[a+1], z=p[b+2]-p[a+2]
+              const u=p[c]-p[a], v=p[c+1]-p[a+1], w=p[c+2]-p[a+2]
+              const size=(y*w-z*v)**2+(z*u-x*w)**2+(x*v-y*u)**2
+              if (size>area) {
+                area = size
+                point = [p[a]+(x+u)/3, p[a+1]+(y+v)/3, p[a+2]+(z+w)/3]
+              }
+            }
+            if (!point) throw Error(label+'重叠区域无法定位')
+            return { volume, point, mesh: { positions, indices } }
+          }
+          const report: FitReport = { jaw:intersect(jaw), die:die && intersect(die) }
+          if (pose.axis) {
+            try {
+              const motion = seatingPreview(pose,bed)
+              const jawPath = alongAxis(motion,jaw.mesh,report.jaw)
+              const diePath = die && report.die && alongAxis(motion,die.mesh,report.die)
+              report.motion = motion
+              report.jaw.path = jawPath
+              if (report.die) report.die.path = diePath
+            } catch (e) {
+              report.pathError = e instanceof Error ? e.message : '就位路径计算中断'
+            }
+          }
+          return report
+        } finally {
+          release(temporary)
         }
-      }
-      if (!point) throw Error(label+'重叠区域无法定位')
-      return { volume, point, mesh: { positions, indices } }
+      },
     }
-    const report: FitReport = { jaw:intersect(input.jaw,'牙模'), die:input.die && intersect(input.die,'代型') }
-    if (input.axis) {
-      try {
-        const motion = seatingPreview(input,bed)
-        const jaw = alongAxis(motion,input.jaw,report.jaw)
-        const die = input.die && report.die && alongAxis(motion,input.die,report.die)
-        report.motion = motion
-        report.jaw.path = jaw
-        if (report.die) report.die.path = die
-      } catch (e) {
-        report.pathError = e instanceof Error ? e.message : '就位路径计算中断'
-      }
-    }
-    return report
+  } catch (e) {
+    release(fixed)
+    throw e
+  }
+}
+
+export function crownFit(lib: ManifoldToplevel, input: FitInput): FitReport {
+  const prepared = prepareFit(lib,input)
+  try {
+    return prepared.check(input)
   } finally {
-    for (const entry of allocations.reverse()) entry.delete()
+    prepared.dispose()
   }
 }
 

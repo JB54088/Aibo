@@ -10,7 +10,7 @@
 - [工作区清单](Cargo.toml) 调整成员和相对路径，移除未引入的 `dentcraft-render` 和 `dentcraft-mcp` 引用。
 - 排除依赖 GPU 的 `dentcraft-anatomy/tests/preview.rs`，并从[对应清单](dentcraft-anatomy/Cargo.toml) 去掉专为该测试使用的 `dentcraft-render` 和 `image` 开发依赖。
 - [inner.rs](dentcraft-design/src/inner.rs) 公开生成前检查，和内表面共用超限判定。[margin_overhang.rs](dentcraft-design/src/margin_overhang.rs) 允许回传超限采样位置。[polygon.rs](dentcraft-design/src/polygon.rs) 对射线交点和最近边查询增加索引，并以逐边遍历核对结果。详见[就位道集成报告](../../../docs/就位道与内冠生成检查.md)。
-- [inner.rs](dentcraft-design/src/inner.rs) 增加可选轴向补偿并再次校验间隙。[contacts.rs](dentcraft-design/src/contacts.rs) 支持额外的单向净距约束，保留原来的三项接触测量和安全检查。原始接口默认关闭这两项扩展。球头包络和邻牙倒凹投影位于 [Aibo 内核](../../core/src/manufacturing.rs)。升级时复核上述差异并保留原始许可及版权声明。
+- [inner.rs](dentcraft-design/src/inner.rs) 增加可选轴向补偿并再次校验间隙。[contacts.rs](dentcraft-design/src/contacts.rs) 支持额外的单向净距约束，保留原来的三项接触测量和安全检查。原始接口默认关闭这两项扩展。球头包络和邻牙倒凹投影位于 [Aibo 内核](../../core/src/api/manufacturing.rs)。升级时复核上述差异并保留原始许可及版权声明。
 - [bvh.rs](dentcraft-mesh/src/bvh.rs) 增加了包围盒查询和拓扑不变时的局部更新。升级后请核对局部更新与完整重建的查询结果，并保留原始许可及版权声明。
 - 本目录的 `Cargo.lock` 用于单独测试这六个库。Aibo 构建使用 [backend/core/Cargo.lock](../../core/Cargo.lock)。
 

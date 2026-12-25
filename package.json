@@ -16,6 +16,7 @@
     "test:builder": "node tests/integration/verify-builder.mjs",
     "test:manufacturing": "node tests/integration/verify-manufacturing.mjs",
     "test:e2e": "node tests/e2e/verify-case-models.mjs",
+    "test:preview": "node tests/integration/verify-preview.mjs",
     "test:vendor": "cargo test --manifest-path backend/vendor/dentcraft/Cargo.toml --release --workspace --locked",
     "test:core": "cargo test --manifest-path backend/core/Cargo.toml --release --locked --lib --tests"
   }

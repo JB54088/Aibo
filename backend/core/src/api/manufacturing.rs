@@ -10,6 +10,22 @@ pub(super) struct Process {
     pub bur: Option<f64>,
 }
 
+fn checked_groove(
+    width: Option<f64>,
+    gingival: f64,
+    top: f64,
+) -> Result<Option<[f64; 3]>, JsValue> {
+    if width.is_some_and(|w| {
+        !(0.01..=5.).contains(&w)
+            || !(0.0..=5.).contains(&gingival)
+            || !(0.0..=5.).contains(&top)
+            || gingival + top <= 0.
+    }) {
+        return Err(JsValue::from_str("请检查开沟宽度和向龈端、向颌面距离"));
+    }
+    Ok(width.map(|w| [w, gingival, top]))
+}
+
 #[wasm_bindgen]
 impl MarginTracerHandle {
     /// Omit the radius for printing. A missing width disables the entire groove.
@@ -21,27 +37,15 @@ impl MarginTracerHandle {
         top: f64,
         bur: Option<f64>,
     ) -> Result<(), JsValue> {
-        let valid_radius = |r: f64| (0.01..=5.).contains(&r);
-        if bur.is_some_and(|r| !valid_radius(r)) {
+        if bur.is_some_and(|r| !(0.01..=5.).contains(&r)) {
             return Err(JsValue::from_str("切削车针半径应为 0.01–5 mm"));
         }
-        if width.is_some_and(|w| {
-            !valid_radius(w)
-                || !(0.0..=5.).contains(&gingival)
-                || !(0.0..=5.).contains(&top)
-                || gingival + top <= 0.
-        }) {
-            return Err(JsValue::from_str("请检查开沟宽度和向龈端、向颌面距离"));
-        }
+        let groove = checked_groove(width, gingival, top)?;
         let next = self
             .pending_prescription
             .as_mut()
             .unwrap_or(&mut self.prescription);
-        next.process = Process {
-            block,
-            groove: width.map(|w| [w, gingival, top]),
-            bur,
-        };
+        next.process = Process { block, groove, bur };
         Ok(())
     }
 
@@ -49,6 +53,69 @@ impl MarginTracerHandle {
         let Some(cache) = &self.crown_cache else {
             return String::new();
         };
+        self.report_with_groove(
+            &cache.inner,
+            &cache.built.mesh.positions[cache.outer_offset..],
+            self.prescription.process.groove,
+        )
+    }
+
+    /// Recheck the current sculpted crown without rebuilding the shell or losing undo.
+    pub fn update_groove(
+        &mut self,
+        width: Option<f64>,
+        gingival: f64,
+        top: f64,
+    ) -> Result<String, JsValue> {
+        self.commit_groove(None, checked_groove(width, gingival, top)?)
+    }
+
+    /// A free edit (including a screw channel) can change the outer vertex offset.
+    pub fn update_edited_groove(
+        &mut self,
+        editor: &CrownEditor,
+        width: Option<f64>,
+        gingival: f64,
+        top: f64,
+    ) -> Result<String, JsValue> {
+        self.commit_groove(Some(editor), checked_groove(width, gingival, top)?)
+    }
+}
+
+impl MarginTracerHandle {
+    fn commit_groove(
+        &mut self,
+        editor: Option<&CrownEditor>,
+        groove: Option<[f64; 3]>,
+    ) -> Result<String, JsValue> {
+        let cache = self
+            .crown_cache
+            .as_ref()
+            .ok_or_else(|| JsValue::from_str("请先生成牙冠，再核查开沟"))?;
+        let outer = if let Some(ed) = editor {
+            if ed
+                .shell
+                .as_ref()
+                .is_none_or(|s| s.inner.positions != cache.inner.mesh.positions)
+                || ed.outer_offset >= ed.mesh.positions.len()
+            {
+                return Err(JsValue::from_str("当前牙冠与内表面不匹配，未更新开沟参数"));
+            }
+            &ed.mesh.positions[ed.outer_offset..]
+        } else {
+            &cache.built.mesh.positions[cache.outer_offset..]
+        };
+        let report = self.report_with_groove(&cache.inner, outer, groove);
+        self.prescription.process.groove = groove;
+        Ok(report)
+    }
+
+    fn report_with_groove(
+        &self,
+        inner: &InnerSurface,
+        outer: &[DVec3],
+        groove: Option<[f64; 3]>,
+    ) -> String {
         let rx = &self.prescription;
         let process = match rx.process.bur {
             Some(r) => format!(
@@ -76,13 +143,7 @@ impl MarginTracerHandle {
         } else {
             "缺少可用邻面，未填补邻牙倒凹，请复核。".into()
         };
-        let groove = groove_check(
-            &self.bvh,
-            &self.mesh,
-            &cache.inner,
-            &cache.built.mesh,
-            rx.process.groove,
-        );
+        let groove = groove_check(&self.bvh, &self.mesh, inner, outer, groove);
         format!("{process}\n{block}\n{groove}")
     }
 }
@@ -141,7 +202,7 @@ fn groove_check(
     bvh: &Bvh,
     mesh: &TriMesh,
     inner: &InnerSurface,
-    crown: &TriMesh,
+    outer: &[DVec3],
     groove: Option<[f64; 3]>,
 ) -> String {
     let z = inner.axis;
@@ -164,7 +225,7 @@ fn groove_check(
     let mut after = f64::INFINITY;
     let mut count = 0;
     let mut relieved = 0;
-    for &p in &crown.positions[inner.mesh.positions.len()..] {
+    for &p in outer {
         let height = (p - center).dot(z);
         if height > ceiling {
             continue;
@@ -436,7 +497,15 @@ mod tests {
         let bvh = Bvh::build(&scan);
         let mut crown = inner.mesh.clone();
         crown.positions.push(DVec3::new(1.3, 0., 0.05));
-        let check = |g| groove_check(&bvh, &scan, &inner, &crown, g);
+        let check = |g| {
+            groove_check(
+                &bvh,
+                &scan,
+                &inner,
+                &crown.positions[inner.mesh.positions.len()..],
+                g,
+            )
+        };
         assert!(check(None).contains("存在干涉"));
         assert!(check(Some([0.2, 0.5, 0.5])).contains("存在干涉"));
         assert!(check(Some([0.5, 0.5, 0.1])).contains("存在干涉"));

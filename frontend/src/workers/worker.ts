@@ -3,7 +3,7 @@
 
 import {reviewCrown, type ReviewRequest, type Feature} from '../lib/crownReview';
 import type {LiveRequest, LiveSamples} from '../lib/liveContacts';
-import { crownInputs, validate, type Plan } from '../lib/prescription';
+import { crownGeometryKey, crownInputs, grooveInputs, validate, type Plan } from '../lib/prescription';
 import init, {
   version,
   ping,
@@ -215,6 +215,8 @@ let importedMesh: ImportedMesh | null = null;
 /// 全牙列模型中点选出的目标牙分片：边缘线识别/内表面/牙冠只在该分片上计算。
 let toothMesh: ImportedMesh | null = null;
 let marginTracer: MarginTracerHandle | null = null;
+// Only successful designs can accept an incremental manufacturing pass.
+const generated = new WeakMap<MarginTracerHandle, { tooth: number; key: string }>();
 /// 任务 8：导入牙冠模型的编辑器（真实顶点编辑 + 撤销 + 导出）。
 let crownEditor: CrownEditor | null = null;
 /// 任务 9：每个已导入来源文件各保留一个独立网格句柄（多文件叠加，用于区分上下颌 / 对颌）。
@@ -637,6 +639,7 @@ export type CoreRequest =
   | { id: number; method: 'surface_distance'; args: { point: number[] } }
   | { id: number; method: 'project_margin_edit'; args: { before: Float32Array; after: Float32Array } }
   | { id: number; method: 'follow_margin'; args: { points: number[] } }
+  | { id: number; method: 'update_groove'; args: { tooth: number; plan: Plan } }
   | {
       id: number;
       method: 'design_crown';
@@ -1169,6 +1172,22 @@ self.onmessage = async (event: MessageEvent<CoreRequest>) => {
         transfer = packed.transfer;
         break;
       }
+      case 'update_groove': {
+        const { tooth, plan } = req.args;
+        const issue = validate(plan);
+        if (issue) throw new Error(issue);
+        const current = marginTracer && generated.get(marginTracer);
+        if (!marginTracer || !current || toothStale || crownEditor || current.tooth !== tooth ||
+            current.key !== crownGeometryKey(plan)) {
+          throw new Error('牙位、预备体或单冠参数已变化，请重新生成牙冠');
+        }
+        const groove = grooveInputs(plan);
+        const args = [groove?.width, groove?.gingival ?? 0, groove?.top ?? 0] as const;
+        result = crownEdit9
+          ? marginTracer.update_edited_groove(crownEdit9, ...args)
+          : marginTracer.update_groove(...args);
+        break;
+      }
       case 'design_crown': {
         const issue = validate(req.args.plan);
         if (issue) throw new Error(issue);
@@ -1235,6 +1254,7 @@ self.onmessage = async (event: MessageEvent<CoreRequest>) => {
         fittedTemplate = marginTracer.fitted_template();
         const elapsedMs = performance.now() - started;
         const packed = packDesignResult(res, elapsedMs, marginTracer);
+        generated.set(marginTracer, { tooth: a.tooth, key: crownGeometryKey(a.plan) });
         dropCrownEdit9();
         result = packed.out;
         transfer = packed.transfer;

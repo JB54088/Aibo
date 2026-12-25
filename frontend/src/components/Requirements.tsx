@@ -121,6 +121,7 @@ interface Props {
   mode: 'crown' | 'prep';
   switchMode: (m: 'crown' | 'prep') => void;
   pending: boolean;
+  checkingGroove: boolean;
   error: string | null;
   hasMesh: boolean;
   ready: boolean;
@@ -140,6 +141,7 @@ export default function Requirements({
   mode,
   switchMode,
   pending,
+  checkingGroove,
   error,
   hasMesh,
   ready,
@@ -511,7 +513,7 @@ export default function Requirements({
             {error ||
               (!tooth ? '请在牙位图中选择要设计的牙号。' : '') ||
               issue ||
-              (!ready
+              (checkingGroove ? '正在复核当前牙冠的开沟净距…' : !ready
                 ? '正在加载设计核心…'
                 : pending
                   ? '正在加载示例…'
@@ -520,12 +522,12 @@ export default function Requirements({
                     : direct
                       ? '可单独导入牙冠，或同时导入单冠 STL 和已配准的上下颌 PLY。'
                       : review
-                        ? hasMesh ? '同一牙位已有牙冠时，修改单冠参数将重新生成。' :
+                        ? hasMesh ? '只调整开沟或配套牙模会保留牙冠编辑。修改牙冠几何参数会重新生成。' :
                           '确认后定位 ' + tooth + ' 号预备体，检查边缘线后生成单冠和配套牙模。'
                         : '已选 ' + tooth + ' 号牙 · ' + toothName(tooth))}
           </span>
           {review && (
-            <button type="button" className="back" onClick={() => setReview(false)}>
+            <button type="button" className="back" disabled={checkingGroove} onClick={() => setReview(false)}>
               上一步
             </button>
           )}

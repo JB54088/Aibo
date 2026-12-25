@@ -6,7 +6,8 @@ import type { PreparationDelta } from '../preparationSync'
 import { fitSummary, type Surface } from '../geometry/crownFit'
 import { useCrownFit } from './useCrownFit'
 import { dieKey, matchArches, names, printKey, printOptions } from '../casePlan'
-import { useBuilder, type Job } from './useBuilder'
+import type { Job } from '../archJob'
+import { useBuilder } from './useBuilder'
 
 export function useCaseModels(files: File[], sources: { bounds: number[] }[], tooth: number,
   plan: Plan, sample: boolean, target: number[] | undefined, margin: Float32Array | null,

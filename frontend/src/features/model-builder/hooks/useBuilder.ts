@@ -1,19 +1,21 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
-import type { PreparationDelta } from '../preparationSync'
+import { reconcileJob, type Job } from '../archJob'
 import { defaults, type Arch, type Geometry, type Options, type Reply, type Report, type Request, type Scan } from '../types'
 
 type Source = { geometry: Geometry; info: Scan }
 type Output = { geometry: Geometry; report: Report; settings: Options; die?: Geometry }
 
-export type Job = { file: File; sample: boolean; tooth: number; initial: Options; preparation?: PreparationDelta }
 export type Builder = ReturnType<typeof useBuilder>
 
 // File identity guards against late replies crossing cases. Changing a prescription
 // invalidates the displayed result immediately and reuses the loaded arch.
-export function useBuilder(arch: Arch, files: File[], job?: Job) {
+export function useBuilder(arch: Arch, files: File[], request?: Job) {
   const worker = useRef<Worker | null>(null)
   const sequence = useRef(0)
-  const [loaded, setLoaded] = useState<{ file: File; preparation?: PreparationDelta; sample?: boolean }>()
+  // Only the most recent request sent to this worker can be reused. A
+  // pending slider update or an explicit manual rebuild still gets new settings.
+  const [loaded, setLoaded] = useState<Job>()
+  const job = useMemo(() => reconcileJob(loaded, request), [loaded, request])
   const [manual, setManual] = useState<{ job: Job; options: Options }>()
   // Temporarily losing the crown while brushing a preparation invalidates
   // meshes, but the same tooth should keep its explicitly selected settings.
@@ -84,7 +86,7 @@ export function useBuilder(arch: Arch, files: File[], job?: Job) {
     setSource(undefined)
     setOutput(undefined)
     setFailure(undefined)
-    setLoaded({ file, preparation, sample })
+    setLoaded(job)
     setBusy(preparation ? '同步预备体修整并核对口扫' : '清理口扫并拟合咬合平面')
     try {
       if (!/\.(stl|ply|obj)$/i.test(file.name)) throw Error('请选择 STL、PLY 或 OBJ 口扫文件')
@@ -126,17 +128,18 @@ export function useBuilder(arch: Arch, files: File[], job?: Job) {
   }
 
   useEffect(() => {
-    if (!current || !source || busy || valid || error) return
+    if (!job || !current || !source || busy || valid || error) return
     const handle = window.setTimeout(() => {
       if (!worker.current) return
       active.current = settings
+      setLoaded(job)
       setBusy(settings.finish.mode === 'honeycomb' ? '生成贯穿蜂窝并检查壁厚' :
         settings.finish.mode === 'hollow' ? '计算内腔、壁厚和排液孔' :
         settings.finish.mode === 'die' ? '分割代型并检查配合' : '缝合底座并检查网格')
       worker.current.postMessage({ action: 'build', settings, id: ++sequence.current } satisfies Request)
     }, 260)
     return () => clearTimeout(handle)
-  }, [current, settings, busy, source, valid, error])
+  }, [job, current, settings, busy, source, valid, error])
 
   function download(die = false) {
     if (busy || !valid || error || !worker.current) return
