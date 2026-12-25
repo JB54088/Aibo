@@ -255,8 +255,12 @@ export default function Requirements({
         </b>
         <p>{field.help}</p>
         <small>
-          {field.ticket
-            ? '加工单参数 · 不修改牙冠网格'
+          {field.modelOnly
+            ? '配套牙模 · 核查打印要求'
+            : inactive(plan, key)
+              ? '当前设置下不参与计算'
+            : ['groove','width','gingival','top'].includes(key)
+              ? '代型开沟 · 生成时检查冠颈部干涉'
             : field.key === 'angle'
               ? '牙冠参数 · 近似过渡'
               : '牙冠参数 · 参与生成'}
@@ -466,7 +470,7 @@ export default function Requirements({
                               'bur',
                             ].map((k) => fields.find((f) => f.key === k)!)
                         )
-                          .filter((f) => !inactive(plan, f.key))
+                          .filter((f) => f.key === 'bur' || !inactive(plan, f.key))
                           .map(control)}
                       </div>
                     </section>
@@ -499,7 +503,8 @@ export default function Requirements({
                     : direct
                       ? '可单独导入牙冠，或同时导入单冠 STL 和已配准的上下颌 PLY。'
                       : review
-                        ? '确认后定位 ' + tooth + ' 号预备体，检查边缘线后再生成单冠。'
+                        ? hasMesh ? '同一牙位已有牙冠时，修改单冠参数将重新生成。' :
+                          '确认后定位 ' + tooth + ' 号预备体，检查边缘线后再生成单冠。'
                         : '已选 ' + tooth + ' 号牙 · ' + toothName(tooth))}
           </span>
           {review && (

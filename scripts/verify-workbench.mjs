@@ -4,20 +4,20 @@ import assert from 'node:assert/strict';
 import { call } from './worker-harness.mjs';
 import { makeChannel } from '../frontend/src/lib/channel.ts';
 import { marginHandles, moveMargin } from '../frontend/src/lib/margin.ts';
-import { defaults, fields, validate, calculationKey } from '../frontend/src/lib/prescription.ts';
+import { defaults, fields, validate, calculationKey, inactive } from '../frontend/src/lib/prescription.ts';
 import { occlusionMap } from '../frontend/src/lib/occlusion.ts';
 import { indexOpposition, excursions, initialGuidance, jawPose, steps } from '../frontend/src/lib/jawMotion.ts';
 
-const measured = fields.filter(f => !f.ticket);
+const measured = fields.filter(f => !f.modelOnly);
 assert.equal(fields.length, 22);
-assert.equal(measured.length, 9);
+assert.equal(measured.length, 16);
 assert.equal(fields.filter(f => f.point).length, 8);
 assert.equal(validate(defaults), '');
 assert(validate({ ...defaults, edge: '0.6' }));
 assert(validate({ ...defaults, cement: '0.49' }));
 for (const field of fields) {
-  const changed = {...defaults, [field.key]: field.range ? field.range[1].toString() : 'test'};
-  assert.equal(calculationKey(changed) === calculationKey(defaults), !!field.ticket, field.key);
+  const changed = {...defaults, [field.key]: field.range ? field.range[1].toString() : field.options?.[1] ?? 'test'};
+  assert.equal(calculationKey(changed) === calculationKey(defaults), !!field.modelOnly || inactive(defaults, field.key), field.key);
 }
 console.log('PASS fields, recalculation and validation', measured.map(f => f.label).join(' '));
 
@@ -98,11 +98,11 @@ const {points} = process.argv.includes('--from-preview')
   : await call('detect_margin', {seed,axis});
 const p = defaults;
 const design = await call('design_crown', {
-  tooth, marginPoints: Array.from(points), cementGap: +p.cement + +p.extra,
-  sealWidth: +p.height, minWall: +p.minimum, minOcclusal: +p.minimum, gridStep: 0.08,
-  profile: [+p.cement, +p.smooth, +p.edge, +p.angle, +p.proximal, +p.occlusal],
+  tooth, marginPoints: Array.from(points), plan: p, gridStep: 0.08,
 });
 assert(design.crownClosed);
+assert.match(design.manufacturingReport, /打印.*未施加车针补偿/);
+assert.match(design.manufacturingReport, /虚拟代型开沟/);
 if (process.argv.includes('--from-sunk')) {
   const displacement = Math.max(...design.marginPoints.map((v, i) => Math.abs(v - liveSink.points[i])));
   assert(displacement < 0.1, 'design drifted ' + displacement + ' mm from the edited, sunk curve');

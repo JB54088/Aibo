@@ -29,9 +29,7 @@ const points = margin.points;
 const axis = real ? vertical : [0.45,0,-1];
 const check = dir => call('analyze_axis',{axis:Array.from(dir), points});
 const design = () => call('design_crown',{
-  tooth,marginPoints:Array.from(points),cementGap:+plan.cement + +plan.extra,
-  sealWidth:+plan.height,minWall:+plan.minimum,minOcclusal:+plan.minimum,gridStep:0.08,
-  profile:[+plan.cement,+plan.smooth,+plan.edge,+plan.angle,+plan.proximal,+plan.occlusal],
+  tooth, marginPoints:Array.from(points), plan, gridStep:0.08,
 });
 function inspect(label, report) {
   const m=report.overhang;

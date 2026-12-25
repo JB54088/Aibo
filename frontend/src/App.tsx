@@ -33,7 +33,7 @@ import { occlusionMap } from './lib/occlusion';
 import {liveOverlay, type LiveRequest, type LiveOverlay} from './lib/liveContacts';
 import { displayMap, Profile, type SectionPlane } from './components/Inspection';
 import { Layer, Views, ToolPanel, MarginHelp, Stepper, BrushControls, BrushIcon, type Detector, type Tool } from './components/Workbench';
-import { defaults, type Plan, exportPlan, calculationKey } from './lib/prescription';
+import { defaults, type Plan, exportPlan, calculationKey, modelReview } from './lib/prescription';
 import {initialGuidance} from './lib/jawMotion';
 import {contactOverlay,reviewTicket} from './lib/crownReview';
 import {AnatomyPanel,ContactPanel,ReviewPanel,mm,useCrownReview} from './components/CrownReview';
@@ -342,10 +342,6 @@ export default function App() {
   const [showInner, setShowInner] = useState(false);
   const [showCrown, setShowCrown] = useState(true);
   const [crownXray, setCrownXray] = useState(false);
-  const cementGap = Math.min(0.5, +plan.cement + +plan.extra);
-  const sealWidth = +plan.height;
-  const minOcclusal = +plan.minimum;
-  const minWall = +plan.minimum;
   const [gridStep, setGridStep] = useState(0.08);
 
   // 牙冠变换（未确认的预览变换 → 确认后交给算法重算）
@@ -457,7 +453,7 @@ export default function App() {
   focusColorsRef.current = focusColors;
   const toothRef = useRef(tooth);
   toothRef.current = tooth;
-  const params = { cementGap, sealWidth, minOcclusal, minWall, gridStep, plan };
+  const params = { gridStep, plan };
   const paramsRef = useRef(params);
   paramsRef.current = params;
   const sculptRadiusRef = useRef(sculptRadius);
@@ -1179,13 +1175,13 @@ export default function App() {
   // -------------------------------------------------------------------------
   // 生成（步骤 3）：内表面 + 牙冠，自动生成 / 换牙位 / 手动重新生成共用
   // -------------------------------------------------------------------------
-  const runDesign = async (revised?:Plan, inspectAfter=false) => {
+  const runDesign = async (revised?:Plan, inspectAfter=false, confirmed=false) => {
     const client = clientRef.current;
     const pts = marginPointsRef.current;
     const code = toothRef.current;
     if (locked || !client || !pts || !selected || selected.fdi !== code || !code) return;
     if (
-      design &&
+      !confirmed && design &&
       (sculptSteps || crownOverride || appliedCount) &&
       !window.confirm('重新生成将替换当前牙冠的编辑，继续吗？')
     )
@@ -1217,18 +1213,7 @@ export default function App() {
       const res = await client.call<DesignGenResult>('design_crown', {
         marginPoints: Array.from(pts),
         tooth: code,
-        profile: [
-          +params.plan.cement,
-          +params.plan.smooth,
-          +params.plan.edge,
-          +params.plan.angle,
-          +params.plan.proximal,
-          +params.plan.occlusal,
-        ],
-        cementGap: params.cementGap,
-        sealWidth: params.sealWidth,
-        minOcclusal: params.minOcclusal,
-        minWall: params.minWall,
+        plan: params.plan,
         gridStep: params.gridStep,
       });
       if (token !== designTokenRef.current) return;
@@ -2471,8 +2456,8 @@ export default function App() {
         qz,
         qw,
         scale: t.scale,
-        minOcclusal: params.minOcclusal,
-        minWall: params.minWall,
+        minOcclusal: +params.plan.minimum,
+        minWall: +params.plan.minimum,
         resetFirst,
       }, (label,step,count)=>setPlacementJob({label,step,count}));
       invalidateSculpt();
@@ -2592,8 +2577,8 @@ export default function App() {
         height: next.height,
         wear: next.wear,
         cuspHeight: next.cuspHeight,
-        minOcclusal: params.minOcclusal,
-        minWall: params.minWall,
+        minOcclusal: +params.plan.minimum,
+        minWall: +params.plan.minimum,
       });
       setDesign(res);
       setShowCrown(true);
@@ -3279,18 +3264,17 @@ export default function App() {
         setLoadingExample(false);
       }
     }
+    if (!changingFile && recalc && design && !direct && tooth === draftTooth && marginPoints) {
+      // Commit the new prescription only if the matching crown was built.
+      leaveSetup();
+      await runDesign(draft, false, true);
+      return;
+    }
     if (importMode !== draftMode) switchImportMode(draftMode);
     setPlan(draft);
     setTooth(draftTooth);
     toothRef.current = draftTooth;
-    paramsRef.current = {
-      plan: draft,
-      cementGap: Math.min(0.5, +draft.cement + +draft.extra),
-      sealWidth: +draft.height,
-      minWall: +draft.minimum,
-      minOcclusal: +draft.minimum,
-      gridStep,
-    };
+    paramsRef.current = {plan: draft, gridStep};
     leaveSetup();
     setExample(false);
     setInspectBoth(false);
@@ -3387,7 +3371,9 @@ export default function App() {
       +(review.antagonist!=null?' · 对颌三维 '+mm(review.antagonist):'')
       +(review.issues.length?'。待复核 · '+review.issues.join('、'):'')
     :reviewError||'当前网格尚未复核';
-  const downloadTicket=()=>exportPlan(plan,tooth,contactSummary,review?reviewTicket(review):undefined);
+  const modelCheck = design && selected ? modelReview(plan, tooth, selected, dentition?.teeth ?? []) : undefined;
+  const downloadTicket=()=>exportPlan(plan,tooth,contactSummary,review?reviewTicket(review):undefined,
+    design ? {单冠: design.manufacturingReport, 配套牙模: modelCheck, 装配测距: design.contactReport} : undefined);
   const currentSide=detection==='contacts'?review?.[contactSide]:null;
   const neighborColors=useMemo(()=>contactOverlay(currentSide??null,+plan.proximal),[currentSide,plan.proximal]);
   const features=design && crownBuffers?.indices.length===design.crown.indices.length?
@@ -3977,6 +3963,13 @@ export default function App() {
                   {design?.contactReport&&<small style={{display:'block'}}>生成时三维测距（历史） · {design.contactReport}</small>}
                 </p>
               </details>}
+              {design && <details className="check-info" data-testid="prescription-report">
+                <summary>设计需求与生成核查</summary>
+                {design.manufacturingReport.split('\n').map((line,i)=>
+                  <p key={i} className={/请复核|无法核查/.test(line)?'warn-box':'hint'}>{line}</p>)}
+                <p className="hint">{modelCheck}</p>
+                <small>以上为生成时的采样结果。编辑后请重新检测。</small>
+              </details>}
               {textureWarning && <p className="warn-box">{textureWarning}</p>}
               {mesh?.scanColors && <p className="hint">扫描纹理 · 顶点采样</p>}
               {pairedCrown && <p className="warn-box">已关联双颌。导入冠未分内外面，检测取整冠顶点。</p>}
@@ -4049,10 +4042,13 @@ export default function App() {
               </div>}
               groove={<>
                 <div className="map-label"><span>开沟</span><strong>{plan.groove}</strong></div>
+                {plan.groove === '是' && <>
                 <div className="map-label"><span>开沟宽度</span><span>{plan.width} mm</span></div>
                 <div className="map-label"><span>向龈端距离</span><span>{plan.gingival} mm</span></div>
                 <div className="map-label"><span>向颌面距离</span><span>{plan.top} mm</span></div>
-                <p className="hint">仅写入加工单，当前未切削牙模。</p>
+                </>}
+                <p className="hint">{design?.manufacturingReport.split('\n').at(-1) ??
+                  '生成时根据边缘线和就位轴模拟代型让位，核查冠颈部干涉。原始扫描保持不变。'}</p>
                 <button className="line-action" onClick={settings} disabled={locked}>调整开沟参数</button>
               </>}
               collapse={() => setToolsOpen(false)}
