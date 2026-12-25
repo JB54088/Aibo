@@ -1,6 +1,7 @@
 //! Independent, millimetre-based print model workspace.
 mod base;
 mod cavity;
+mod preparation;
 mod scan;
 mod trim;
 
@@ -128,6 +129,8 @@ fn audit(m: &TriMesh) -> Result<(), String> {
 #[wasm_bindgen]
 pub struct ModelBuilder {
     source: TriMesh,
+    /// Brush vertices in the registered source frame, before trimming.
+    edited: Vec<DVec3>,
     /// Inverse of the fixed PCA/occlusal registration applied when loading.
     frame_to_scan: DMat4,
     field: trim::Field,
@@ -140,12 +143,16 @@ pub struct ModelBuilder {
 
 impl ModelBuilder {
     pub fn load(data: &[u8], kind: &str) -> Result<Self, String> {
-        let mut m = match kind {
+        let m = match kind {
             "ply" => dentcraft_io::read_ply(data),
             "obj" => dentcraft_io::read_obj(data),
             "stl" => dentcraft_io::read_stl(data),
             _ => return Err("请选择 STL、PLY 或 OBJ 文件".into()),
         }?;
+        Self::from_scan(m, Vec::new())
+    }
+
+    fn from_scan(mut m: TriMesh, mut edited: Vec<DVec3>) -> Result<Self, String> {
         let original = m.triangles.len();
         scan::clean(&mut m)?;
         let removed = original - m.triangles.len();
@@ -156,7 +163,7 @@ impl ModelBuilder {
         }
         let (q, votes) = scan::frame(&m, rim.is_empty())?;
         let center = m.bounds().unwrap().center();
-        for p in &mut m.positions {
+        for p in m.positions.iter_mut().chain(&mut edited) {
             *p = q * (*p - center)
         }
         let field = trim::Field::new(&m, &rim);
@@ -174,6 +181,7 @@ impl ModelBuilder {
         .to_string();
         Ok(Self {
             source: m,
+            edited,
             frame_to_scan: DMat4::from_rotation_translation(q.inverse(), center),
             field,
             result: None,
@@ -206,6 +214,7 @@ impl ModelBuilder {
             if rim.len() < 3 {
                 return Err("没有找到可缝合的边界，请调整裁剪量".into());
             }
+            preparation::verify_retained(&m, &self.edited, q)?;
             let shift = DVec3::Z * (cfg.height - m.bounds().unwrap().min.z);
             for p in &mut m.positions {
                 *p = (*p + shift).as_vec3().as_dvec3()

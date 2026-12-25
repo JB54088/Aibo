@@ -29,6 +29,7 @@ import Viewport from './components/Viewport';
 import { ModelDownloads, ModelLayers, useCaseModels } from './modelBuilder/CaseModels';
 import { centerOfMargin, dieKey, names, printKey } from './modelBuilder/casePlan';
 import type { Arch } from './modelBuilder/types';
+import { preparationSync } from './modelBuilder/preparationSync';
 import JawSimulator from './components/JawSimulator';
 import Requirements from './components/Requirements';
 import { Icon } from './components/Icon';
@@ -407,6 +408,7 @@ export default function App() {
   >(null);
   /** 选中目标牙的叠加网格（数据修整对象；编辑后实时更新坐标） */
   const [focus, setFocus] = useState<MeshBuffers | null>(null);
+  const originalFocus = useRef<Float32Array | null>(null);
   const [focusColors, setFocusColors] = useState<Float32Array | null>(null);
   // 数据修整：模型编辑笔刷
   const [reconKind, setReconKind] = useState<ReconBrushKind>('smooth');
@@ -1698,6 +1700,7 @@ export default function App() {
       });
       if (token !== detectTokenRef.current) return;
       setPatchFaces(res.patchFaces);
+      originalFocus.current = res.positions;
       setFocus({ positions: res.positions, indices: res.indices, normals: res.normals,
         scanColors: original ? patchColors(original,res) : undefined });
       setSelected({
@@ -3381,8 +3384,18 @@ export default function App() {
     if (direct) return pairedCrown ? editPivot ?? undefined : undefined;
     if (design && selected) return centerOfMargin(marginPoints);
   }, [mesh, multiTooth, direct, pairedCrown, editPivot, design, selected, marginPoints]);
+  // Compare the actual positions, including reset/undo after the undo stack
+  // has been truncated. A crown-only edit must not change the preparation.
+  const prep = useMemo(() => {
+    if (!mesh || !targetPoint || direct || !focus || !selected || focus.positions === originalFocus.current) return;
+    try {
+      return preparationSync(mesh, focus, selected.component, patchFaces, sources, originalFocus.current ?? undefined);
+    } catch (e) {
+      return '无法同步预备体修整，已暂停牙模生成。' + (e instanceof Error ? e.message : String(e));
+    }
+  }, [mesh, targetPoint, direct, focus, selected, patchFaces, sources]);
   const models = useCaseModels(caseFiles, sources, tooth, plan, sampleActive, targetPoint,
-    direct ? null : marginPoints);
+    direct ? null : marginPoints, prep, crownBuffers, inOverview || tool === 'export' || tool === 'result' || !!adjustArch);
   // Only the assembly hides duplicate scans by default. Editing, contact
   // analysis and jaw motion retain their existing original-mesh inputs.
   const assembly = inOverview && !detection;

@@ -2,12 +2,16 @@ import { useMemo, type ReactNode } from 'react'
 import type { PrintLayer } from '../components/Viewport'
 import type { Plan } from '../lib/prescription'
 import type { Arch, Report } from './types'
+import type { PreparationDelta } from './preparationSync'
+import { fitSummary, type FitState, type Surface } from './crownFit'
+import { useCrownFit } from './useCrownFit'
 import { dieKey, matchArches, names, printKey, printOptions } from './casePlan'
 import { useBuilder, type Job } from './useBuilder'
 import './caseModels.css'
 
 export function useCaseModels(files: File[], sources: { bounds: number[] }[], tooth: number,
-  plan: Plan, sample: boolean, target: number[] | undefined, margin: Float32Array | null) {
+  plan: Plan, sample: boolean, target: number[] | undefined, margin: Float32Array | null,
+  prep: PreparationDelta | string | undefined, crown: Surface | null, inspectFit: boolean) {
   const arch: Arch = tooth < 30 ? 'upper' : 'lower'
   const { range, base, die, model, wall, groove, width, gingival, top } = plan
   const [x,y,z] = target ?? []
@@ -17,19 +21,24 @@ export function useCaseModels(files: File[], sources: { bounds: number[] }[], to
     const inputs = matchArches(bounds, arch)
     if (!target || !files.length || files.length !== sources.length) return { inputs: [], jobs }
     if (!inputs.length) return { inputs, jobs, issue: '无法区分上下颌，请使用一份同颌扫描或两份已配准的上下颌扫描。' }
-    const b = bounds[inputs.find(a => a.arch === arch)!.index]
+    const source = inputs.find(a => a.arch === arch)!.index
+    if (typeof prep === 'string' || (prep && prep.source !== source)) {
+      return { inputs:[], jobs, issue:typeof prep === 'string' ? prep : '修整网格不属于预备颌，请复核目标牙位与上下颌配准。' }
+    }
+    const b = bounds[source]
     const mid = [0,1,2].map(i => (b[i]+b[3+i])/2)
     for (const { arch: side, index } of inputs) {
-      jobs[side] = { file: files[index], sample,
+      jobs[side] = { file: files[index], sample, tooth, preparation:side === arch ? prep : undefined,
         initial: printOptions({ range, base, die, model, wall, groove, width, gingival, top },
           side === arch, [x,y,z], mid, margin) }
     }
     return { inputs, jobs }
-  }, [files, sources, arch, sample, range, base, die, model, wall, x, y, z,
-    margin, groove, width, gingival, top])
-  const upper = useBuilder('upper', jobs.upper)
-  const lower = useBuilder('lower', jobs.lower)
+  }, [files, sources, arch, tooth, sample, range, base, die, model, wall, x, y, z,
+    margin, groove, width, gingival, top, prep])
+  const upper = useBuilder('upper', files, jobs.upper)
+  const lower = useBuilder('lower', files, jobs.lower)
   const byArch = { upper, lower }
+  const fit = useCrownFit(crown,byArch[arch].valid,inspectFit)
   const parts = inputs.map(i => ({ ...i, job: byArch[i.arch] }))
   const layers = useMemo(() => {
     const list: PrintLayer[] = []
@@ -44,10 +53,26 @@ export function useCaseModels(files: File[], sources: { bounds: number[] }[], to
   const ticket = parts.map(({arch: side,job}) => ({
     牙颌: names[side], 状态: job.error || job.valid?.report.dieError || (job.valid ? '牙模已生成' : '计算中'),
     几何核查: job.valid?.report, 构建参数: job.valid?.settings,
+    当前牙冠装配: side === arch ? fitSummary(fit) : undefined,
   }))
-  return { parts, layers, ticket, issue, arch, plan, sample }
+  return { parts, layers, ticket, issue, arch, plan, sample, fit }
 }
 export type CaseModels = ReturnType<typeof useCaseModels>
+
+export const volumeText = (n: number) => n === 0 ? '0' : n < 0.001 ? '< 0.001' : n.toFixed(3)
+
+function FitSummary({fit}: {fit?: FitState}) {
+  if (!fit) return null
+  const {report,error} = fit
+  return <small data-testid="fit-summary" role="status">
+    {error || !report ? error || '核查当前牙冠与打印实体…' : <>
+      当前牙冠重叠 · 牙模 {volumeText(report.jaw.volume)}
+      {report.die && <> / 代型 {volumeText(report.die.volume)}</>} mm³
+      {(report.jaw.volume > 0 || !!report.die?.volume) &&
+        <strong className="die-warning">有重叠，请在「调整」中复核红色区域。</strong>}
+    </>}
+  </small>
+}
 
 function DieSummary({ report }: { report?: Report }) {
   if (!report?.dieFaces) return null
@@ -57,6 +82,8 @@ function DieSummary({ report }: { report?: Report }) {
         ? '开沟去除 ' + report.grooveVolume.toFixed(2) + ' mm³' : '未开沟')
       : '无确认边缘线 · 矩形分区，未开沟，请复核'}
     {report.dieTravel != null && <> · 拔出检查通过</>}
+    {!!report.grooveAudit?.roof && <strong className="die-warning">沟顶有遮挡，最高 {report.grooveAudit.maxRoof.toFixed(2)} mm，请复核。</strong>}
+    {report.grooveAudit?.cutSamples === 0 && <strong className="die-warning">抽查未覆盖去料区域，请复核沟槽。</strong>}
     {report.dieWarning && <strong className="die-warning">{report.dieWarning}</strong>}
   </small>
 }
@@ -81,7 +108,10 @@ export function ModelLayers({ models, row, adjust, edit, fit, overview, locked }
         {job.error && <button onClick={job.retry}>重试</button>}
       </div>
       {(job.error || job.valid?.report.dieError) && <p className="warn-box">{job.error || job.valid?.report.dieError}</p>}
+      {!!job.valid?.report.preparationVertices &&
+        <small data-testid="preparation-sync">已同步预备体修整 · {job.valid.report.preparationVertices} 个顶点</small>}
       <DieSummary report={job.valid?.report} />
+      {arch === models.arch && <FitSummary fit={models.fit} />}
       {!!job.source?.info.repaired && <p>已修复 {job.source.info.repaired} 个自交顶点，请复核。</p>}
     </div>)}
     <button className="fit-models" disabled={!layers.length || locked} onClick={fit}>
@@ -102,6 +132,7 @@ export function ModelDownloads({ models }: { models: CaseModels }) {
       {job.valid?.die && <button className="btn" data-testid="stl-die" disabled={!!job.busy || !!job.error}
         onClick={() => job.download(true)}>导出{models.plan.die} STL</button>}
       <DieSummary report={job.valid?.report} />
+      {arch === models.arch && <FitSummary fit={models.fit} />}
       <p>{job.error || job.busy || job.valid?.report.dieError ||
         (job.valid && job.valid.report.size.map(n => n.toFixed(2)).join(' × ')+' mm')}</p>
     </div>)}

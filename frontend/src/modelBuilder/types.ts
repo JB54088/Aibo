@@ -1,3 +1,5 @@
+import type { PreparationDelta } from './preparationSync'
+
 export type Arch = 'upper' | 'lower'
 export type XY = [number, number]
 export type Finish = {
@@ -51,11 +53,20 @@ export type Report = {
   dieOffset?: number
   dieTaper?: number
   grooveVolume?: number
+  grooveRefined?: boolean
   dieClearance?: number
   dieTravel?: number
   dieGap?: number
   marginDeviation?: number
   dieWarning?: string
+  dieRiskRise?: number
+  dieSuggestedOffset?: number
+  dieSuggestedRise?: number
+  grooveAudit?: {
+    samples: number; cutSamples: number; residual: number; roof: number; maxRoof: number
+    roofPoint?: [number,number,number]
+  }
+  preparationVertices?: number
   dieRiskPoint?: [number, number, number]
   wall?: number; outlets?: XY[]; dieFaces?: number; dieVolume?: number
   faces: number; scanFaces: number; size: number[]; volume: number; patched: number; boundary: number; adjustment: number
@@ -63,9 +74,12 @@ export type Report = {
 export type Geometry = {
   positions: Float32Array; indices: Uint32Array; boundary: Float32Array; handles: Float32Array
   normals?: Float32Array
+  // Only for the floor crease in the preview. Each added vertex maps to
+  // its source index in the validated print mesh.
+  floorSources?: Uint32Array
 }
 export type Request = { id: number } & (
-  | { action: 'open'; bytes: ArrayBuffer; kind: string; sample?: Arch }
+  | { action: 'open'; bytes: ArrayBuffer; kind: string; sample?: Arch; preparation?: PreparationDelta }
   | { action: 'build'; settings: Options }
   | { action: 'export'; die?: boolean }
 )

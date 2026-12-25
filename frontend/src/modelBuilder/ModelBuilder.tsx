@@ -2,7 +2,8 @@ import { useEffect, useRef, useState } from 'react'
 import { createPortal } from 'react-dom'
 import { defaults, type Arch, type Options, type Finish, type XY } from './types'
 import type { Builder } from './useBuilder'
-import type { CaseModels } from './CaseModels'
+import { volumeText, type CaseModels } from './CaseModels'
+import type { FitState } from './crownFit'
 import { names } from './casePlan'
 import Preview from './Preview'
 import './modelBuilder.css'
@@ -18,12 +19,13 @@ function Slider({ label, value, min, max, step = 0.1, unit = 'mm', change }: {
   </label>
 }
 
-function Jaw({ job, visible }: { job: Builder; visible: boolean }) {
+function Jaw({ job, visible, fit }: { job: Builder; visible: boolean; fit?: FitState }) {
   const { arch, source, settings: s, output, setSettings, valid, busy, error, download, name } = job
   const [active, select] = useState(0)
   const [boundary, showBoundary] = useState(true)
   const [original, showOriginal] = useState(false)
   const [insert, showInsert] = useState(false)
+  const [overlap, showOverlap] = useState(true)
   const [placing, setPlacing] = useState<number | 'die' | null>(null)
   const f = s.finish
   const byMargin = !!f.target?.margin
@@ -52,6 +54,8 @@ function Jaw({ job, visible }: { job: Builder; visible: boolean }) {
   const result = original ? undefined : output
   const viewingDie = insert && !!result?.die
   const preview = (viewingDie && result.die) || result?.geometry || source?.geometry
+  const contact = viewingDie ? fit?.report?.die : fit?.report?.jaw
+  const audit = report?.grooveAudit
   const manual = !info?.closed && !s.automatic
   return <section className="mb-jaw" hidden={!visible}>
     <main>
@@ -59,6 +63,8 @@ function Jaw({ job, visible }: { job: Builder; visible: boolean }) {
         <Preview key={(name ?? '') + (viewingDie ? '-insert' : '')} geometry={preview}
           place={placing != null ? place : undefined}
           risk={!original && placing == null ? report?.dieRiskPoint : undefined}
+          roof={viewingDie && !original ? audit?.roofPoint : undefined}
+          overlap={!original && placing == null && overlap ? contact : undefined}
           scanFaces={viewingDie ? preview.indices.length / 3 : result?.report.scanFaces ?? preview.indices.length / 3}
           active={active} select={select} boundary={boundary} />
         <div className="mb-controls">
@@ -89,6 +95,16 @@ function Jaw({ job, visible }: { job: Builder; visible: boolean }) {
         {info && <p>原始 {info.original.toLocaleString()} 面 · 移除 {info.removed} 面 · 补 {info.patched} 面
           {info.repaired > 0 && <strong>已局部修复 {info.repaired} 个自交顶点，位移 ≤ 0.10 mm，请复核。</strong>}</p>}
       </section>
+      {fit && <section data-testid="fit-detail">
+        <h3>当前牙冠装配</h3>
+        <p>{fit.error || (!fit.report ? '正在复核实际打印网格…' : <>
+          牙模重叠 {volumeText(fit.report.jaw.volume)} mm³
+          {fit.report.die && <> · 代型重叠 {volumeText(fit.report.die.volume)} mm³</>}
+        </>)}</p>
+        {!!contact?.mesh && !original && <label><input type="checkbox" checked={overlap}
+          onChange={e => showOverlap(e.target.checked)} />红色显示与{viewingDie ? '代型' : '牙模'}的重叠区</label>}
+        <p>按当前牙冠位置分别核查。体积重叠可能包含设计接触，仍需检查就位和接触。</p>
+      </section>}
       <fieldset disabled={!info}>
         <section>
           <h3>咬合平面 <button onClick={() => update({ tilt: [0, 0, 0], flip: false })}>自动方向</button></h3>
@@ -149,12 +165,25 @@ function Jaw({ job, visible }: { job: Builder; visible: boolean }) {
               {report?.marginDeviation != null && <p>边缘点距口扫表面最大 {report.marginDeviation < 0.001
                 ? '< 0.001' : report.marginDeviation.toFixed(3)} mm</p>}
               {report?.dieWarning && <strong>{report.dieWarning}</strong>}
+              {report?.dieSuggestedOffset != null && report.dieSuggestedRise != null && <>
+                <p>建议外扩后预计高差 {report.dieSuggestedRise.toFixed(3)} mm。
+                  {report.dieSuggestedRise > 0.35 && '仍有高点，请复核。'}
+                  {f.groove && f.groove.width > report.dieSuggestedOffset && '沟宽超过建议外扩量，会切至外沿。'}</p>
+                <button className="mb-suggest" disabled={!!busy} onClick={() => finish({offset:report.dieSuggestedOffset})}>
+                  试用建议外扩 {report.dieSuggestedOffset.toFixed(2)} mm
+                </button>
+              </>}
               <Slider label="轮廓外扩" min={0.2} max={2} step={0.05} value={f.offset} change={offset => finish({ offset })} />
               <Slider label="侧壁锥度" min={0} max={8} step={0.5} unit="°" value={f.taper} change={taper => finish({ taper })} />
               {f.groove ? <>
                 <p>开沟宽 {f.groove.width.toFixed(2)} mm，向龈端 {f.groove.gingival.toFixed(2)} mm，向颌面 {f.groove.top.toFixed(2)} mm。可在设计需求中修改。</p>
                 {f.groove.width > f.offset && <p><strong>沟宽超过外扩量，沟槽会延伸至代型外沿。</strong></p>}
                 {valid?.die && report?.grooveVolume != null && <p>实际开沟去除 {report.grooveVolume.toFixed(3)} mm³</p>}
+                {report?.grooveRefined && valid?.die && <p>已加密沟槽网格并重新通过实体检查。</p>}
+                {audit && <div data-testid="groove-audit">
+                  <p>沟内抽查 {audit.samples} 条射线，{audit.cutSamples} 条切到材料，槽内残留 {audit.residual} 条。</p>
+                  {audit.roof > 0 && <strong>另有 {audit.roof} 条射线上方有遮挡，最高超出沟顶 {audit.maxRoof.toFixed(3)} mm。请查看代型定位。</strong>}
+                </div>}
               </> : <p>未启用开沟。</p>}
             </> : <>
               <p>未提供确认的边缘线，采用倒角矩形分区，不开沟。请核对是否包含邻牙。</p>
@@ -209,6 +238,7 @@ export default function ModelBuilder({ models, initial, close }: {
         <button key={k} aria-pressed={arch === k} onClick={() => setArch(k)}>{names[k]}</button>)}</div>
       <button onClick={close}>返回联合设计　×</button>
     </header>
-    {models.parts.map(({job, arch: k}) => <Jaw key={k} job={job} visible={arch === k} />)}
+    {models.parts.map(({job, arch: k}) => <Jaw key={k} job={job} visible={arch === k}
+      fit={k === models.arch ? models.fit : undefined} />)}
   </dialog>, document.body)
 }

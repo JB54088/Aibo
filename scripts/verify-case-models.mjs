@@ -26,6 +26,11 @@ try {
     assert(parts.every(p => p.faces > 0 && p.toScan.length === 16))
     return parts
   }
+  const waitForFit = async () => {
+    const fit = page.getByTestId('print-upper').getByTestId('fit-summary')
+    await fit.filter({hasText:/当前牙冠重叠/}).waitFor()
+    return fit.innerText()
+  }
   async function download(id) {
     const [file] = await Promise.all([page.waitForEvent('download'),page.getByTestId(id).click()])
     const data = readFileSync(await file.path())
@@ -49,6 +54,7 @@ try {
   await page.locator('.req-footer .primary-action').click()
   await page.getByTestId('design-btn').click()
   const original = await waitForParts(3)
+  assert.match(await waitForFit(), /代型/)
   assert.equal(original.filter(p => p.visible).length,2)
   // Run a prescription round-trip before sculpting. Toggling the groove
   // also refreshes the crown's existing manufacturing check.
@@ -86,11 +92,14 @@ try {
   const jaw = await download('stl-upper')
   await download('stl-lower')
   const firstInsert = await download('stl-die')
+  assert.match(await waitForFit(), /代型/)
   assert.match(await page.getByTestId('print-upper').innerText(),/按边缘线分割.*开沟去除/)
   await page.getByTestId('print-upper').getByRole('button',{name:'调整'}).click()
   const adjust = page.getByRole('dialog',{name:'调整配套牙模'})
   await adjust.getByLabel('查看代型').check()
   await adjust.getByLabel('边缘线',{exact:true}).waitFor()
+  await adjust.getByTestId('groove-audit').waitFor()
+  assert.match(await adjust.getByTestId('fit-detail').innerText(),/代型重叠/)
   await adjust.getByRole('slider',{name:'轮廓外扩'}).press('ArrowRight')
   await adjust.locator('section.mb-jaw:visible footer b').waitFor()
   await adjust.getByRole('button',{name:/返回联合设计/}).click()
@@ -100,6 +109,7 @@ try {
   assert(crown.equals(await download('export-stl')), 'die adjustment changed the crown')
 
   await apply('局部','实心','一体代型','带底座模型')
+  assert.doesNotMatch(await waitForFit(), /代型/)
   await button('数据下载').click()
   assert(crown.equals(await download('export-stl')), 'changing print options lost the crown edit')
   assert(!jaw.equals(await download('stl-upper')), 'unchanged print mesh')
@@ -109,9 +119,17 @@ try {
   await dialog.locator('section.mb-jaw:visible footer b').waitFor()
   await dialog.getByRole('button',{name:/返回联合设计/}).click()
   await waitForParts(2)
+  // At height 6.1 and offset 0.85 the original 4-band cutter produced
+  // a self-intersection on float32 export. Both inserts must still pass.
   await apply('半颌','空心','额外代型','无底座模型')
+  await page.getByTestId('print-upper').getByRole('button',{name:'调整'}).click()
+  assert.equal(await dialog.getByRole('slider',{name:'封边高度'}).inputValue(),'6.1')
+  assert.equal(await dialog.getByRole('slider',{name:'轮廓外扩'}).inputValue(),'0.85')
+  assert.match(await dialog.getByTestId('groove-audit').innerText(),/槽内残留 0 条/)
+  await dialog.getByRole('button',{name:/返回联合设计/}).click()
   const removable = await apply('全颌','实心','可拆卸代型','带底座模型')
   assert(removable.every(p => p.visible))
+  assert.match(await waitForFit(), /代型/)
   assert.match(await page.getByTestId('print-upper').innerText(),/拔出检查通过/)
   await button('数据下载').click()
   await download('stl-die')

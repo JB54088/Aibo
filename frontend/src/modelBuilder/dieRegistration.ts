@@ -8,9 +8,19 @@ import type { Geometry } from './types'
 // interval before evaluating exact point-to-triangle distances.
 export function marginDeviation({ positions: p, indices: f }: Geometry, scanFaces: number, rim: Vec3[]) {
   const radius = 0.35
-  const samples = rim.map(point => ({ v: new Vector3(...point), d2: Infinity }))
-    .sort((a,b) => a.v.x-b.v.x)
-  const triangle = new Triangle(), closest = new Vector3()
+  // A sparse loop can have all its handles on the scan while bridging a
+  // deep recess. Probe each actual 3D chord, including the closing edge.
+  const samples: {v: Vector3; d2: number}[] = []
+  rim.forEach((point,i) => {
+    const a = new Vector3(...point), b = new Vector3(...rim[(i+1)%rim.length])
+    const steps = Math.max(1,Math.ceil(a.distanceTo(b)/0.2))
+    if (!Number.isSafeInteger(steps) || steps+samples.length>65536)
+      throw Error('边缘线过长或过密，无法可靠核对牙面，请检查模型单位和边缘线')
+    for (let j=0; j<steps; j++)
+      samples.push({v:j===0 ? a : new Vector3().lerpVectors(a,b,j/steps), d2:Infinity})
+  })
+  samples.sort((a,b) => a.v.x-b.v.x)
+  const triangle = new Triangle(), closest = new Vector3(), normal = new Vector3()
   for (let i=0; i<3*scanFaces; i+=3) {
     const a = 3*f[i], b = 3*f[i+1], c = 3*f[i+2]
     const x0 = Math.min(p[a],p[b],p[c])-radius, x1 = Math.max(p[a],p[b],p[c])+radius
@@ -31,9 +41,15 @@ export function marginDeviation({ positions: p, indices: f }: Geometry, scanFace
         triangle.a.fromArray(p,a)
         triangle.b.fromArray(p,b)
         triangle.c.fromArray(p,c)
+        triangle.getNormal(normal)
         loaded = true
       }
-      sample.d2 = Math.min(sample.d2,v.distanceToSquared(triangle.closestPointToPoint(v,closest)))
+      // For projected interior points, use the normal directly to avoid
+      // adding tangential roundoff from reconstructing a coplanar hit.
+      const d2 = triangle.containsPoint(v)
+        ? normal.dot(closest.subVectors(v,triangle.a))**2
+        : v.distanceToSquared(triangle.closestPointToPoint(v,closest))
+      sample.d2 = Math.min(sample.d2,d2)
     }
   }
   const deviation = Math.sqrt(samples.reduce((max,s) => Math.max(max,s.d2),0))

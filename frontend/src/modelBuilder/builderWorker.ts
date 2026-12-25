@@ -4,7 +4,7 @@ import type { Request, Reply, Geometry, Report } from './types'
 
 let builder: ModelBuilder | undefined
 let key = '', cachedReport = ''
-let approved = false
+let approved = false, preparationVertices = 0
 let baseBytes: Uint8Array | undefined, dieBytes: Uint8Array | undefined
 const ready = init()
 // A flat end cap has a sharp crease. Sharing its normals with the side wall
@@ -26,6 +26,7 @@ function creaseFloor(part: Geometry) {
   points.set(positions)
   for (const [from,to] of bed) points.set(positions.subarray(3*from, 3*from+3),3*to)
   part.positions = points
+  part.floorSources = Uint32Array.from(bed.keys())
 }
 
 function send(message: Reply) {
@@ -81,9 +82,18 @@ self.onmessage = async ({ data }: MessageEvent<Request>) => {
       key = ''
       builder?.free()
       builder = undefined
-      const raw = new Uint8Array(data.bytes)
+      let raw = new Uint8Array(data.bytes) as Uint8Array
+      const edit = data.preparation
+      preparationVertices = 0
+      if (data.sample && edit) {
+        const { applySamplePreparation } = await import('./preparationSync')
+        raw = applySamplePreparation(raw,edit)
+      }
       const scan = data.sample ? (await import('./sample')).continuousSample(raw, data.sample === 'upper') : raw
-      builder = new ModelBuilder(scan, data.kind)
+      builder = edit && !data.sample
+        ? ModelBuilder.with_preparation(scan, data.kind, edit.ids, edit.before, edit.after, edit.vertexCount, edit.triangleCount)
+        : new ModelBuilder(scan, data.kind)
+      preparationVertices = edit?.ids.length ?? 0
       send({ id, action, info: JSON.parse(builder.details()), geometry: read(builder) })
       return
     }
@@ -98,6 +108,7 @@ self.onmessage = async ({ data }: MessageEvent<Request>) => {
       }
       const report: Report = JSON.parse(cachedReport)
       const geometry = read(builder)
+      if (preparationVertices) report.preparationVertices = preparationVertices
       const settings = options && registeredFinish(options, report.toScan)
       if (settings && (settings.mode !== 'solid' || settings.extra || settings.planes?.length)) {
         const { finish } = await import('./finish')
