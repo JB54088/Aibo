@@ -36,6 +36,34 @@ function example() {
   return new TextEncoder().encode(lines.join('\n'))
 }
 
+// Count boundary loops of the actual planar floor. A reported honeycomb
+// cell must remove material and create one additional bottom opening.
+function floorLoops({ positions, indices }) {
+  const edges = new Map()
+  for (let i=0; i<indices.length; i+=3) {
+    const tri = indices.subarray(i,i+3)
+    if (!tri.every(j => positions[3*j+2] === 0)) continue
+    for (let k=0; k<3; k++) {
+      const a = tri[k], b = tri[(k+1)%3]
+      if (!edges.delete(b+','+a)) edges.set(a+','+b,[a,b])
+    }
+  }
+  const next = new Map(edges.values())
+  assert.equal(next.size, edges.size)
+  let count = 0
+  while (next.size) {
+    const start = next.keys().next().value
+    let p = start
+    do {
+      const q = next.get(p)
+      assert(next.delete(p), 'broken floor boundary')
+      p = q
+    } while (p !== start)
+    count++
+  }
+  return count
+}
+
 const scans = process.argv.slice(2)
 for (const [i, file] of (scans.length ? scans : [null]).entries()) {
   const start = performance.now()
@@ -86,21 +114,24 @@ for (const [i, file] of (scans.length ? scans : [null]).entries()) {
     const node = globalThis.process
     const base = { wall: 2, drains: [null,null], diameter: 3, width: 9, depth: 11,
       angle: 0, clearance: 0.12, center: file ? JSON.parse(node.env.BUILDER_CENTERS ?? '[]')[i] : [0,0] }
-    for (const mode of ['die','hollow']) {
-      if (mode === 'die' && !base.center) continue
-      const t0 = performance.now()
-      let result
+    async function advanced(finish, params = {}, expected = 'build') {
       try {
         globalThis.process = undefined
-        result = await call('build',{ settings: { finish: { ...base, mode } } })
+        return await call('build',{ settings: { ...params, finish } },expected)
       } finally {
         globalThis.process = node
       }
+    }
+    for (const mode of ['die','hollow']) {
+      if (mode === 'die' && !base.center) continue
+      const t0 = performance.now()
+      const result = await advanced({ ...base, mode, extra: !file && mode === 'hollow' })
       console.log(mode, Math.round(performance.now()-t0),'ms',result.report)
       if (mode === 'die') assert(result.die.indices.length > 12)
       else {
         assert(result.report.wall >= base.wall)
         assert.equal(result.report.outlets.length,base.drains.length)
+        if (!file) assert(result.die.indices.length > 12)
       }
       for (const die of mode === 'die' ? [false,true] : [false]) {
         const { bytes } = await call('export',{ die })
@@ -108,6 +139,43 @@ for (const [i, file] of (scans.length ? scans : [null]).entries()) {
         assert.equal(bytes.length,84+50*g.indices.length/3)
         if (node.env.BUILDER_QA) writeFileSync(join(node.env.BUILDER_QA,(die?'insert':mode)+i+'.stl'),bytes)
       }
+    }
+    const solid = { ...base, mode: 'solid', extra: !!base.center }
+    const full = await advanced(solid, { flush: true })
+    const slots = floorLoops(full.geometry)
+    const honey = { ...solid, mode: 'honeycomb', wall: 2.5 }
+    const result = await advanced(honey, { flush: true })
+    assert(result.report.cells >= 2 && result.report.wall >= honey.wall)
+    assert.equal(floorLoops(result.geometry), slots + result.report.cells)
+    assert(result.report.volume < full.report.volume)
+    assert.equal((await call('export')).bytes.length,84+50*result.report.faces)
+    if (solid.extra) {
+      assert(result.die && full.die, result.report.dieError || full.report.dieError)
+      assert.equal(result.report.dieVolume,full.report.dieVolume)
+      assert.equal((await call('export',{ die:true })).bytes.length,84+50*result.report.dieFaces)
+    }
+    console.log('Honeycomb openings',result.report.cells,'wall',result.report.wall,
+      'extra die faces',result.report.dieFaces)
+    if (!file) {
+      // The boundary between regions is oblique to a PCA-aligned arch.
+      // Its new cap also limits the inner cavity and the open cells.
+      const plane = [Math.cos(.1),0,Math.sin(.1),-4]
+      for (const mode of ['solid','honeycomb','hollow']) {
+        const crop = await advanced({ ...solid, mode, planes:[plane], drains:[null], wall:1.75 }, { flush:true })
+        assert(crop.report.volume < full.report.volume && crop.die)
+        if (mode !== 'solid') assert(crop.report.wall >= 1.75)
+        if (mode === 'honeycomb') assert(crop.report.cells >= 2)
+        const p = crop.geometry.positions
+        for (let k=0; k<p.length; k+=3)
+          assert(plane[0]*p[k] + plane[2]*p[k+2] >= plane[3] - 1e-5)
+      }
+      const noCopy = await advanced({ ...honey, center: [1000,1000] }, { flush: true })
+      assert(noCopy.report.dieError && !noCopy.die)
+      assert.equal(noCopy.report.volume,result.report.volume)
+      await call('export')
+      await call('export',{ die:true },'error')
+      await advanced({ ...honey, wall: 0.1 }, { flush: true }, 'error')
+      await call('export', {}, 'error')
     }
   }
   if (!file) {

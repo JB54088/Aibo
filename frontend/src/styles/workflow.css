@@ -231,6 +231,8 @@
   font-weight: 500;
 }
 .plan-builder {
+  display: flex;
+  align-items: center;
   width: 100%;
   padding: 10px 12px;
   margin: 6px 0;
@@ -249,8 +251,7 @@
   font-weight: 400;
   margin-top: 2px;
 }
-.app-header nav .builder-entry:hover:not(:disabled),
-.plan-builder:hover:not(:disabled) {
+.app-header nav .builder-entry:hover:not(:disabled) {
   background: #e9f0ff;
   border-color: #9ab4ff;
 }

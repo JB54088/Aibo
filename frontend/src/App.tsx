@@ -26,6 +26,9 @@ import {
   type TransformMode,
 } from './lib/transform';
 import Viewport from './components/Viewport';
+import { ModelDownloads, ModelLayers, useCaseModels } from './modelBuilder/CaseModels';
+import { centerOfMargin, dieKey, names, printKey } from './modelBuilder/casePlan';
+import type { Arch } from './modelBuilder/types';
 import JawSimulator from './components/JawSimulator';
 import Requirements from './components/Requirements';
 import { Icon } from './components/Icon';
@@ -255,9 +258,9 @@ export default function App() {
   // The explicitly linked demo uses only the built-in synthetic arches.
   // Normal cases still require selecting a tooth and confirming the margin.
   const [demoName]=useState(()=>printing ? null : new URLSearchParams(window.location.search).get('demo'));
-  const exampleTooth=demoName==='motion' ? 46 : 16;
+  const exampleTooth=demoName==='motion' ? 46 : demoName==='models' ? 26 : 16;
   const [demoStage,setDemoStage] = useState<'load'|'generate'|'running'|null>(
-    demoName==='occlusion' || demoName==='motion' ? 'load' : null);
+    demoName==='occlusion' || demoName==='motion' || demoName==='models' ? 'load' : null);
   const [draftTooth, setDraftTooth] = useState(demoStage ? exampleTooth : 0);
   const [sampleActive, setSampleActive] = useState(false);
   const [patchFaces, setPatchFaces] = useState<Uint32Array>();
@@ -266,6 +269,10 @@ export default function App() {
   const [example, setExample] = useState(!!demoStage);
   const [draftMode, setDraftMode] = useState<ImportMode>('prep');
   const [files, setFiles] = useState<File[]>([]);
+  // The pending chooser is cleared on submit. Print jobs retain exactly the
+  // scan files successfully opened by the crown worker, in source order.
+  const [caseFiles, setCaseFiles] = useState<File[]>([]);
+  const [adjustArch, setAdjustArch] = useState<Arch>();
   const [pendingCase, setPendingCase] = useState<{reference?:CaseReference; images:File[]; crown?:File}>({images:[]});
   const [caseRef,setCaseRef] = useState<CaseReference>();
   const [textureWarning,setTextureWarning] = useState('');
@@ -1061,6 +1068,8 @@ export default function App() {
   /** 任务 9：清空叠加建模 / 牙位选择 / 数据修整 / 冠编辑相关状态。 */
   const resetTask9State = () => {
     setSources([]);
+    setCaseFiles([]);
+    setAdjustArch(undefined);
     setPatchFaces(undefined);
     setDentition(null);
     setDentBusy(false);
@@ -1240,8 +1249,9 @@ export default function App() {
       setOcclusionThreshold(Math.max(0.01, +params.plan.occlusal));
       setHeatThreshold(+params.plan.minimum);
       setGroup(1);
-      setTool(inspectAfter ? null : 'sculpt');
-      setOverview(false);
+      const combined = multiTooth && !inspectAfter;
+      setTool(inspectAfter || combined ? null : 'sculpt');
+      setOverview(combined);
       const motionDemo=inspectAfter && demoName==='motion';
       setDetection(inspectAfter && !motionDemo ? 'occlusion' : null);
       if (motionDemo) {
@@ -1252,12 +1262,17 @@ export default function App() {
       setDrawing(false);
       setError(null);
       if (crownBrush === 0) setCrownBrush(1);
-      setSculptMode(!inspectAfter);
+      setSculptMode(!inspectAfter && !combined);
       setFocusColors(null);
       setLayerOpen(window.innerWidth > 760);
       setToolsOpen(window.innerWidth > 760);
       setWorkingSide(res.axis[2] < 0 ? -1 : 1);
-      enterCrownView();
+      if (combined) {
+        setAlpha({ crown: 100 });
+        setShowCrown(true);
+        setShowInner(false);
+        setView({ id: 11 });
+      } else enterCrownView();
       generatedForSelection.current = true;
       setDesignTooth(code);
       setTransform(IDENTITY_TRANSFORM);
@@ -1625,6 +1640,7 @@ export default function App() {
       const elapsedMs = performance.now() - started;
       setMesh(result);
       setSources(result.sources);
+      setCaseFiles(prev => [...prev, file]);
       setSourceNames((prev) => [...prev, file.name]);
       setAwaitingPick(true);
       awaitingPickRef.current = true;
@@ -2294,6 +2310,7 @@ export default function App() {
       setSampleActive(example);
       setMesh(result);
       setSources(parts);
+      setCaseFiles(entries);
       setFileInfo({
         name: entries.map((f) => f.name).join(' + '),
         size: entries.reduce((n, f) => n + f.size, 0),
@@ -2321,11 +2338,13 @@ export default function App() {
         setPairedCrown(true);
         setEditMultiSource(false);
         applyEditOpen(opened,true);
-        const first=z[0]>z[1]===isUpperFdi(toothRef.current);
-        setAlpha({source0:first?100:0,source1:first?0:100,crown:100});
-        setOverview(false);
-        setTool('sculpt');
-        setSculptMode(true);
+        setAlpha({crown:100});
+        setOverview(true);
+        setLayerOpen(window.innerWidth > 760);
+        setShowCrown(true);
+        setView({id:11});
+        setTool(null);
+        setSculptMode(false);
         return;
       }
       if (crownMode) {
@@ -3162,12 +3181,13 @@ export default function App() {
     setShowCrown(true);
     setShowInner(false);
     setCrownXray(false);
-    setAlpha({source0:100,source1:100,focus:100,crown:100});
-    setView({id:alignedJaws ? 10 : direct ? 9 : 8});
+    setAlpha({crown:100});
+    setView({id:models.layers.length ? 11 : alignedJaws ? 10 : direct ? 9 : 8});
     setToolsOpen(window.innerWidth > 760);
     setLayerOpen(window.innerWidth > 760);
   };
   const settings = () => {
+    showPrinting(false);
     leavePair();
     setFiles([]);
     setExample(false);
@@ -3179,7 +3199,8 @@ export default function App() {
     setPage('setup');
   };
   const leaveSetup = () => {
-    setView({ id: overview && alignedJaws ? 10 : selected || crownBuffers ? 9 : 8 });
+    showPrinting(false);
+    setView({ id: overview && models.layers.length ? 11 : overview && alignedJaws ? 10 : selected || crownBuffers ? 9 : 8 });
     setPage('editor');
     setError(null);
     setFiles([]);
@@ -3283,11 +3304,14 @@ export default function App() {
       return;
     }
     if (importMode !== draftMode) switchImportMode(draftMode);
+    const updateModels = !!crownBuffers && !changingFile && !recalc &&
+      (['model','base','range','die','wall'] as const).some(k => draft[k] !== plan[k]);
     setPlan(draft);
     setTooth(draftTooth);
     toothRef.current = draftTooth;
     paramsRef.current = {plan: draft, gridStep};
     leaveSetup();
+    if (updateModels && multiTooth) showOverview();
     setExample(false);
     setInspectBoth(false);
     resetChannel();
@@ -3346,11 +3370,36 @@ export default function App() {
       void applyPlan();
     } else if (demoStage === 'generate' && sampleActive && !showSetup && !designDisabled && tooth === exampleTooth) {
       setDemoStage('running');
-      void runDesign(undefined,true).finally(() => setDemoStage(null));
+      void runDesign(undefined,demoName !== 'models').finally(() => setDemoStage(null));
     }
   }, [demoStage,coreVersion,locked,error,marginStatus,awaitingPick,showSetup,useDemo,
       draftTooth,files.length,sampleActive,designDisabled,tooth]);
 
+  const inOverview = overview && !inspectBoth;
+  const targetPoint = useMemo(() => {
+    if (!mesh || !multiTooth) return;
+    if (direct) return pairedCrown ? editPivot ?? undefined : undefined;
+    if (design && selected) return centerOfMargin(marginPoints);
+  }, [mesh, multiTooth, direct, pairedCrown, editPivot, design, selected, marginPoints]);
+  const models = useCaseModels(caseFiles, sources, tooth, plan, sampleActive, targetPoint);
+  // Only the assembly hides duplicate scans by default. Editing, contact
+  // analysis and jaw motion retain their existing original-mesh inputs.
+  const assembly = inOverview && !detection;
+  const visibleAlpha = useMemo(() => {
+    if (!assembly) return alpha;
+    const defaults: Record<string,number> = {};
+    for (const { arch, index, job } of models.parts) {
+      if (!job.valid) continue;
+      defaults['source'+index] = 0;
+      if (arch === models.arch) defaults.focus = 0;
+      if (plan.die === '额外代型') defaults[dieKey(arch)] = 0;
+    }
+    return { ...defaults, ...alpha };
+  }, [alpha, assembly, models.layers, models.arch, plan.die]);
+  const showModels = () => {
+    showOverview();
+    setView({id:11, animate:true});
+  };
   const row = (
     key: string,
     label: string,
@@ -3358,7 +3407,7 @@ export default function App() {
     initial = 100,
   ) => {
     const v =
-      (key === 'inner' && !showInner) || (key === 'crown' && !showCrown) ? 0 : (alpha[key] ?? initial);
+      (key === 'inner' && !showInner) || (key === 'crown' && !showCrown) ? 0 : (visibleAlpha[key] ?? initial);
     return (
       <Layer
         key={key}
@@ -3371,7 +3420,14 @@ export default function App() {
             setShowCrown(n > 0);
             setCrownXray(n < 100);
           }
-          setAlpha((prev) => ({ ...prev, [key]: n }));
+          setAlpha((prev) => {
+            const next = { ...prev, [key]: n };
+            if (n && plan.die === '额外代型') {
+              if (key === dieKey(models.arch)) next[printKey(models.arch)] = 0;
+              if (key === printKey(models.arch)) next[dieKey(models.arch)] = 0;
+            }
+            return next;
+          });
         }}
       />
     );
@@ -3385,7 +3441,8 @@ export default function App() {
     :reviewError||'当前网格尚未复核';
   const modelCheck = design && selected ? modelReview(plan, tooth, selected, dentition?.teeth ?? []) : undefined;
   const downloadTicket=()=>exportPlan(plan,tooth,contactSummary,review?reviewTicket(review):undefined,
-    design ? {单冠: design.manufacturingReport, 配套牙模: modelCheck, 装配测距: design.contactReport} : undefined);
+    {单冠: design?.manufacturingReport, 配套牙模: modelCheck, 装配测距: design?.contactReport,
+      打印模型: models.issue || models.ticket});
   const currentSide=detection==='contacts'?review?.[contactSide]:null;
   const neighborColors=useMemo(()=>contactOverlay(currentSide??null,+plan.proximal),[currentSide,plan.proximal]);
   const features=design && crownBuffers?.indices.length===design.crown.indices.length?
@@ -3403,7 +3460,6 @@ export default function App() {
   },[tool,features,featureIndex,crownBuffers,detection]);
   const trimView = !overview && group === 0 && tool !== 'result' && tool !== 'export' && !inspectBoth;
   const needTarget = !selected && group === 0;
-  const inOverview = overview && !inspectBoth;
   const caseName = sampleActive ? '双颌示例 · ' + tooth : fileInfo?.name || tooth+' 号牙';
   const editing = !showSetup && !inOverview && (!!selected || !!crownBuffers) && !inspectBoth;
   const currentHeat = heat && heat.prep === prepCheck && detection === heat.mode &&
@@ -3422,7 +3478,12 @@ export default function App() {
       activateCheck(null);
       if (inOverview && alignedJaws) {
         setView({id:10});
-        setAlpha(a=>({...a,['source'+oppositeIndex]:100}));
+        setAlpha(a=>{
+          const next = { ...a };
+          delete next['source'+oppositeIndex];
+          delete next.focus;
+          return next;
+        });
       }
       return;
     }
@@ -3570,7 +3631,7 @@ export default function App() {
     tool !== 'export' && tool !== 'result' && (group === 0 ? needTarget : !crownBuffers);
   const status =
     (designBusy && demoStage === 'running'
-      ? '正在生成 '+exampleTooth+' 号示例牙冠，完成后自动显示'+(demoName==='motion'?'动态咬合':'咬合间隙')+'…' : stageStatus) ||
+      ? '正在生成 '+exampleTooth+' 号示例牙冠，完成后自动显示'+(demoName==='motion'?'动态咬合':demoName==='models'?'配套牙模':'咬合间隙')+'…' : stageStatus) ||
     error ||
     designStatus ||
     (!marginPoints ? marginStatus : null) ||
@@ -3646,8 +3707,8 @@ export default function App() {
             <small>{!crownBuffers ? '待设计' : blocked || needsContactReview ? '待复核' : '本地设计'}</small></span>
           </button> : <p className="hint">没有匹配的本地案例</p>}
       </aside>}
-      {printing && <Suspense fallback={<div role="status">正在加载打印模型…</div>}>
-        <PrintWorkspace close={() => showPrinting(false)} />
+      {adjustArch && models.parts.length > 0 && !showSetup && <Suspense fallback={<div role="status">正在加载牙模调整…</div>}>
+        <PrintWorkspace models={models} initial={adjustArch} close={() => setAdjustArch(undefined)} />
       </Suspense>}
       <header className="app-header">
         <div className="wordmark">
@@ -3662,18 +3723,18 @@ export default function App() {
           <button className={tool==='export'?'chosen':''} disabled={!crownBuffers || locked} onClick={()=>openTool('export')}>数据下载</button>
         </nav> : <nav className={showSetup ? 'flow-nav setup-nav' : 'flow-nav'}>
           <button
-            className={showSetup ? 'chosen' : ''}
-            onClick={settings}
-            disabled={locked || showSetup}
+            className={showSetup && !printing ? 'chosen' : ''}
+            onClick={() => showSetup ? showPrinting(false) : settings()}
+            disabled={locked || (showSetup && !printing)}
           >
             设计需求
           </button>
           {showSetup && (
-            <button type="button" className="builder-entry" aria-haspopup="dialog"
-              title="Dental Model Builder · 导入口扫、生成底座及导出 STL"
+            <button type="button" className={'builder-entry' + (printing ? ' chosen' : '')} aria-pressed={printing}
+              title="与牙冠共用一份口扫，设置配套牙模"
               disabled={locked} onClick={() => showPrinting(true)}>
               <Icon name="cube" size={19} />
-              打印模型 <small>Dental Model Builder</small>
+              3D 模型 <small>Dental Model Builder</small>
             </button>
           )}
           {!showSetup && (
@@ -3761,7 +3822,7 @@ export default function App() {
         </span>
       </header>
       {showSetup && demoStage && !error && <div className="demo-opening" role="status">
-        <Icon name="inspect" size={28}/><strong>{demoName==='motion'?'动态咬合示例':'咬合检测示例'}</strong>
+        <Icon name="inspect" size={28}/><strong>{demoName==='motion'?'动态咬合示例':demoName==='models'?'牙冠与牙模示例':'咬合检测示例'}</strong>
         <span>正在加载 {exampleTooth} 号牙和双颌模型…</span>
       </div>}
       {showSetup && (!demoStage || error) && (
@@ -3779,7 +3840,8 @@ export default function App() {
             setError(null);
           }}
           upload={() => inputRef.current?.click()}
-          openBuilder={() => showPrinting(true)}
+          modelTab={printing}
+          setModelTab={showPrinting}
           demo={demo}
           submit={applyPlan}
           pending={loadingExample}
@@ -3816,7 +3878,8 @@ export default function App() {
               workingSide={workingSide}
               tooth={tooth}
               crownPlacement={design?.placement}
-              alpha={alpha}
+              alpha={visibleAlpha}
+              printLayers={assembly ? models.layers : undefined}
               view={view}
               inner={importMode === 'crown' ? null : (design?.inner ?? null)}
               crown={crownBuffers}
@@ -3825,7 +3888,9 @@ export default function App() {
               showModel={pairedCrown || (!editCrown && !(focus && !multiTooth))}
               crownXray={importMode === 'crown' ? false : crownXray}
               seed={!marginPoints || (tool === 'margin' && marginExtras) ? seed : null}
-              marginPoints={inspectBoth || inOverview || (tool === 'margin' && !marginEditMode) ? null :
+              marginPoints={inspectBoth || (inOverview && (!assembly || showCrown ||
+                !models.layers.some(l=>l.key===dieKey(models.arch) && (visibleAlpha[l.key] ?? 100)>0))) ||
+                (tool === 'margin' && !marginEditMode) ? null :
                 tool === 'sink' ? sinkLayers[0] ? appliedSink?.before ?? marginPoints : null : marginPoints}
               marginTool={marginTool}
               marginSnap={marginSnap}
@@ -3913,12 +3978,14 @@ export default function App() {
                   <Icon name="back" size={15} />
                 </button>
               </div>
-              {!editCrown &&
+              {(!editCrown || pairedCrown) &&
                 (!focus || multiTooth) &&
                 sources.map((_, i) =>
                   row(
                     'source' + i,
-                    (sourceNames[i]?.includes('mouth-upper')
+                    (models.parts.some(p => p.index === i)
+                      ? names[models.parts.find(p => p.index === i)!.arch]+'口扫'
+                      : sourceNames[i]?.includes('mouth-upper')
                       ? '上颌'
                       : sourceNames[i]?.includes('mouth-lower')
                         ? '下颌'
@@ -3927,7 +3994,7 @@ export default function App() {
                   ),
                 )}
               {focus && row('focus', '预备体', 'tooth')}
-              {!direct && (
+              {!direct && !(inOverview && alignedJaws) && (
                 <button
                   className="append"
                   data-testid="append-btn"
@@ -3961,7 +4028,7 @@ export default function App() {
                 <p>自动模式下，编辑单牙时可自由翻转，总览时绕牙弓轴旋转。浏览时双击牙面可设为旋转中心。</p>
               </details>
               <div className="dock-title">
-                设计结果
+                {models.parts.length ? '联合设计结果' : '设计结果'}
                 <button
                   disabled={!mesh || locked}
                   onClick={() => openTool('result')}
@@ -3976,6 +4043,9 @@ export default function App() {
               ) : (
                 <p className="hint">{locked ? '正在处理模型…' : '等待设计'}</p>
               )}
+              <ModelLayers models={models} row={row} adjust={setAdjustArch}
+                edit={() => { settings(); showPrinting(true); }} fit={showModels}
+                overview={assembly} locked={locked || !!pendingEdit} />
               {design && (
                 <p className="generated">
                   {blocked ? '网格未封闭' : needsContactReview ? '装配待复核' : '封闭网格'}　{resultCount?.toLocaleString()} 面
@@ -4217,6 +4287,7 @@ export default function App() {
                     disabled={locked||!!pendingEdit} status={crownEditStatus}/>}
                   {tool === 'export' && (
                     <section className="panel">
+                      <ModelDownloads models={models} />
                       <h3>{tooth} 号牙 · 单冠</h3>
                       {crownBuffers && <ReviewPanel r={review} error={reviewError} retry={repeatReview}/>}
                       {blocked ? (
@@ -5249,14 +5320,15 @@ export default function App() {
               title="模型开合、前伸与左右侧移">动态咬合</button>}
           {trimView && !direct && selected && <button className="primary-action" data-testid="design-btn"
             disabled={locked || designDisabled} onClick={() => void runDesign()}>
-            {designBusy ? '生成中…' : (design || generatedForSelection.current) ? '保存并重新生成' : '保存并生成 ' + tooth + ' 号牙冠'}
+            {designBusy ? '生成中…' : (design || generatedForSelection.current) ? '保存并重新生成' :
+              '保存并生成 ' + tooth + ' 号牙冠' + (multiTooth ? '与牙模' : '')}
           </button>}
           {editing && !trimView && <button className="primary-action" disabled={locked || !crownBuffers || !!pendingEdit}
             title="保留当前会话的牙冠，返回影像数据。关闭前请下载。" onClick={()=>showOverview(true)}>{needsContactReview ? '保存草稿' : '保存'}</button>}
           {inOverview && !crownBuffers && <button className="primary-action" disabled={locked || !selected}
             onClick={()=>chooseGroup(0)}>继续修整</button>}
           {(inOverview || inspectBoth) && crownBuffers && <button className="primary-action"
-             disabled={locked} onClick={()=>openTool('export')}>下载牙冠 <Icon name="download" size={15}/></button>}
+             disabled={locked} onClick={()=>openTool('export')}>{models.parts.length ? '下载牙冠与牙模' : '下载牙冠'} <Icon name="download" size={15}/></button>}
         </footer>
       )}
       {dragging && <div className="drop-mask">松开导入 STL / PLY / OBJ</div>}

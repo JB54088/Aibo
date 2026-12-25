@@ -1,7 +1,10 @@
 export type Arch = 'upper' | 'lower'
 export type XY = [number, number]
 export type Finish = {
-  mode: 'solid' | 'hollow' | 'die'
+  mode: 'solid' | 'hollow' | 'die' | 'honeycomb'
+  extra?: boolean
+  planes?: [number, number, number, number][]
+  target?: { point: number[]; range: '全颌' | '半颌' | '局部'; mid: number[]; axis: number[] }
   wall: number
   diameter: number
   drains: (XY | null)[]
@@ -26,6 +29,7 @@ export type Options = {
   thickness: number
   outset: number
   plate: boolean
+  flush?: boolean
 }
 export const defaults = (): Options => ({
   finish: initialFinish(),
@@ -34,14 +38,18 @@ export const defaults = (): Options => ({
 })
 export type Scan = { removed: number; patched: number; repaired: number; votes: number; closed: boolean; original: number }
 export type Report = {
+  toScan: number[]
+  cells?: number
+  dieError?: string
   wall?: number; outlets?: XY[]; dieFaces?: number; dieVolume?: number
   faces: number; scanFaces: number; size: number[]; volume: number; patched: number; boundary: number; adjustment: number
 }
 export type Geometry = {
   positions: Float32Array; indices: Uint32Array; boundary: Float32Array; handles: Float32Array
+  normals?: Float32Array
 }
 export type Request = { id: number } & (
-  | { action: 'open'; bytes: ArrayBuffer; kind: string }
+  | { action: 'open'; bytes: ArrayBuffer; kind: string; sample?: Arch }
   | { action: 'build'; settings: Options }
   | { action: 'export'; die?: boolean }
 )

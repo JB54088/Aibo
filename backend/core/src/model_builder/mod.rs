@@ -5,7 +5,7 @@ mod scan;
 mod trim;
 
 use dentcraft_mesh::TriMesh;
-use glam::{DQuat, DVec3, EulerRot};
+use glam::{DMat4, DQuat, DVec3, EulerRot};
 use serde::Deserialize;
 use serde_json::json;
 use std::collections::{HashMap, HashSet};
@@ -23,6 +23,8 @@ pub struct Settings {
     pub thickness: f64,
     pub outset: f64,
     pub plate: bool,
+    /// Close the vertical skirt directly on the print plane, without a flange.
+    pub flush: bool,
 }
 
 impl Default for Settings {
@@ -37,11 +39,16 @@ impl Default for Settings {
             thickness: 2.,
             outset: 1.5,
             plate: false,
+            flush: false,
         }
     }
 }
 
 impl Settings {
+    fn skirt_floor(&self) -> f64 {
+        if self.flush { 0. } else { self.thickness }
+    }
+
     fn validate(&self) -> Result<(), String> {
         if !(2.0..=30.).contains(&self.height)
             || !(0.5..=self.height - 1.).contains(&self.thickness)
@@ -121,6 +128,8 @@ fn audit(m: &TriMesh) -> Result<(), String> {
 #[wasm_bindgen]
 pub struct ModelBuilder {
     source: TriMesh,
+    /// Inverse of the fixed PCA/occlusal registration applied when loading.
+    frame_to_scan: DMat4,
     field: trim::Field,
     result: Option<TriMesh>,
     info: String,
@@ -165,6 +174,7 @@ impl ModelBuilder {
         .to_string();
         Ok(Self {
             source: m,
+            frame_to_scan: DMat4::from_rotation_translation(q.inverse(), center),
             field,
             result: None,
             info,
@@ -227,7 +237,7 @@ impl ModelBuilder {
                 &mut m,
                 &join_pts
                     .iter()
-                    .map(|p| p.truncate().extend(cfg.thickness))
+                    .map(|p| p.truncate().extend(cfg.skirt_floor()))
                     .collect::<Vec<_>>(),
             );
             base::stitch(&mut m, &join, &skirt);
@@ -275,7 +285,13 @@ impl ModelBuilder {
                 .zip(&self.field.gingiva)
                 .map(|(r, w)| r.min(6. - cfg.trim) * w)
                 .fold(0., f64::max);
+            // The STL remains flat at z = 0. Recover intraoral coordinates for
+            // the assembled case by undoing this build's placement first.
+            // Column-major order is shared with THREE.Matrix4.fromArray.
+            let to_scan = self.frame_to_scan
+                * DMat4::from_rotation_translation(q.inverse(), q.inverse() * -shift);
             let report = json!({
+                "toScan":to_scan.to_cols_array(),
                 "size":m.bounds().unwrap().size().to_array(), "volume":m.signed_volume(),
                 "faces":m.triangles.len(), "scanFaces":self.scan_faces, "patched":patched,
                 "boundary":rim.len(), "adjustment":adjustment

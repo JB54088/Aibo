@@ -1,4 +1,4 @@
-import { useRef, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import {
   defaults,
   fields,
@@ -114,7 +114,8 @@ interface Props {
   choose: (n: number) => void;
   file: string;
   upload: () => void;
-  openBuilder: () => void;
+  modelTab: boolean;
+  setModelTab: (on: boolean) => void;
   demo: (arch?: boolean) => void;
   submit: () => void;
   mode: 'crown' | 'prep';
@@ -132,7 +133,8 @@ export default function Requirements({
   choose,
   file,
   upload,
-  openBuilder,
+  modelTab,
+  setModelTab,
   demo,
   submit,
   mode,
@@ -146,11 +148,17 @@ export default function Requirements({
   const [key, setKey] = useState<Key>('minimum');
   const [zoom, setZoom] = useState(false);
   const [review, setReview] = useState(false);
-  const [modelTab, setModelTab] = useState(false);
+  useEffect(() => {
+    setReview(false);
+    setKey(modelTab ? 'die' : 'minimum');
+  }, [modelTab]);
   const [attempt, setAttempt] = useState(false);
   const field = fields.find((f) => f.key === key)!;
   const box = useRef<HTMLDivElement>(null);
-  const issue = mode === 'prep' ? validate(plan) : '';
+  const issue = validate(mode === 'prep' ? plan : {
+    ...defaults, range:plan.range, printer:plan.printer, base:plan.base,
+    die:plan.die, wall:plan.wall, model:plan.model,
+  });
   const direct = mode === 'crown';
   const pick = (k: Key) => {
     setModelTab(fields.slice(0, 6).some((f) => f.key === k));
@@ -258,7 +266,7 @@ export default function Requirements({
         <p>{field.help}</p>
         <small>
           {field.modelOnly
-            ? '配套牙模 · 核查打印要求'
+            ? field.key === 'printer' ? '记录输出设备 · 不缩放模型' : '配套牙模 · 参与生成'
             : inactive(plan, key)
               ? '当前设置下不参与计算'
             : ['groove','width','gingival','top'].includes(key)
@@ -409,7 +417,7 @@ export default function Requirements({
                   <Icon name="inspect" size={16}/>咬合检测示例
                 </a>
               </div>
-              <div className={'design-grid' + (direct ? ' direct-grid' : '')}>
+              <div className={'design-grid' + (direct && !modelTab ? ' direct-grid' : '')}>
                 <aside className="case-chart">
                   <div className="guide-title">
                     <strong>选择牙位</strong>
@@ -419,13 +427,12 @@ export default function Requirements({
                     value={tooth}
                     onChange={(n) => {
                       choose(n);
-                      setKey('minimum');
-                      setModelTab(false);
+                      if (!modelTab) setKey('minimum');
                     }}
                     disabled={pending}
                   />
                 </aside>
-                {!direct ? (
+                {!direct || modelTab ? (
                   <>
                     <section className="plan-list">
                       <div className="plan-tabs">
@@ -437,7 +444,7 @@ export default function Requirements({
                             setKey('minimum');
                           }}
                         >
-                          {tooth ? tooth + ' 号牙' : '单冠参数'}
+                          {direct ? '导入牙冠' : tooth ? tooth + ' 号牙' : '单冠参数'}
                         </button>
                         <button
                           type="button"
@@ -452,12 +459,12 @@ export default function Requirements({
                       </div>
                       <div className="plan-scroll" key={String(modelTab)}>
                         {modelTab && (
-                          <button type="button" className="plan-builder" aria-haspopup="dialog"
-                            onClick={openBuilder} disabled={pending}>
+                          <div className="plan-builder">
                             <Icon name="cube" size={20} />
-                            <span>打开打印模型<small>独立导入口扫，生成底座并导出 STL</small></span>
-                            <Icon name="arrow" size={17} />
-                          </button>
+                            <span>牙冠与牙模一起生成<small>{direct
+                              ? '请同时选择单冠 STL 和已配准的上下颌 PLY。'
+                              : '共用本次牙弓口扫，在「影像数据」分层查看。单牙文件仅生成单冠。'}</small></span>
+                          </div>
                         )}
                         {(modelTab
                           ? fields.slice(0, 6)
@@ -514,7 +521,7 @@ export default function Requirements({
                       ? '可单独导入牙冠，或同时导入单冠 STL 和已配准的上下颌 PLY。'
                       : review
                         ? hasMesh ? '同一牙位已有牙冠时，修改单冠参数将重新生成。' :
-                          '确认后定位 ' + tooth + ' 号预备体，检查边缘线后再生成单冠。'
+                          '确认后定位 ' + tooth + ' 号预备体，检查边缘线后生成单冠和配套牙模。'
                         : '已选 ' + tooth + ' 号牙 · ' + toothName(tooth))}
           </span>
           {review && (

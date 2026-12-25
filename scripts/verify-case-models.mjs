@@ -1,0 +1,93 @@
+// Optional headless browser acceptance test. Only built-in synthetic data.
+// Start the preview first. playwright-core may be installed under NODE_PATH.
+import assert from 'node:assert/strict'
+import { readFileSync } from 'node:fs'
+import { createRequire } from 'node:module'
+
+const { chromium } = createRequire(import.meta.url)('playwright-core')
+const host = new URL(process.argv[2] || 'http://127.0.0.1:4174/')
+assert(['127.0.0.1','localhost','[::1]'].includes(host.hostname))
+const browser = await chromium.launch({ channel: process.env.AIBO_BROWSER || 'msedge',
+  headless: true, args: ['--disable-background-networking','--enable-unsafe-swiftshader'] })
+try {
+  const page = await browser.newPage({ viewport:{ width:1440, height:900 }, acceptDownloads:true })
+  const errors = []
+  page.on('pageerror', e => errors.push(e.message))
+  await page.route('**/*', route =>
+    new URL(route.request().url()).origin === host.origin ? route.continue() : route.abort())
+  page.setDefaultTimeout(90000)
+  const button = name => page.getByRole('button', {name,exact:true})
+  const layers = () => page.evaluate(() => window.__aierViewport.printInfo())
+  const waitForParts = async count => {
+    await page.waitForFunction(n => window.__aierViewport?.printInfo().length === n ||
+      document.querySelector('.case-models .warn-box'),count)
+    const parts = await layers()
+    assert.equal(parts.length,count,await page.getByLabel('配套牙模').innerText())
+    assert(parts.every(p => p.faces > 0 && p.toScan.length === 16))
+    return parts
+  }
+  async function download(id) {
+    const [file] = await Promise.all([page.waitForEvent('download'),page.getByTestId(id).click()])
+    const data = readFileSync(await file.path())
+    assert.equal(data.length,84+50*data.readUInt32LE(80))
+    return data
+  }
+  async function apply(range, model, die, base) {
+    await button('修改需求').click()
+    for (const [k,v] of Object.entries({range,model,die,base})) await page.locator('#req-'+k).selectOption(v)
+    await button('下一步').click()
+    await button('应用设计需求').click()
+    return waitForParts(die === '一体代型' ? 2 : 3)
+  }
+
+  await page.goto(host.href)
+  await page.getByLabel('目标牙位',{exact:true}).selectOption('26')
+  await button('双颌示例').click()
+  await button('3D 模型').click()
+  assert.equal(await page.locator('#req-model').inputValue(),'贯穿蜂窝')
+  await button('下一步').click()
+  await page.locator('.req-footer .primary-action').click()
+  await page.getByTestId('design-btn').click()
+  const original = await waitForParts(3)
+  assert.equal(original.filter(p => p.visible).length,2)
+  await button('显示额外代型').click()
+  await page.waitForFunction(() => window.__aierViewport.printInfo().some(p => p.key==='die-upper' && p.visible))
+  assert(!(await layers()).find(p => p.key === 'print-upper').visible)
+  await button('装配正视图').click()
+  await button('冠编辑').click()
+  await button('添加').click()
+  await page.waitForFunction(() => window.__aierViewport.printInfo().length === 0)
+  const [x,y] = await page.evaluate(() => window.__aierViewport.crownExtremeScreenPoint([0,0,-1]))
+  await page.mouse.move(x,y)
+  await page.mouse.down()
+  await page.mouse.move(x+5,y+3,{steps:4})
+  await page.mouse.up()
+  await page.waitForFunction(() => document.querySelector('[data-testid=sculpt-toggle]').innerText.includes('已雕刻 1 笔'))
+  await page.locator('.case-bar .primary-action').click()
+  await waitForParts(3)
+  await button('数据下载').click()
+  const crown = await download('export-stl')
+  const jaw = await download('stl-upper')
+  await download('stl-lower')
+  await download('stl-die')
+
+  await apply('局部','实心','一体代型','带底座模型')
+  await button('数据下载').click()
+  assert(crown.equals(await download('export-stl')), 'changing print options lost the crown edit')
+  assert(!jaw.equals(await download('stl-upper')), 'unchanged print mesh')
+  await page.getByTestId('print-upper').getByRole('button',{name:'调整'}).click()
+  const dialog = page.getByRole('dialog',{name:'调整配套牙模'})
+  await dialog.getByRole('slider',{name:'底座高度'}).press('ArrowRight')
+  await dialog.locator('section.mb-jaw:visible footer b').waitFor()
+  await dialog.getByRole('button',{name:/返回联合设计/}).click()
+  await waitForParts(2)
+  await apply('半颌','空心','额外代型','无底座模型')
+  const removable = await apply('全颌','实心','可拆卸代型','带底座模型')
+  assert(removable.every(p => p.visible))
+  await button('数据下载').click()
+  await download('stl-die')
+  assert.deepEqual(errors,[])
+  console.log('PASS combined crown and print models, sculpt, prescription changes and STL')
+} finally {
+  await browser.close()
+}
