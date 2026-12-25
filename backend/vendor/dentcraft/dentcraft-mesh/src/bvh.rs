@@ -247,15 +247,23 @@ impl Bvh {
         }
         let mut best: Option<(u32, DVec3)> = None;
         let mut best_distance_squared = f64::INFINITY;
-        let mut stack = vec![(0u32, 0.0)];
-        while let Some((index, distance_squared)) = stack.pop() {
+        // Aibo: build() halves the triangle range at every level. With u32
+        // face indices at most 32 siblings can be pending. Avoid a heap
+        // allocation per sample and keep the original tie traversal order.
+        let mut stack = [(0u32, 0.0); u32::BITS as usize + 1];
+        let mut len = 1;
+        while len != 0 {
+            len -= 1;
+            let (index, distance_squared) = stack[len];
             if distance_squared > best_distance_squared {
                 continue;
             }
             let node = &self.nodes[index as usize];
             if node.count > 0 {
                 for &triangle in self.leaf(node) {
-                    let q = closest_on_triangle(mesh.triangle(triangle as usize), p);
+                    let [a, b, c] = mesh.triangles[triangle as usize];
+                    let v = &mesh.positions;
+                    let q = closest_on_triangle([v[a as usize], v[b as usize], v[c as usize]], p);
                     let d = q.distance_squared(p);
                     if d < best_distance_squared {
                         best_distance_squared = d;
@@ -264,15 +272,23 @@ impl Bvh {
                 }
                 continue;
             }
-            let children = [node.first, node.first + 1]
-                .map(|c| (c, box_distance_squared(&self.nodes[c as usize].bounds, p)));
-            let [near, far] = if children[1].1 < children[0].1 {
-                [children[1], children[0]]
+            let l = node.first;
+            let r = l + 1;
+            let left = (l, box_distance_squared(&self.nodes[l as usize].bounds, p));
+            let right = (r, box_distance_squared(&self.nodes[r as usize].bounds, p));
+            let (near, far) = if right.1 < left.1 {
+                (right, left)
             } else {
-                children
+                (left, right)
             };
-            stack.push(far);
-            stack.push(near);
+            if far.1 <= best_distance_squared {
+                stack[len] = far;
+                len += 1;
+            }
+            if near.1 <= best_distance_squared {
+                stack[len] = near;
+                len += 1;
+            }
         }
         best.map(|(triangle, point)| ClosestPoint {
             triangle,
@@ -315,6 +331,7 @@ fn ray_box(b: &Aabb, origin: DVec3, dir: DVec3) -> Option<f64> {
     (near <= far).then_some(near)
 }
 
+#[inline(always)]
 fn box_distance_squared(b: &Aabb, p: DVec3) -> f64 {
     (b.min - p).max(p - b.max).max(DVec3::ZERO).length_squared()
 }
@@ -383,6 +400,7 @@ fn closest_on_segment(a: DVec3, b: DVec3, p: DVec3) -> DVec3 {
 }
 
 /// Closest point on a triangle by Voronoi regions (Ericson, Real-Time Collision Detection, 5.1.5).
+#[inline(always)]
 fn closest_on_triangle([a, b, c]: [DVec3; 3], p: DVec3) -> DVec3 {
     let (ab, ac) = (b - a, c - a);
     if ab.cross(ac).length_squared() == 0.0 {

@@ -355,8 +355,13 @@ impl Scan<'_> {
                 let mut corrections = [0.0_f64; 3];
                 let mut minimum = f64::INFINITY;
                 for w in face_samples(p) {
-                    let point = p[0] * w[0] + p[1] * w[1] + p[2] * w[2];
-                    let (d, gradient) = self.surface.query(point);
+                    // Aibo: the face grid includes the three corners. Use
+                    // this iteration's exact vertex queries at those nodes.
+                    let (d, gradient) = if let Some(k) = w.iter().position(|&x| x == 1.0) {
+                        queries[tri[k] as usize]
+                    } else {
+                        self.surface.query(p[0] * w[0] + p[1] * w[1] + p[2] * w[2])
+                    };
                     minimum = minimum.min(d);
                     let missing = self.target - d;
                     if missing <= 0.0001 {
