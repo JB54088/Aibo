@@ -66,6 +66,24 @@ test('三角面贴合检测覆盖三角形内部、超差、裁剪和邻牙风�
   assert.throws(() => build({},true,own(base.add(island))),/独立碎片/)
 })
 
+test('仅额外代型可排除来自同一牙弓、远离边缘线的悬空邻牙分区', t => {
+  const { build, own, base } = fixture(t)
+  const box = (size, origin) => own(own(lib.Manifold.cube(size)).translate(origin))
+  const pillar = box([1,1,4],[22,10,11.5])
+  const arch = (x,z) => own(lib.Manifold.union([base,pillar,box([23-x,1,1],[x,10,z])]))
+  const overhang = arch(19.2,13)
+  const original = overhang.volume()
+  const result = build({groove},true,overhang)
+  assert.equal(result.report.excludedOverhangs,1)
+  assert.equal(result.model,overhang)
+  assert.equal(result.model.volume(),original)
+  assert.ok(Math.abs(result.die.volume() - build({groove}).die.volume()) < 1e-6)
+  assert.equal(result.report.marginDeviation,0)
+  assert.throws(()=>build({groove},false,overhang),/独立碎片/)
+  assert.throws(()=>build({groove},true,arch(19.2,12.4)),/独立碎片/)
+  assert.throws(()=>build({groove},true,arch(14,13)),/独立碎片/)
+})
+
 test('可拆卸代型的斜壁和 D 形定位孔都能通过连续拔出校验', t => {
   const { build } = fixture(t)
   for (const clearance of [0.05,0.12,0.4]) {

@@ -79,3 +79,15 @@ test('完整边缘线仅传入目标颌独立代型，开沟参数同步且刚�
     ring[0]--
   }
 })
+
+test('牙冠设计前只能无定位生成全颌一体牙模，不伪造代型区域', () => {
+  const plan = { ...defaults, range:'全颌', die:'一体代型', model:'贯穿蜂窝', wall:'2.50' }
+  const finish = printOptions(plan,true,undefined,[0,0,0]).finish
+  assert.equal(finish.mode,'honeycomb')
+  assert.equal(finish.wall,2.5)
+  assert.equal(finish.extra,false)
+  assert.equal(finish.target,undefined)
+  for (const changes of [{range:'局部'},{range:'半颌'},{die:'额外代型'},{die:'可拆卸代型',model:'实心'}]) {
+    assert.throws(()=>printOptions({...plan,...changes},true,undefined,[0,0,0]),/先定位/)
+  }
+})

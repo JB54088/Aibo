@@ -4,11 +4,16 @@ use glam::DVec3;
 use std::cmp::Reverse;
 use std::collections::{BinaryHeap, HashMap};
 
+// Secondary automatic cut, measured below the 85th percentile in the
+// fitted occlusal frame. This is independent of the print-bed rotation.
+pub(super) const BAND_DEPTH: f64 = 8.5;
+
 pub(super) struct Field {
     distance: Vec<f64>,
     station: Vec<f64>,
     pub gingiva: Vec<f64>,
     pub handles: Vec<u32>,
+    depth: Vec<f64>,
 }
 
 // Multi-source geodesic distance along the scanner's actual edges, in mm.
@@ -71,6 +76,7 @@ impl Field {
             })
             .collect();
         Self {
+            depth: m.positions.iter().map(|p| guard - p.z).collect(),
             gingiva,
             distance,
             station,
@@ -78,7 +84,20 @@ impl Field {
         }
     }
 
-    pub fn cut(&self, m: &mut TriMesh, cfg: &Settings, relief: &[f64]) -> Result<(), String> {
+    pub fn peripheral(&self, opening: &[u32]) -> bool {
+        opening.iter().any(|&i| self.distance[i as usize] <= 2.)
+            && opening
+                .iter()
+                .all(|&i| self.depth[i as usize] > BAND_DEPTH + 0.1)
+    }
+
+    pub fn cut(
+        &self,
+        m: &mut TriMesh,
+        cfg: &Settings,
+        relief: &[f64],
+        band: bool,
+    ) -> Result<(), String> {
         let closed = self.handles.is_empty();
         let bottom = m.bounds().unwrap().min.z;
         if closed && cfg.trim < 0.05 {
@@ -98,7 +117,12 @@ impl Field {
                 let trim =
                     cfg.trim + cfg.profile[k % 16] * (1. - u) + cfg.profile[(k + 1) % 16] * u;
                 let weight = if cfg.automatic { self.gingiva[i] } else { 1. };
-                self.distance[i].min(7.) - weight * (trim + relief[i]).clamp(0., 6.)
+                let edge = self.distance[i].min(7.) - weight * (trim + relief[i]).clamp(0., 6.);
+                if band {
+                    edge.min(BAND_DEPTH - self.depth[i])
+                } else {
+                    edge
+                }
             })
             .collect();
         if f.iter().all(|&d| d >= 0.) {
@@ -109,6 +133,9 @@ impl Field {
             if d.abs() < 0.0001 {
                 *d = 0.
             }
+        }
+        if band {
+            preserve_high_rim(m, &self.gingiva, &mut f);
         }
         let mut out = Vec::with_capacity(m.triangles.len());
         let mut crossings = HashMap::new();
@@ -148,6 +175,33 @@ impl Field {
     }
 }
 
+// A protected vertex exactly on the cut can still be lost when every
+// incident triangle clips down to a line or a point. Preserve its one-ring
+// support in the transition zone without moving any scan vertex.
+fn preserve_high_rim(m: &TriMesh, gingiva: &[f64], f: &mut [f64]) {
+    let mut unsupported: Vec<_> = gingiva
+        .iter()
+        .zip(f.iter())
+        .map(|(&w, &d)| w == 0. && d == 0.)
+        .collect();
+    for &t in &m.triangles {
+        let d = t.map(|i| f[i as usize]);
+        if d.iter().any(|&v| v > 0.) || d == [0.; 3] {
+            for i in t {
+                unsupported[i as usize] = false;
+            }
+        }
+    }
+    for &t in &m.triangles {
+        if t.iter().any(|&v| unsupported[v as usize]) && t.iter().all(|&v| gingiva[v as usize] < 1.)
+        {
+            for i in t {
+                f[i as usize] = f[i as usize].max(0.);
+            }
+        }
+    }
+}
+
 pub(super) fn smooth(mut points: Vec<DVec3>, steps: usize) -> Vec<DVec3> {
     let n = points.len();
     let mut buffer = points.clone();
@@ -158,4 +212,17 @@ pub(super) fn smooth(mut points: Vec<DVec3>, steps: usize) -> Vec<DVec3> {
         std::mem::swap(&mut points, &mut buffer);
     }
     points
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn high_rim_keeps_triangle_support_without_expanding_across_a_deep_gap() {
+        let m = TriMesh::new(vec![DVec3::ZERO; 7], vec![[0, 1, 2], [2, 1, 3], [4, 5, 6]]);
+        let mut f = [0., 0., -0.01, 0.2, 0., 0., -1.];
+        preserve_high_rim(&m, &[0., 0., 0.1, 0., 0., 0., 1.], &mut f);
+        assert_eq!(f, [0., 0., 0., 0.2, 0., 0., -1.]);
+    }
 }

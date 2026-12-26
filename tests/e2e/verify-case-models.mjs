@@ -98,6 +98,20 @@ try {
   await button('下一步').click()
   await page.locator('.req-footer .primary-action').click()
   const started = Date.now()
+  await page.getByTestId('build-arch-only').click()
+  const standalone = page.getByRole('dialog',{name:'调整配套牙模'})
+  await standalone.getByText('仅一体牙模',{exact:false}).first().waitFor()
+  for (const side of ['上颌','下颌']) {
+    await standalone.getByRole('button',{name:side,exact:true}).click()
+    const [download] = await Promise.all([page.waitForEvent('download'),
+      standalone.getByRole('button',{name:'导出'+side+' STL',exact:true}).click()])
+    const bytes = readFileSync(await download.path())
+    assert.equal(bytes.length,84+50*bytes.readUInt32LE(80))
+  }
+  assert.equal(await standalone.getByRole('button',{name:'导出代型 STL'}).count(),0)
+  assert.equal((await stats()).design,0)
+  await standalone.getByRole('button',{name:/返回联合设计/}).click()
+  const beforeDesign = await stats()
   await page.getByTestId('design-btn').click()
   const original = await waitForParts(3)
   assert.match(await waitForFit(), /代型/)
@@ -108,8 +122,8 @@ try {
   assert.equal(original.filter(p => p.visible).length,2)
   const first = await stats()
   assert.equal(first.design,1)
-  assert.equal(first.lower,1)
-  assert.equal(first.upper,1)
+  assert.equal(first.lower,beforeDesign.lower+1)
+  assert.equal(first.upper,beforeDesign.upper+1)
   async function setGroove(value, label) {
     await button('修改需求').click()
     await page.locator('.plan-tabs button').first().click()

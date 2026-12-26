@@ -47,11 +47,14 @@ export const defaults = (): Options => ({
   automatic: true, trim: 0.4, profile: Array(16).fill(0), tilt: [0, 0, 0], flip: false,
   height: 6, thickness: 2, outset: 1.5, plate: false,
 })
-export type Scan = { removed: number; patched: number; repaired: number; votes: number; closed: boolean; original: number }
+export type Scan = { removed: number; patched: number; repaired: number; votes: number; closed: boolean; original: number; peripheralOpening?: boolean }
 export type Report = {
   toScan: number[]
+  bandDepth?: number | null
+  retained?: number | null
   cells?: number
   dieError?: string
+  excludedOverhangs?: number
   dieMethod?: 'margin' | 'manual'
   dieOffset?: number
   dieTaper?: number

@@ -1,6 +1,6 @@
 import { matchArches, names } from './casePlan.ts'
 
-export type ScanCheck = { bounds?: number[] | null; issue: string | null }
+export type ScanCheck = { bounds?: number[] | null; issue: string | null; peripheralOpening?: boolean }
 export type ScanResult = ScanCheck[] | string
 
 // Use the same registration rule as case generation. Filenames and file
@@ -12,10 +12,11 @@ export function scanWarnings(files: File[], result: ScanResult, tooth: number): 
     ? matchArches(bounds, tooth < 30 ? 'upper' : 'lower') : []
   const warnings: string[] = []
   for (const [i, scan] of result.entries()) {
-    if (!scan.issue) continue
+    const message = scan.issue || (scan.peripheralOpening && '牙龈外缘有开口，生成时将尝试分层裁剪，请复核裁剪线。')
+    if (!message) continue
     const side = arches.find(a => a.index === i)
     const label = side ? names[side.arch] + ' · ' : ''
-    warnings.push(label + files[i].name + '　' + scan.issue)
+    warnings.push(label + files[i].name + '　' + message)
   }
   if (files.length === 2 && !arches.length && !warnings.length) {
     warnings.push('无法区分上下颌，请检查两份口扫的配准和坐标方向。')

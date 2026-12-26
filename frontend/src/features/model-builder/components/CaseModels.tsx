@@ -35,7 +35,9 @@ function DieSummary({ report }: { report?: Report }) {
     {report.dieTravel != null && <> · 拔出检查通过</>}
     {!!report.grooveAudit?.roof && <strong className="die-warning">沟顶有遮挡，最高 {report.grooveAudit.maxRoof.toFixed(2)} mm，请复核。</strong>}
     {report.grooveAudit?.cutSamples === 0 && <strong className="die-warning">抽查未覆盖去料区域，请复核沟槽。</strong>}
-    {report.dieWarning && <strong className="die-warning">{report.dieWarning}</strong>}
+    {report.excludedOverhangs && <strong className="die-warning">
+      额外代型已排除 {report.excludedOverhangs} 个独立悬突，原牙模未切除，请复核邻牙。</strong>}
+    {report.dieWarning && <strong className="die-warning">{report.excludedOverhangs && '分割前'}{report.dieWarning}</strong>}
   </small>
 }
 
@@ -64,6 +66,8 @@ export function ModelLayers({ models, row, adjust, edit, fit, overview, locked }
       <DieSummary report={job.valid?.report} />
       {arch === models.arch && <FitSummary fit={models.fit} />}
       {!!job.source?.info.repaired && <p>已修复 {job.source.info.repaired} 个自交顶点，请复核。</p>}
+      {job.valid?.report.bandDepth && job.valid.report.retained != null &&
+        <p>已分层裁剪，保留约 {(100*job.valid.report.retained).toFixed(1)}% 扫描面积，请复核牙龈边界。</p>}
     </div>)}
     <button className="fit-models" disabled={!layers.length || locked} onClick={fit}>
       {overview ? '装配正视图' : '查看牙冠与牙模'}

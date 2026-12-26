@@ -16,7 +16,7 @@ export function matchArches(bounds: number[][], target: Arch): InputArch[] {
   return [{ arch: 'upper', index: upper }, { arch: 'lower', index: 1-upper }]
 }
 
-export function printOptions(plan: ModelPlan, targetArch: boolean, point: number[], mid: number[],
+export function printOptions(plan: ModelPlan, targetArch: boolean, point: number[] | undefined, mid: number[],
   margin?: Float32Array | null): Options {
   const options = defaults()
   options.flush = plan.base === '无底座模型'
@@ -26,6 +26,10 @@ export function printOptions(plan: ModelPlan, targetArch: boolean, point: number
     plan.model === '空心' ? 'hollow' : plan.model === '贯穿蜂窝' ? 'honeycomb' : 'solid'
   if (f.mode === 'die' && plan.model !== '实心') throw Error('可拆卸代型需要实心模型')
   if (f.mode === 'hollow' || f.mode === 'honeycomb') f.wall = +plan.wall
+  if (!point) {
+    if (plan.range !== '全颌' || f.extra || f.mode === 'die') throw Error('需要先定位目标牙')
+    return options
+  }
   // The crown editor uses scan Z to identify opposing arches, X for left/right.
   f.target = { point, range: plan.range as '全颌' | '半颌' | '局部', mid, axis: [1,0,0] }
   if ((f.extra || f.mode === 'die') && margin) {

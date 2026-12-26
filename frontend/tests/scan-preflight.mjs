@@ -20,6 +20,7 @@ test('导入预检按扫描坐标标记双颌，单颌按目标牙位，可直�
 test('双颌配准不足或文件损坏时不猜测牙颌，正常扫描不提示', () => {
   const a = { ...lower, issue: null }, b = { ...upper, issue: null }
   assert.deepEqual(scanWarnings(files, [a, b], 26), [])
+  assert.match(scanWarnings(files, [a,{...b,peripheralOpening:true}], 26)[0],/上颌 · b.ply.*分层裁剪/)
   assert.match(scanWarnings(files, [a, a], 26)[0], /无法区分上下颌/)
   assert.deepEqual(scanWarnings(files, [{issue:'文件损坏'}, b], 26), ['a.ply　文件损坏'])
 })

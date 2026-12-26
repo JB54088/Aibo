@@ -12,7 +12,7 @@ import { useBuilder } from './useBuilder'
 export function useCaseModels(files: File[], sources: { bounds: number[] }[], tooth: number,
   plan: Plan, sample: boolean, target: number[] | undefined, margin: Float32Array | null,
   prep: PreparationDelta | string | undefined, crown: Surface | null, inspectFit: boolean, axis: number[] | null,
-  prebuilding = false) {
+  prebuilding = false, archOnly = false) {
   const arch: Arch = tooth < 30 ? 'upper' : 'lower'
   const { range, base, die, model, wall, groove, width, gingival, top } = plan
   const [x,y,z] = target ?? []
@@ -20,7 +20,8 @@ export function useCaseModels(files: File[], sources: { bounds: number[] }[], to
     const jobs: Partial<Record<Arch, Job>> = {}
     const bounds = sources.map(s => s.bounds)
     const inputs = matchArches(bounds, arch)
-    if (!target || !files.length || files.length !== sources.length) return { inputs: [], jobs }
+    if ((!target && !archOnly) || !files.length || files.length !== sources.length) return { inputs: [], jobs }
+    if (!target && range !== '全颌') return { inputs:[], jobs, issue:'请先定位目标牙，或选择全颌。' }
     if (!inputs.length) return { inputs, jobs, issue: '无法区分上下颌，请使用一份同颌扫描或两份已配准的上下颌扫描。' }
     const source = inputs.find(a => a.arch === arch)!.index
     if (typeof prep === 'string' || (prep && prep.source !== source)) {
@@ -31,11 +32,11 @@ export function useCaseModels(files: File[], sources: { bounds: number[] }[], to
     for (const { arch: side, index } of inputs) {
       jobs[side] = { file: files[index], sample, tooth, preparation:side === arch ? prep : undefined,
         initial: printOptions({ range, base, die, model, wall, groove, width, gingival, top },
-          side === arch, [x,y,z], mid, margin) }
+          side === arch, target ? [x,y,z] : undefined, mid, margin) }
     }
     return { inputs, jobs }
   }, [files, sources, arch, tooth, sample, range, base, die, model, wall, x, y, z,
-    margin, groove, width, gingival, top, prep])
+    margin, groove, width, gingival, top, prep, archOnly])
   const upper = useBuilder('upper', files, jobs.upper)
   const lower = useBuilder('lower', files, jobs.lower)
   const byArch = { upper, lower }
@@ -60,6 +61,6 @@ export function useCaseModels(files: File[], sources: { bounds: number[] }[], to
   }))
   const warnings = fitWarnings(fit)
   if (crown && !fit && parts.length) warnings.push('预备颌牙模尚未完成装配核查')
-  return { parts, layers, ticket, issue:prebuilding ? undefined : issue, arch, plan, sample, fit, warnings }
+  return { parts, layers, ticket, issue:prebuilding ? undefined : issue, arch, plan, sample, fit, warnings, archOnly }
 }
 export type CaseModels = ReturnType<typeof useCaseModels>

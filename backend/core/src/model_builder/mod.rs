@@ -134,6 +134,8 @@ pub struct ModelBuilder {
     /// Inverse of the fixed PCA/occlusal registration applied when loading.
     frame_to_scan: DMat4,
     field: trim::Field,
+    has_opening: bool,
+    can_band: bool,
     result: Option<TriMesh>,
     info: String,
     contour: Vec<DVec3>,
@@ -155,11 +157,19 @@ impl ModelBuilder {
         Self::from_scan(Self::read_scan(data, kind)?, Vec::new())
     }
 
-    fn from_scan(mut m: TriMesh, mut edited: Vec<DVec3>) -> Result<Self, String> {
+    fn from_scan(mut m: TriMesh, edited: Vec<DVec3>) -> Result<Self, String> {
         let original = m.triangles.len();
         scan::clean(&mut m)?;
+        Self::from_clean(m, edited, original)
+    }
+
+    fn from_clean(mut m: TriMesh, mut edited: Vec<DVec3>, original: usize) -> Result<Self, String> {
         let removed = original - m.triangles.len();
-        let (rim, patched) = scan::rim(&mut m)?;
+        let scan::Rim {
+            outer: rim,
+            patched,
+            opening,
+        } = scan::rim(&mut m, true)?;
         let repair = scan::fix_folds(&mut m)?;
         if rim.is_empty() && m.signed_volume() < 0. {
             m.flip_orientation()
@@ -170,6 +180,12 @@ impl ModelBuilder {
             *p = q * (*p - center)
         }
         let field = trim::Field::new(&m, &rim);
+        let can_band =
+            votes >= 8 && !rim.is_empty() && m.bounds().unwrap().size().z > trim::BAND_DEPTH;
+        let has_opening = !opening.is_empty();
+        if has_opening && !(can_band && field.peripheral(&opening)) {
+            return Err("口扫缺口靠近牙列或远离外缘，无法安全补洞，请补扫缺失区域".into());
+        }
         let contour = rim.iter().map(|&i| m.positions[i as usize]).collect();
         let markers = field
             .handles
@@ -179,7 +195,7 @@ impl ModelBuilder {
         let scan_faces = m.triangles.len();
         let info = json!({
             "removed":removed, "patched":patched, "repaired":repair,
-            "votes":votes, "closed":rim.is_empty(), "original":original
+            "votes":votes, "closed":rim.is_empty(), "original":original,"peripheralOpening":has_opening
         })
         .to_string();
         Ok(Self {
@@ -187,6 +203,8 @@ impl ModelBuilder {
             edited,
             frame_to_scan: DMat4::from_rotation_translation(q.inverse(), center),
             field,
+            has_opening,
+            can_band,
             result: None,
             info,
             contour,
@@ -198,6 +216,21 @@ impl ModelBuilder {
     pub fn build(&mut self, cfg: &Settings) -> Result<String, String> {
         self.result = None;
         cfg.validate()?;
+        if self.has_opening {
+            if !cfg.automatic {
+                return Err("外缘有未封闭缺口，请启用自动裁剪或重新补扫".into());
+            }
+            return self.try_build(cfg, true);
+        }
+        match self.try_build(cfg, false) {
+            Err(reason) if cfg.automatic && self.can_band => self
+                .try_build(cfg, true)
+                .map_err(|other| format!("{reason}。牙龈分层裁剪也未通过检查（{other}）")),
+            result => result,
+        }
+    }
+
+    fn try_build(&mut self, cfg: &Settings, band: bool) -> Result<String, String> {
         let [x, y, z] = cfg.tilt.map(f64::to_radians);
         let q = DQuat::from_euler(
             EulerRot::ZYX,
@@ -212,12 +245,41 @@ impl ModelBuilder {
         let mut relief = vec![0.; rotated.positions.len()];
         for pass in 0..=6 {
             let mut m = rotated.clone();
-            self.field.cut(&mut m, cfg, &relief)?;
-            let (mut rim, patched) = scan::rim(&mut m)?;
+            self.field.cut(&mut m, cfg, &relief, band)?;
+            let scan::Rim {
+                outer: mut rim,
+                patched,
+                ..
+            } = scan::rim(&mut m, false)?;
             if rim.len() < 3 {
                 return Err("没有找到可缝合的边界，请调整裁剪量".into());
             }
             preparation::verify_retained(&m, &self.edited, q)?;
+            let retained = if band {
+                // Component cleanup must not consume even a small island
+                // from the protected occlusal envelope. Check before f32
+                // conversion, while unchanged vertices are still bit-exact.
+                let mut high: HashSet<_> = rotated
+                    .positions
+                    .iter()
+                    .zip(&self.field.gingiva)
+                    .filter(|&(_, &weight)| weight == 0.)
+                    .map(|(p, _)| p.to_array().map(f64::to_bits))
+                    .collect();
+                for p in &m.positions {
+                    high.remove(&p.to_array().map(f64::to_bits));
+                }
+                if !high.is_empty() {
+                    return Err("分层裁剪会移除受保护的高位牙面，请复核扫描边缘或手动修边".into());
+                }
+                let fraction = m.surface_area() / self.source.surface_area();
+                if fraction < 0.55 {
+                    return Err("分层裁剪会移除过多扫描表面，请检查模型方向或重新修边".into());
+                }
+                Some(fraction)
+            } else {
+                None
+            };
             let shift = DVec3::Z * (cfg.height - m.bounds().unwrap().min.z);
             for p in &mut m.positions {
                 *p = (*p + shift).as_vec3().as_dvec3()
@@ -237,25 +299,33 @@ impl ModelBuilder {
             }
             let scan_faces = m.triangles.len();
             let points: Vec<_> = rim.iter().map(|&v| m.positions[v as usize]).collect();
-            let mut join_pts =
-                trim::smooth(points.clone(), if points.len() >= 64 { 18 } else { 0 });
-            for p in &mut join_pts {
-                p.z -= 0.65
-            }
-            let join = base::ring(&mut m, &join_pts);
-            base::stitch(&mut m, &rim, &join);
-            let wall_end = m.triangles.len();
-            let skirt = base::ring(
-                &mut m,
-                &join_pts
-                    .iter()
-                    .map(|p| p.truncate().extend(cfg.skirt_floor()))
-                    .collect::<Vec<_>>(),
-            );
-            base::stitch(&mut m, &join, &skirt);
-            let conflicts = crossings(&m, scan_faces);
-            m.positions.truncate(skirt[0] as usize);
-            m.triangles.truncate(wall_end);
+            let vertex_count = m.positions.len();
+            let mut short = false;
+            let (join, conflicts) = loop {
+                let join_pts = base::shoulder(&points, band, short);
+                let join = base::ring(&mut m, &join_pts);
+                base::stitch(&mut m, &rim, &join);
+                let wall_end = m.triangles.len();
+                let skirt = base::ring(
+                    &mut m,
+                    &join_pts
+                        .iter()
+                        .map(|p| p.truncate().extend(cfg.skirt_floor()))
+                        .collect::<Vec<_>>(),
+                );
+                base::stitch(&mut m, &join, &skirt);
+                let conflicts = crossings(&m, scan_faces);
+                m.positions.truncate(skirt[0] as usize);
+                m.triangles.truncate(wall_end);
+                if conflicts.is_empty() || !band || short {
+                    break (join, conflicts);
+                }
+                // Retry the same border with a different wall, before
+                // increasing the local trim. Never change a source vertex.
+                m.positions.truncate(vertex_count);
+                m.triangles.truncate(scan_faces);
+                short = true;
+            };
             if !conflicts.is_empty() {
                 if !cfg.automatic || pass == 6 || self.field.handles.is_empty() {
                     return Err("侧壁会与口扫或自身相交，请调整方向、局部裁剪或启用自动修边".into());
@@ -306,7 +376,8 @@ impl ModelBuilder {
                 "toScan":to_scan.to_cols_array(),
                 "size":m.bounds().unwrap().size().to_array(), "volume":m.signed_volume(),
                 "faces":m.triangles.len(), "scanFaces":self.scan_faces, "patched":patched,
-                "boundary":rim.len(), "adjustment":adjustment
+                "boundary":rim.len(), "adjustment":adjustment,
+                "bandDepth":band.then_some(trim::BAND_DEPTH), "retained":retained
             });
             self.result = Some(m);
             return Ok(report.to_string());
@@ -353,8 +424,8 @@ impl ModelBuilder {
         Self::load(data, kind).map_err(|s| JsValue::from_str(&s))
     }
 
-    /// Advisory import check. Use the same decoder, welding and edge connectivity
-    /// as generation, stopping before hole repair, registration and trimming.
+    /// Multi-loop scans also require registration to distinguish a peripheral
+    /// opening from a defect near the occlusal surface. Never cap it in preflight.
     /// Bounds stay in scan space so the UI can identify both jaws even on error.
     pub fn preflight(data: &[u8], kind: &str) -> String {
         let mut mesh = match Self::read_scan(data, kind) {
@@ -364,8 +435,17 @@ impl ModelBuilder {
         let bounds = mesh
             .bounds()
             .map(|b| [b.min.x, b.min.y, b.min.z, b.max.x, b.max.y, b.max.z]);
-        let issue = scan::clean(&mut mesh).err();
-        json!({ "bounds": bounds, "issue": issue }).to_string()
+        let original = mesh.triangles.len();
+        let check = scan::clean(&mut mesh).and_then(|_| {
+            if mesh.boundary_loops().len() > 1 {
+                Self::from_clean(mesh, vec![], original).map(|builder| builder.has_opening)
+            } else {
+                Ok(false)
+            }
+        });
+        json!({ "bounds": bounds, "peripheralOpening": matches!(check, Ok(true)),
+            "issue": check.err() })
+        .to_string()
     }
 
     pub fn generate(&mut self, options: &str) -> Result<String, JsValue> {

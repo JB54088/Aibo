@@ -157,6 +157,35 @@ fn cap(m: &mut TriMesh, outer: &[u32], inner: &[u32]) -> Result<(), String> {
     Ok(())
 }
 
+// The scan rim stays fixed. A short outward transition gives steep distal
+// edges room to turn before the wall descends vertically to the print bed.
+pub(super) fn shoulder(points: &[DVec3], band: bool, short: bool) -> Vec<DVec3> {
+    let n = points.len();
+    if short && n >= 64 {
+        let mut join = smooth(points.to_vec(), 32);
+        let guide = smooth(points.to_vec(), 120);
+        for (i, p) in join.iter_mut().enumerate() {
+            let t = guide[(i + 3) % n] - guide[(i + n - 3) % n];
+            *p += DVec3::new(t.y, -t.x, 0.).normalize_or_zero() * 0.10;
+            p.z -= 0.18;
+        }
+        join
+    } else {
+        let steps = if n < 64 {
+            0
+        } else if band {
+            32
+        } else {
+            18
+        };
+        let mut join = smooth(points.to_vec(), steps);
+        for p in &mut join {
+            p.z -= 0.65;
+        }
+        join
+    }
+}
+
 pub(super) fn ring(m: &mut TriMesh, points: &[DVec3]) -> Vec<u32> {
     let start = m.positions.len() as u32;
     m.positions

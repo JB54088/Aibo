@@ -105,12 +105,24 @@ pub(super) fn clean(m: &mut TriMesh) -> Result<(), String> {
     orient(m)
 }
 
-pub(super) fn rim(m: &mut TriMesh) -> Result<(Vec<u32>, usize), String> {
+pub(super) struct Rim {
+    pub outer: Vec<u32>,
+    pub patched: usize,
+    // A large opening is never patched. At import only, defer a peripheral
+    // loop to the guarded cut, which must remove it completely.
+    pub opening: Vec<u32>,
+}
+
+pub(super) fn rim(m: &mut TriMesh, importing: bool) -> Result<Rim, String> {
     let mut loops = m.boundary_loops();
     loops.sort_by_key(Vec::len);
     let main = loops.pop().unwrap_or_default();
     if loops.is_empty() {
-        return Ok((main, 0));
+        return Ok(Rim {
+            outer: main,
+            patched: 0,
+            opening: vec![],
+        });
     }
     // A clip tangent to a folded rim may detach a tiny patch. Never cap
     // a detached piece as if it were a hole in the main arch.
@@ -122,7 +134,7 @@ pub(super) fn rim(m: &mut TriMesh) -> Result<(Vec<u32>, usize), String> {
             return Err("裁剪会分离大块扫描区域，请减小裁剪量".into());
         }
         *m = m.extract_triangles(&main_faces);
-        return rim(m);
+        return rim(m, importing);
     }
     let max = loops.last().unwrap().len();
     if max >= main.len()
@@ -132,6 +144,17 @@ pub(super) fn rim(m: &mut TriMesh) -> Result<(Vec<u32>, usize), String> {
             l.iter().any(|&v| p.distance(m.positions[v as usize]) > 2.)
         })
     {
+        if importing && loops.len() == 1 && max * 4 < main.len() {
+            let opening = loops.pop().unwrap();
+            let mut ids = HashSet::new();
+            if main.iter().chain(&opening).all(|i| ids.insert(*i)) {
+                return Ok(Rim {
+                    outer: main,
+                    patched: 0,
+                    opening,
+                });
+            }
+        }
         return Err("检测到多个开口或较大缺损，无法安全补洞，请检查口扫数据".into());
     }
     let n = m.triangles.len();
@@ -155,7 +178,11 @@ pub(super) fn rim(m: &mut TriMesh) -> Result<(Vec<u32>, usize), String> {
     if rest.len() != 1 {
         return Err("存在无法修复的边界分叉，请先清理扫描边缘".into());
     }
-    Ok((rest.pop().unwrap(), m.triangles.len() - n))
+    Ok(Rim {
+        outer: rest.pop().unwrap(),
+        patched: m.triangles.len() - n,
+        opening: vec![],
+    })
 }
 
 // RANSAC on the highest point in each 3 mm cell. Limit the search around

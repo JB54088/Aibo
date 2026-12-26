@@ -23,6 +23,90 @@ fn load(m: &TriMesh) -> Result<ModelBuilder, String> {
     ModelBuilder::load(&dentcraft_io::write_stl_binary(m), "stl")
 }
 
+// Broad occlusal plateau with a sloping fringe. The missing rectangle is
+// larger than the normal hole-repair limit, regardless of vertex ordering.
+fn arch_with_opening(at: u32) -> TriMesh {
+    let mut m = TriMesh::new(vec![], vec![]);
+    for j in 0..=64 {
+        for i in 0..=80 {
+            let x = (f64::from(i) - 40.) * 0.6;
+            let y = (f64::from(j) - 32.) * 0.6;
+            let z = -1.5 * (x.abs() - 16.).max(y.abs() - 11.).max(0.);
+            m.positions.push(DVec3::new(x, y, z));
+            if i == 0 || j == 0 || ((at..at + 2).contains(&i) && (28..36).contains(&j)) {
+                continue;
+            }
+            let b = j * 81 + i;
+            m.triangles
+                .extend([[b - 82, b - 81, b], [b - 82, b, b - 1]]);
+        }
+    }
+    m
+}
+
+#[test]
+fn peripheral_opening_is_trimmed_without_filling_or_moving_the_plateau() {
+    let input = arch_with_opening(78);
+    let preflight: serde_json::Value = serde_json::from_str(&ModelBuilder::preflight(
+        &dentcraft_io::write_stl_binary(&input),
+        "stl",
+    ))
+    .unwrap();
+    assert!(preflight["issue"].is_null());
+    assert_eq!(preflight["peripheralOpening"], true);
+    let mut builder = load(&input).unwrap();
+    let info: serde_json::Value = serde_json::from_str(&builder.details()).unwrap();
+    assert_eq!(info["peripheralOpening"], true);
+    assert_eq!(info["patched"], 0);
+    for flush in [true, false] {
+        let report: serde_json::Value = serde_json::from_str(
+            &builder
+                .build(&Settings {
+                    flush,
+                    ..Default::default()
+                })
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(report["bandDepth"], 8.5);
+        assert!(report["retained"].as_f64().unwrap() > 0.55);
+        let m = builder.mesh().unwrap();
+        assert!(m.is_closed() && m.is_consistently_oriented());
+        assert_eq!(m.non_manifold_edge_count(), 0);
+        let transform: [f64; 16] = serde_json::from_value(report["toScan"].clone()).unwrap();
+        let to_scan = DMat4::from_cols_array(&transform);
+        let retained: Vec<_> = m
+            .positions
+            .iter()
+            .map(|&v| to_scan.transform_point3(v))
+            .collect();
+        for &v in input.positions.iter().filter(|v| v.z == 0.) {
+            assert!(retained.iter().any(|p| p.distance(v) < 1e-5));
+        }
+    }
+    let err = builder
+        .build(&Settings {
+            automatic: false,
+            ..Default::default()
+        })
+        .unwrap_err();
+    assert!(err.contains("自动裁剪"));
+    assert!(builder.mesh().is_none());
+}
+
+#[test]
+fn opening_in_occlusal_surface_cannot_be_automatically_cut_or_capped() {
+    let m = arch_with_opening(40);
+    let error = load(&m).err().unwrap();
+    let preflight: serde_json::Value = serde_json::from_str(&ModelBuilder::preflight(
+        &dentcraft_io::write_stl_binary(&m),
+        "stl",
+    ))
+    .unwrap();
+    assert_eq!(preflight["issue"], error);
+    assert!(error.contains("缺口"), "{error}");
+}
+
 #[test]
 fn preflight_matches_both_separated_jaws_and_invalid_input() {
     for side in ["upper", "lower"] {

@@ -103,8 +103,37 @@ export function separate(lib: ManifoldToplevel, own: Own, outer: Manifold, s: Fi
     transform(path,bottom,top-bottom)
   let die = own(outer.intersect(body(paths[0])))
   attached(die)
-  if (profile && die.decompose().map(own).length !== 1)
-    throw Error('代型分区包含独立碎片或邻牙，请减小外扩或调整方向')
+  if (profile) {
+    const pieces = die.decompose().map(own)
+    if (pieces.length !== 1) {
+      // A neighbouring crown may overhang the copy prism. It can only be
+      // excluded from a replica, never from a socket or the original jaw.
+      // Require a single intact source, one floor-connected preparation and
+      // positive separation of every other component above the ENTIRE rim.
+      const ambiguous = '代型分区包含独立碎片或邻牙，请减小外扩或调整方向'
+      if (!copy || outer.decompose().map(own).length !== 1) throw Error(ambiguous)
+      const seated = pieces.filter(p => Math.abs(p.boundingBox().min[2]) <= 1e-5)
+      if (seated.length !== 1) throw Error(ambiguous)
+      const candidate = seated[0]
+      attached(candidate)
+      const overhangs = pieces.filter(p => p !== candidate)
+      for (const p of overhangs) {
+        attached(p)
+        if (p.boundingBox().min[2] <= profile.maxZ + Math.max(0.35, s.groove?.top ?? 0) ||
+          p.rayCast([x,y,0], [x,y,top]).length) throw Error(ambiguous)
+      }
+      if (!candidate.rayCast([x,y,0], [x,y,top]).some(hit => hit.position[2] >= height))
+        throw Error(ambiguous)
+      const mesh = candidate.getMesh()
+      if (mesh.numProp !== 3 || mesh.mergeFromVert.length) throw Error(ambiguous)
+      const deviation = marginDeviation({ ...source, positions:mesh.vertProperties, indices:mesh.triVerts },
+        mesh.triVerts.length / 3, profile.rim)
+      if (report.marginDeviation == null || deviation > report.marginDeviation + 1e-5) throw Error(ambiguous)
+      report.excludedOverhangs = overhangs.length
+      report.marginDeviation = Math.max(report.marginDeviation, deviation)
+      die = candidate
+    }
+  }
   if (profile && s.groove) {
     report.dieTaper = taper
     const cutter = grooveCutter(lib,own,profile,s.groove,refine,s.variableGroove ? paths[0] : undefined,report)

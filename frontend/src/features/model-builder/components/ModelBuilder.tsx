@@ -142,7 +142,10 @@ function Jaw({ job, visible, fit }: { job: Builder; visible: boolean; fit?: FitS
               change={v => update({ profile: s.profile.map((n, k) => k === active ? v : n) })} />
             <p>选中模型上的蓝点，再调节局部偏移。正值向牙列方向裁剪。</p>
           </>}
-          {info && s.automatic && !info.closed && <p>只在侧壁发生碰撞时局部增加裁剪，最多 1.32 mm。</p>}
+          {info && s.automatic && !info.closed && <p>侧壁碰撞时可局部加裁最多 1.32 mm。外缘缺口或常规裁剪失败时尝试分层裁剪。</p>}
+          {info?.peripheralOpening && <p>外缘有缺口，将沿牙龈裁去缺口，不填补牙面。</p>}
+          {report?.bandDepth && report.retained != null && <p><strong>已分层裁剪，参考面下 {report.bandDepth} mm，
+            保留约 {(report.retained*100).toFixed(1)}% 扫描面积。请对照口扫复核牙列和牙龈。</strong></p>}
         </section>
         <section>
           <h3>{s.flush ? '无底座 · 沿边界封平' : '底座外形'}</h3>
@@ -191,7 +194,8 @@ function Jaw({ job, visible, fit }: { job: Builder; visible: boolean; fit?: FitS
                 {widths.limited} / {widths.samples} 个采样点收窄超过 0.001 mm
               </p>}
               {report && valid?.die && (contour || widths) && <ProfileMap report={report} boundary={valid.die.boundary} />}
-              {report?.dieWarning && <strong>{report.dieWarning}</strong>}
+              {report?.excludedOverhangs && <p>仅从额外代型排除 {report.excludedOverhangs} 个与底面分离的高位悬突，请复核邻牙。</p>}
+              {report?.dieWarning && <strong>{report.excludedOverhangs && '分割前'}{report.dieWarning}</strong>}
               {report?.dieSuggestedOffset != null && report.dieSuggestedRise != null && <>
                 <p>建议外扩后预计高差 {report.dieSuggestedRise.toFixed(3)} mm。
                   {report.dieSuggestedRise > 0.35 && '仍有高点，请复核。'}
@@ -261,7 +265,7 @@ export default function ModelBuilder({ models, initial, close }: {
     onDragOver={e => { e.stopPropagation(); e.preventDefault() }}
     onDrop={e => { e.stopPropagation(); e.preventDefault() }}>
     <header>
-      <div><b>艾珀</b> 调整配套牙模 <small>{models.plan.range} · {models.plan.model}</small></div>
+      <div><b>艾珀</b> 调整配套牙模 <small>{models.plan.range} · {models.plan.model}{models.archOnly && ' · 仅一体牙模'}</small></div>
       <div className="mb-tabs">{models.parts.map(({arch: k}) =>
         <button key={k} aria-pressed={arch === k} onClick={() => setArch(k)}>{names[k]}</button>)}</div>
       <button onClick={close}>返回联合设计　×</button>
