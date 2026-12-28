@@ -1,5 +1,7 @@
 # Rust 几何核心
 
+查看[算法源码索引](../../docs/算法源码索引.md)，可以从工作台操作追踪到对应的 Rust 函数。牙冠局部变形由 [brush.rs](src/api/brush.rs) 选择曲面范围，[deformation.rs](src/api/brush/deformation.rs) 建立约束，[arap.rs](src/api/brush/arap.rs) 和 [factor.rs](src/api/brush/factor.rs) 求解。
+
 `aier-core` 可编译为原生 Rust 库和供浏览器使用的 WASM。[Cargo.toml](Cargo.toml) 引用本仓库的 [DentCraft](../vendor/dentcraft/)，无需额外克隆上游仓库。
 
 - [api.rs](src/api.rs) 提供牙冠设计、编辑和导入接口。[api/](src/api/) 按 Rust 模块规则组织子模块，包括笔刷、接触、质量和制造参数检查。
