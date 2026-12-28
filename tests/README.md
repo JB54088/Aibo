@@ -7,6 +7,8 @@
 | [Rust 核心](../backend/core/tests/) | `npm run test:core` | 运行 Rust 单元和集成测试 |
 | [前端](../frontend/tests/) | `npm run test:frontend` | 运行界面逻辑、几何及 Worker 测试 |
 | [跨层验证](integration/) | `npm run test:integration` | 验证打印模型、处方、牙位、笔刷、工作台及就位路径 |
+| [牙冠保形变形](integration/verify-arap.mjs) | `npm run test:sculpt` | 牙尖、牙嵴和咬合面同位移对照，轴向约束、错误回滚、STL 重载 |
+| [保形变形性能](integration/benchmark-sculpt.mjs) | `npm run bench:arap` | 对 10、20、50 万面分别测首帧、复用和精算的平均值及 P95 |
 | [预览服务](integration/verify-preview.mjs) | `npm run test:preview` | 使用临时端口检查重复启动、服务识别和端口冲突 |
 | [浏览器验收](e2e/) | `npm run test:e2e` | 实际操作联合设计页面并校验 STL 下载 |
 | [旧版脚本](legacy/) | 不计入当前测试 | 仅供查阅旧界面操作过程 |

@@ -69,6 +69,7 @@ interface ViewportProps {
   crownOuterOffset: number;
   brushStamp: boolean;
   deformBrush: boolean;
+  arapCore?: number;
   sculptStrength: number;
   sculptHardness: number;
   sculptFalloff: 'gaussian' | 'smoothstep';
@@ -91,7 +92,7 @@ interface ViewportProps {
   onPickSeed?: (point: [number, number, number]) => void;
   onMoveHandle: (pointIndex: number, point: [number, number, number]) => void;
   onTransformChange: (t: CrownTransform) => void;
-  onSculpt: (hit: Point3, delta: Point3, pick?: BrushPick) => void;
+  onSculpt: (hit: Point3, delta: Point3, pick?: BrushPick, gesture?: [number,number]) => void;
   /** 一笔雕刻开始（按下）/结束（抬起），用于把多次形变合并为一条撤销记录 */
   onSculptStart: () => void;
   onSculptEnd: () => void;
@@ -127,6 +128,7 @@ interface Live extends MarginScene {
   brushStamp: boolean;
   sculptMode: boolean;
   sculptRadius: number;
+  arapCore?: number;
   showModel: boolean;
   channel?: ChannelHandle;
   onChannelPick?: ViewportProps['onChannelPick'];
@@ -212,6 +214,7 @@ export default function Viewport({
   crownOuterOffset = 0,
   brushStamp,
   deformBrush = false,
+  arapCore = 0,
   sculptStrength = 0.6,
   sculptHardness,
   sculptFalloff,
@@ -321,6 +324,7 @@ export default function Viewport({
     live.brushStamp = brushStamp;
     live.sculptMode = sculptMode;
     live.sculptRadius = sculptRadius;
+    live.arapCore = arapCore;
     live.showModel = showModel;
     live.reconBrushMode = reconBrushMode;
     live.onReconBrush = onReconBrush ?? (() => {});
@@ -505,6 +509,7 @@ export default function Viewport({
     type Stroke = {
       pointerId: number; sampler: StrokeSampler; stamp: boolean;
       topology: THREE.BufferGeometry['index'];
+      metric: THREE.Vector2; lastCursor: THREE.Vector2;
       anchor: BrushPick; plane: THREE.Plane; last: THREE.Vector3;
     };
     const sculptRef: { current: Stroke | null } = { current: null };
@@ -637,10 +642,12 @@ export default function Viewport({
         const normal = st.camera.getWorldDirection(camDir).clone().negate();
         const plane = new THREE.Plane().setFromNormalAndCoplanarPoint(normal, hit.point);
         const spacing = strokeSpacing(st.sculptRadius);
-        const sampler = new StrokeSampler(cursor, strokeMetric(st.camera, hit.point),
-          st.brushStamp ? spacing : Math.min(spacing, 0.2));
+        const metric = strokeMetric(st.camera, hit.point);
+        const sampler = new StrokeSampler(cursor, metric,
+          st.brushStamp ? spacing : Math.min(spacing, st.arapCore ? 0.05 : 0.2));
         const local = st.crownObj.worldToLocal(hit.point.clone());
         sculptRef.current = {
+          metric, lastCursor:cursor.clone(),
           last: local, anchor, sampler, stamp: st.brushStamp, plane, pointerId: e.pointerId,
           topology: st.crownObj.geometry.index,
         };
@@ -701,7 +708,9 @@ export default function Viewport({
         obj.worldToLocal(next);
         const delta = next.clone().sub(stroke.last);
         if (delta.length() < 1e-7) return;
-        live.onSculpt(stroke.last.toArray(), delta.toArray(), stroke.anchor);
+        const gesture = cursor.clone().sub(stroke.lastCursor).multiply(stroke.metric);
+        stroke.lastCursor.copy(cursor);
+        live.onSculpt(stroke.last.toArray(), delta.toArray(), stroke.anchor, gesture.toArray());
         stroke.last.copy(next);
         brush.position.copy(next);
       };
@@ -1523,10 +1532,10 @@ export default function Viewport({
     const brush = live.brush;
     if (!brush) return;
     brush.scale.setScalar(Math.max(sculptRadius, 0.05));
-    brush.settings(deformBrush, sculptStrength, sculptHardness, sculptFalloff);
+    brush.settings(deformBrush, sculptStrength, sculptHardness, sculptFalloff, arapCore);
     if (!sculptMode || !crown || !showCrown) brush.visible = false;
     else live.refreshHover?.();
-  }, [sculptMode, sculptRadius, sculptStrength, sculptHardness, sculptFalloff, deformBrush, crown, showCrown]);
+  }, [sculptMode, sculptRadius, sculptStrength, sculptHardness, sculptFalloff, deformBrush, arapCore, crown, showCrown]);
 
   // 任务 9：选中目标牙叠加网格（数据修整对象；稍微偏移深度避免与原网格 z-fighting）
   useEffect(() => {

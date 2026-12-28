@@ -22,12 +22,16 @@ try {
   // Observe actual worker messages from the production app. Record no mesh data.
   await page.addInitScript(() => {
     const stats = window.caseStats = { design:0, review:0, upper:0, lower:0, fit:0, reused:0 }
+    window.sculptCommands = []
     const arch = new WeakMap()
     const send = Worker.prototype.postMessage
     Worker.prototype.postMessage = function(data,...rest) {
       if (data?.action === 'open') arch.set(this,data.sample)
       if (data?.action === 'build' && arch.get(this)) stats[arch.get(this)]++
       if (data?.method === 'design_crown') stats.design++
+      if (data?.method === 'crown_sculpt') window.sculptCommands.push([
+        data.args.arap?.kind ?? 'legacy', !!data.args.arap?.final,
+      ])
       if (data?.method === 'update_groove') stats.review++
       if (data?.crown && data.revision) {
         stats.fit++
@@ -66,7 +70,8 @@ try {
     return waitForParts(die === '一体代型' ? 2 : 3)
   }
 
-  // Exercise actual picking and the production Worker on a narrow tooth cusp.
+  // The fixture opens on its underside. Exercise the thin, steep rim where
+  // the original ARAP preview folded adjacent sliver faces on a short pull.
   // Returning to the same point after undo catches stale normals and picks.
   await page.goto(host.href)
   await button('已有牙冠编辑').click()
@@ -81,15 +86,15 @@ try {
   if (!await page.getByTestId('brush-add').isVisible()) await button('雕刻').click()
   await page.getByTestId('brush-add').waitFor()
   const before = await page.evaluate(()=>window.__aierState().editCrown.checksum)
-  const [tipX,tipY] = await page.evaluate(()=>window.__aierViewport.crownExtremeScreenPoint([0,0,-1]))
+  const [rimX,rimY] = await page.evaluate(()=>window.__aierViewport.crownExtremeScreenPoint([0,0,-1]))
   for (const kind of ['add','remove','smooth','flatten','drag']) {
     await page.getByTestId('brush-'+kind).click()
     await page.getByTestId('sculpt-hardness').focus()
     await page.keyboard.press('ArrowRight')
     await button('平滑阶跃').click()
-    await page.mouse.move(tipX,tipY)
+    await page.mouse.move(rimX,rimY)
     await page.mouse.down()
-    await page.mouse.move(tipX+6,tipY+3,{steps:5})
+    await page.mouse.move(rimX+6,rimY+3,{steps:5})
     await page.mouse.up()
     await page.waitForFunction(()=>{
       const state=window.__aierState()
@@ -103,6 +108,40 @@ try {
     await page.waitForFunction(sum=>window.__aierState().editCrown.checksum===sum,before)
   }
   console.log('PASS imported crown, all four brushes, drag, hardness, smoothstep and undo')
+
+  await button('变形').click()
+  await page.getByTestId('arap-translate').waitFor()
+  assert.equal(await button('保形 ARAP').getAttribute('aria-pressed'),'true')
+  for (const kind of ['translate','rotate','scale','occlusal','legacy']) {
+    await page.evaluate(()=>{window.sculptCommands.length=0})
+    if (kind==='legacy') await button('普通拖动').click()
+    else await page.getByTestId('arap-'+kind).click()
+    await page.mouse.move(rimX,rimY)
+    await page.mouse.down()
+    await page.mouse.move(rimX+4,rimY-3,{steps:5})
+    // ARAP previews before release. This motion is shorter than one legacy
+    // step on the fixture, so the legacy path flushes its tail on pointerup.
+    if (kind!=='legacy') {
+      await page.waitForFunction(sum=>window.__aierState().editCrown.checksum!==sum ||
+        document.querySelector('[data-testid=sculpt-status]'),before,{timeout:20000})
+      assert.notEqual(await page.evaluate(()=>window.__aierState().editCrown.checksum),before,kind)
+    }
+    await page.mouse.up()
+    await page.waitForFunction(legacy=>{
+      const state=window.__aierState()
+      return !state.sculptBusy && state.sculptSteps===1 && (legacy || window.sculptCommands.at(-1)?.[1])
+    },kind==='legacy',{timeout:20000})
+    const commands=await page.evaluate(()=>window.sculptCommands)
+    assert.deepEqual(commands[0],[kind,false])
+    assert.equal(commands.filter(([,final])=>final).length,kind==='legacy'?0:1)
+    const result=await page.evaluate(()=>window.__aierState())
+    assert.equal(result.sculptSteps,1,kind)
+    assert.notEqual(result.editCrown.checksum,before,kind)
+    assert.equal(await page.getByTestId('sculpt-status').count(),0,kind)
+    await button('撤销冠编辑').click()
+    await page.waitForFunction(sum=>window.__aierState().editCrown.checksum===sum,before)
+  }
+  console.log('PASS ARAP move, rotate, scale, occlusal, legacy drag and one-step undo')
 
   // An unrelated partial OBJ under 22 mm, with no tooth or registration.
   // Include a broken second jaw and a scanner screenshot to verify that an

@@ -29,7 +29,10 @@ import init, {
   type HeatmapResult,
 } from '../../generated/wasm/aier_core.js';
 
+import { encodeArap, type ArapCommand } from '../lib/arap';
+
 type BrushOptions = {
+  arap?: ArapCommand;
   hardness?: number;
   falloff?: 'gaussian' | 'smoothstep';
   pick?: [number, number, number, number];
@@ -43,7 +46,9 @@ function brushProfile(args: BrushOptions & {mode?:number}) {
   if (args.falloff !== undefined && args.falloff !== 'smoothstep' && args.falloff !== 'gaussian')
     throw Error('未知笔刷衰减');
   if (args.pick && args.pick.length !== 4) throw Error('笔刷命中坐标无效');
-  return new Float64Array([args.hardness ?? 0.5, args.falloff === 'smoothstep' ? 1 : 0, ...args.pick ?? []]);
+  if (args.arap && args.mode !== 0) throw Error('保形变形仅适用于局部拖动');
+  return new Float64Array([args.hardness ?? 0.5, args.falloff === 'smoothstep' ? 1 : 0,
+    ...(args.pick ?? []), ...(args.arap ? encodeArap(args.arap) : [])]);
 }
 
 /// `open_stl` 返回给主线程的数据（typed array 通过 transfer 零拷贝传递）。

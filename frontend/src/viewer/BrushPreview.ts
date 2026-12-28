@@ -18,12 +18,14 @@ export class BrushPreview extends Object3D {
     brushAxis: { value: new Vector3() },
     showBrush: { value: false },
     deformBrush: { value: false },
+    arapCore: { value: 0 },
     brushStrength: { value: 0.6 },
     brushHardness: { value: 0.5 },
     brushSmoothstep: { value: false },
   };
 
-  settings(deform: boolean, strength: number, hardness = 0.5, falloff: 'gaussian'|'smoothstep' = 'gaussian') {
+  settings(deform: boolean, strength: number, hardness = 0.5, falloff: 'gaussian'|'smoothstep' = 'gaussian', arapCore = 0) {
+    this.uniforms.arapCore.value = arapCore;
     this.uniforms.deformBrush.value = deform;
     this.uniforms.brushStrength.value = strength;
     this.uniforms.brushHardness.value = hardness;
@@ -80,6 +82,7 @@ export class BrushPreview extends Object3D {
         varying float surfaceD;
         varying float brushFacing;
         uniform bool deformBrush;
+        uniform float arapCore;
         uniform float brushStrength;
         uniform float brushHardness;
         uniform bool brushSmoothstep;
@@ -99,7 +102,13 @@ export class BrushPreview extends Object3D {
           float px = clamp(fwidth(d), 0.0001, 0.15);
           float outline = 1.0 - smoothstep(0.35, 1.25, abs(d - 1.0) / px);
           vec3 blue = vec3(0.09, 0.31, 0.99);
-          if (deformBrush) {
+          if (deformBrush && arapCore > 0.0) {
+            float inside = 1.0 - smoothstep(arapCore - px, arapCore + px, d);
+            vec3 tint = mix(blue, vec3(0.0, 0.84, 0.76), inside);
+            float fade = 1.0 - smoothstep(arapCore, 1.0, d);
+            gl_FragColor.rgb = mix(gl_FragColor.rgb, tint, brushFacing * (0.32 * fade + 0.24 * inside));
+            outline = max(outline, 1.0 - smoothstep(0.35, 1.25, abs(d-arapCore) / px));
+          } else if (deformBrush) {
             vec2 uvGrid = brushPoint.xy * 7.0;
             vec2 lines = abs(fract(uvGrid + 0.5) - 0.5) / max(fwidth(uvGrid), vec2(0.0001));
             float grid = 1.0 - smoothstep(0.10, 0.85, min(lines.x, lines.y));

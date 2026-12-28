@@ -1,5 +1,7 @@
 // Production Worker + release WASM, without browser drawing or postMessage scheduling.
 // Run separately on the old build with --legacy for its two available imported tools.
+// node tests/integration/benchmark-sculpt.mjs --arap [--smoke] [--defaults]
+// Timing pairs are [mean, nearest-rank P95] in ms. Smoke checks one stroke per case.
 import assert from 'node:assert/strict'
 import { call } from './worker-harness.mjs'
 
@@ -44,7 +46,56 @@ const stats = values => {
   const sorted = values.slice().sort((a,b)=>a-b)
   return [values.reduce((a,b)=>a+b)/values.length, sorted[Math.ceil(values.length*.95)-1]].map(v=>+v.toFixed(2))
 }
+async function benchmarkArap(mesh, smoke) {
+  // Use the outer equator to avoid polar oversampling and keep a fixed physical radius.
+  const p=mesh.positions
+  let k=0
+  for(let i=3;i<p.length;i+=3) if(p[i]>p[k]) k=i
+  const corner=mesh.indices.indexOf(k/3)
+  assert(corner>=0)
+  const pick=[Math.floor(corner/3),0,0,0]
+  pick[1+corner%3]=1
+  const defaults=process.argv.includes('--defaults')
+  const [radius,strength,core]=defaults?[1.6,.6,.32]:[.85,1,.36]
+  const base={hit:Array.from(p.subarray(k,k+3)),pick,mode:0,radius,strength}
+  const zero=[0,0,0], z=[0,0,1], runs=smoke?1:20
+  for(const [kind,delta,amount,axis] of [
+    ['translate',[.012,0,0],0,z],
+    ['rotate',zero,.016,[1,0,0]],
+    ['scale',zero,Math.log(1.012),z],
+    ['occlusal',zero,.012,z],
+  ]) {
+    const preview={...base,delta,arap:{kind,axis,core,amount,final:false}}
+    const release={...base,delta:zero,arap:{...preview.arap,amount:0,final:true}}
+    const stages=['first','reuse','final'].map(name=>({name,worker:[],wasm:[]}))
+    for(let i=smoke?0:-1;i<runs;i++) {
+      // Warm spatial indices separately. Every new stroke builds its own ARAP factor.
+      await call('warm_sculpt_index')
+      await call('crown_sculpt_begin')
+      let prev=p
+      try {
+        for(const stage of stages) {
+          const args=stage.name==='final'?release:preview
+          const start=performance.now()
+          const edit=await call('crown_sculpt',args)
+          const ms=performance.now()-start
+          assert(edit.closed && edit.canUndo && edit.undoSteps===1)
+          assert(edit.positions.some((n,j)=>n!==prev[j]),'inactive '+kind+' '+stage.name)
+          assert(Number.isFinite(edit.elapsedMs))
+          prev=edit.positions
+          if(i>=0) {stage.worker.push(ms);stage.wasm.push(edit.elapsedMs)}
+        }
+      } finally { await call('crown_sculpt_end') }
+      assert.deepEqual((await call('crown_undo')).positions,p)
+    }
+    const result={faces:mesh.triangleCount,tool:kind,radius,strength,core,runs}
+    for(const {name,worker,wasm} of stages) result[name]={worker:stats(worker),wasm:stats(wasm)}
+    console.log(JSON.stringify(result))
+  }
+}
 const legacy = process.argv.includes('--legacy')
+const arap = process.argv.includes('--arap')
+assert(!(arap && legacy),'--arap requires the current build')
 const names = ['drag','add','remove','smooth','flatten']
 const runs = 24
 for (const [cols,bands] of [[250,200],[400,250],[500,500]]) {
@@ -54,6 +105,10 @@ for (const [cols,bands] of [[250,200],[400,250],[500,500]]) {
   assert.equal(original.triangleCount,faces)
   assert(original.closed)
   console.log('open',faces,Math.round(performance.now()-start),'ms')
+  if(arap) {
+    await benchmarkArap(original,process.argv.includes('--smoke'))
+    continue
+  }
   for (const mode of legacy ? [0,3] : [0,3,1,2,4]) {
     const times=[], wasm=[]
     if (!legacy) {

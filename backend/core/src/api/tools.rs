@@ -974,16 +974,21 @@ impl CrownEditor {
         }
     }
 
-    pub(super) fn brush_moves(&mut self, stamp: super::brush::Stamp) -> Vec<(u32, DVec3, DVec3)> {
+    pub(super) fn brush_moves(
+        &mut self,
+        stamp: super::brush::Stamp,
+    ) -> Result<Vec<(u32, DVec3, DVec3)>, JsValue> {
         self.ensure_brush_surface();
         let surface = self.brush_surface.as_mut().unwrap();
-        let mut moved = surface.proposals(&self.mesh, stamp);
+        let mut moved = surface
+            .propose_edit(&self.mesh, stamp, self.stroke_active)
+            .map_err(|why| JsValue::from_str(&why))?;
         if let Some(g) = self.shell.as_ref().or(self.imported_guard.as_ref()) {
             // Proposals already exclude the lining and seams. Re-evaluate the
             // thickness with current normals only where the brush will move.
             Self::guard_wall(&mut moved, g, |i| surface.normal(&self.mesh, i));
         }
-        moved
+        Ok(moved)
     }
 
     fn constrain_shell(&self, moved: &mut Vec<(u32, DVec3, DVec3)>) {

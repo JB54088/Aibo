@@ -2315,7 +2315,7 @@ impl MarginTracerHandle {
             return Err(JsValue::from_str("请先生成内表面与牙冠，再进行雕刻"));
         }
         Self::ensure_sculpt_data(self.crown_cache.as_mut().unwrap());
-        if mode == 0 && delta.length() < 1e-9 {
+        if mode == 0 && !profile.is_arap() && delta.length() < 1e-9 {
             return Ok(());
         }
 
@@ -2343,7 +2343,11 @@ impl MarginTracerHandle {
                 strength,
                 mode,
             };
-            for (v, p, proposed) in sculpt.surface.proposals(&cache.built.mesh, stamp) {
+            let proposals = sculpt
+                .surface
+                .propose_edit(&cache.built.mesh, stamp, cache.stroke_active)
+                .map_err(|why| JsValue::from_str(&why))?;
+            for (v, p, proposed) in proposals {
                 let i = v as usize - offset;
                 let normal = sculpt.surface.normal(&cache.built.mesh, v);
                 if point_polyline_distance(p, margin) < SCULPT_LOCK_DISTANCE_MM {
@@ -2390,6 +2394,11 @@ impl MarginTracerHandle {
             moved
         };
         if moved.is_empty() {
+            // The preview may already have converged. Do not fabricate a
+            // second undo entry or report a lock on an idempotent release.
+            if profile.is_release(delta) && self.crown_cache.as_ref().unwrap().stroke_entry_open {
+                return Ok(());
+            }
             return Err(JsValue::from_str(
                 "此处受保护或没有可移动的顶点，请调整位置或半径",
             ));
@@ -2450,6 +2459,9 @@ impl MarginTracerHandle {
     /// 任务 6：开始一笔雕刻（一次拖动）——期间的多段形变合并为一条撤销记录。
     pub fn begin_sculpt_stroke(&mut self) {
         if let Some(cache) = self.crown_cache.as_mut() {
+            if let Some(data) = cache.sculpt.as_mut() {
+                data.surface.end_deformation();
+            }
             cache.stroke_active = true;
             cache.stroke_entry_open = false;
         }
@@ -2458,6 +2470,9 @@ impl MarginTracerHandle {
     /// 任务 6：结束当前这一笔雕刻。
     pub fn end_sculpt_stroke(&mut self) {
         if let Some(cache) = self.crown_cache.as_mut() {
+            if let Some(data) = cache.sculpt.as_mut() {
+                data.surface.end_deformation();
+            }
             cache.stroke_active = false;
             cache.stroke_entry_open = false;
         }
@@ -2482,6 +2497,7 @@ impl MarginTracerHandle {
         let bvh = &cache.inner_bvh;
         let inner_mesh = &cache.inner.mesh;
         let sculpt = cache.sculpt.as_mut().unwrap();
+        sculpt.surface.end_deformation();
         for (gi, _) in &entry {
             let local = *gi as usize - offset;
             if let Some(c) = bvh.closest_point(inner_mesh, cache.built.mesh.positions[*gi as usize])
@@ -2761,12 +2777,18 @@ impl CrownEditor {
 
     /// 开始一笔编辑（按下）——同一笔内的多次笔刷调用合并为一条撤销记录。
     pub fn begin_stroke(&mut self) {
+        if let Some(surface) = self.brush_surface.as_mut() {
+            surface.end_deformation();
+        }
         self.stroke_active = true;
         self.stroke_entry_open = false;
     }
 
     /// 结束当前这一笔（抬起）。
     pub fn end_stroke(&mut self) {
+        if let Some(surface) = self.brush_surface.as_mut() {
+            surface.end_deformation();
+        }
         self.stroke_active = false;
         self.stroke_entry_open = false;
     }
@@ -2860,7 +2882,7 @@ impl CrownEditor {
         if self.mesh.is_empty() {
             return Err(JsValue::from_str("牙冠网格为空，无法编辑"));
         }
-        if mode == 0 && delta.length() < 1e-9 {
+        if mode == 0 && !profile.is_arap() && delta.length() < 1e-9 {
             return Ok(self.edit_result(with_indices));
         }
         let mut moved = self.brush_moves(brush::Stamp {
@@ -2870,11 +2892,16 @@ impl CrownEditor {
             radius,
             strength,
             mode,
-        });
-        if self.shell.is_some() {
+        })?;
+        // A rigid handle must not be shortened vertex by vertex. apply_checked
+        // tests the same fold criteria and rejects the whole ARAP trial.
+        if self.shell.is_some() && !profile.is_arap() {
             tools::limit_deformation(&self.mesh, &mut moved);
         }
         if moved.is_empty() {
+            if profile.is_release(delta) && self.stroke_entry_open {
+                return Ok(self.edit_result(with_indices));
+            }
             if self.shell.is_some() || !with_indices {
                 return Err(JsValue::from_str("此处为受保护区域或没有有效位移"));
             }

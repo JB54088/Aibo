@@ -1,5 +1,9 @@
 //! Crown brushes share one local surface search. A ray hit (or a BVH
 //! closest point for XYZ-only clients) seeds a bounded edge walk.
+mod arap;
+mod deformation;
+mod factor;
+
 use super::{Bvh, DVec3, SCULPT_LOCK_DISTANCE_MM, TriMesh, point_polyline_distance};
 use dentcraft_mesh::VertexAdjacency;
 use std::cmp::Reverse;
@@ -13,6 +17,7 @@ pub(super) fn merge_undo(stroke: &mut Vec<(u32, DVec3)>, dab: Vec<(u32, DVec3)>)
 
 #[derive(Clone, Copy)]
 pub(super) struct Profile {
+    deform: Option<deformation::Command>,
     hardness: f64,
     smoothstep: bool,
     // Preserve the actual ray hit across asynchronous dabs. The closest
@@ -23,6 +28,7 @@ pub(super) struct Profile {
 impl Default for Profile {
     fn default() -> Self {
         Self {
+            deform: None,
             hardness: 0.5,
             smoothstep: false,
             pick: None,
@@ -31,7 +37,17 @@ impl Default for Profile {
 }
 
 impl Profile {
+    pub fn is_arap(self) -> bool {
+        self.deform.is_some()
+    }
+
     pub fn parse(args: &[f64]) -> Result<Self, &'static str> {
+        let (args, deform) = if matches!(args.len(), 9 | 13) {
+            let (base, extra) = args.split_at(args.len() - 7);
+            (base, Some(deformation::Command::read(extra)?))
+        } else {
+            (args, None)
+        };
         if args.is_empty() {
             return Ok(Self::default());
         }
@@ -56,6 +72,7 @@ impl Profile {
             None
         };
         Ok(Self {
+            deform,
             hardness: args[0],
             smoothstep: args[1] == 1.,
             pick,
@@ -144,6 +161,12 @@ impl Walk {
     }
 }
 
+fn facing(normals: &[f32], i: usize, axis: DVec3) -> f64 {
+    glam::Vec3::from_slice(&normals[3 * i..])
+        .as_dvec3()
+        .dot(axis)
+}
+
 fn smooth(t: f64) -> f64 {
     let t = t.clamp(0., 1.);
     t * t * (3. - 2. * t)
@@ -155,6 +178,7 @@ fn falloff(t: f64) -> f64 {
 }
 
 pub(super) struct Surface {
+    deformation: Option<deformation::Stroke>,
     bvh: Bvh,
     adjacency: VertexAdjacency,
     walk: Walk,
@@ -198,6 +222,7 @@ impl Surface {
             }
         }
         Self {
+            deformation: None,
             bvh: Bvh::build(mesh),
             adjacency,
             walk,
@@ -306,6 +331,9 @@ impl Surface {
             }
         }
         self.update_buffers(mesh, &faces);
+        if let Some(session) = self.deformation.as_mut() {
+            session.accept();
+        }
         Ok(())
     }
 
@@ -318,41 +346,38 @@ impl Surface {
             .normalize_or_zero()
     }
 
-    pub fn proposals(&mut self, mesh: &TriMesh, stamp: Stamp) -> Vec<(u32, DVec3, DVec3)> {
+    fn select(&mut self, mesh: &TriMesh, stamp: &Stamp) -> Option<(DVec3, DVec3)> {
         let (face, center) = if let Some((face, w)) = stamp.profile.pick {
             if face as usize >= mesh.triangles.len() {
-                return Vec::new();
+                return None;
             }
             let [a, b, c] = mesh.triangle(face as usize);
             (face, a * w.x + b * w.y + c * w.z)
         } else {
-            let Some(hit) = self.bvh.closest_point(mesh, stamp.hit) else {
-                return Vec::new();
-            };
+            let hit = self.bvh.closest_point(mesh, stamp.hit)?;
             if hit.distance >= stamp.radius {
-                return Vec::new();
+                return None;
             }
             (hit.triangle, hit.point)
         };
         let triangle = mesh.triangles[face as usize];
         if triangle.iter().any(|&v| (v as usize) < self.offset) {
-            return Vec::new();
+            return None;
         }
         let axis = mesh.triangle_cross(face as usize).normalize_or_zero();
         let seeds = triangle.map(|v| (v as usize, mesh.positions[v as usize].distance(center)));
-        let angle = |i: usize| {
-            let n = DVec3::from_slice(&[
-                self.normals[3 * i] as f64,
-                self.normals[3 * i + 1] as f64,
-                self.normals[3 * i + 2] as f64,
-            ]);
-            n.dot(axis)
-        };
-        // A back-facing vertex must not be a bridge to another surface.
         self.walk
             .run(mesh, &self.adjacency, seeds, stamp.radius, |i| {
-                self.mask[i] > 0. && angle(i) > 0.
+                self.mask[i] > 0. && facing(&self.normals, i, axis) > 0.
             });
+        Some((center, axis))
+    }
+
+    pub fn proposals(&mut self, mesh: &TriMesh, stamp: Stamp) -> Vec<(u32, DVec3, DVec3)> {
+        let Some((center, axis)) = self.select(mesh, &stamp) else {
+            return Vec::new();
+        };
+        let angle = |i: usize| facing(&self.normals, i, axis);
         let mut active = Vec::new();
         for &i in &self.walk.reached {
             let mut weight = stamp.strength

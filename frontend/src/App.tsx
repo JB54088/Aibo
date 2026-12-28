@@ -39,6 +39,7 @@ import { Icon } from './components/Icon';
 import { occlusionMap } from './lib/occlusion';
 import {liveOverlay, type LiveRequest, type LiveOverlay} from './lib/liveContacts';
 import { displayMap, Profile, type SectionPlane } from './components/Inspection';
+import { deformationAxis, gestureAmount, operations, type ArapCommand, type ArapKind } from './lib/arap';
 import { Layer, Views, ToolPanel, MarginHelp, Stepper, BrushControls, BrushIcon, type Detector, type Tool } from './components/Workbench';
 import { defaults, type Plan, exportPlan, calculationKey, crownGeometryKey, modelReview } from './lib/prescription';
 import {initialGuidance} from './lib/jawMotion';
@@ -222,6 +223,7 @@ type SculptQueueItem =
       kind: 'stroke';
       mode: number;
       pick?: BrushPick;
+      arap?: ArapCommand;
       hardness: number;
       falloff: 'gaussian' | 'smoothstep';
       hit: [number, number, number];
@@ -302,6 +304,10 @@ export default function App() {
   const [prepSegments,setPrepSegments] = useState<Float32Array|null>(null);
   const [inspectionRevision,recheck] = useState(0);
   const [localDeform,setLocalDeform] = useState(true);
+  const [preserve, setPreserve] = useState(true);
+  const [arapKind, setArapKind] = useState<ArapKind>('translate');
+  const [coreRatio, setCoreRatio] = useState(.32);
+  const [basis, setBasis] = useState<Parameters<typeof deformationAxis>[0]>('auto');
   const [channelHeight,setChannelHeight] = useState(10);
   const [sinkLocal,setSinkLocal] = useState(false);
   const [sinkCenter,setSinkCenter] = useState(50);
@@ -398,6 +404,7 @@ export default function App() {
     brushKinds.map(() => ({radius: 1.6, strength: 0.6, hardness: 0.5,
       falloff: 'gaussian' as 'gaussian' | 'smoothstep'})));
   const brushIndex = importMode === 'crown' ? brushKinds.indexOf(brushKind) : crownBrush;
+  const activeArap = tool === 'deform' && localDeform && brushIndex === 0 && preserve;
   const {radius: sculptRadius, strength: sculptStrength, hardness, falloff} = brushSettings[brushIndex];
   const updateBrush = (change: Partial<typeof brushSettings[number]>) =>
     setBrushSettings(all => all.map((b, i) => i === brushIndex ? {...b, ...change} : b));
@@ -493,6 +500,10 @@ export default function App() {
   const paramsRef = useRef(params);
   paramsRef.current = params;
   const strokeProfile = useRef({mode:brushIndex, ...brushSettings[brushIndex]});
+  type StrokeSample = Extract<SculptQueueItem, {kind:'stroke'}>;
+  const arapStart = useRef<ArapCommand | null>(null);
+  const lastArap = useRef<StrokeSample | null>(null);
+  const canRefine = useRef(false);
   const sculptQueueRef = useRef<SculptQueueItem[]>([]);
   const sculptRunningRef = useRef(false);
   const sculptEpochRef = useRef(0);
@@ -2739,6 +2750,7 @@ export default function App() {
         const item = sculptQueueRef.current.shift()!;
         const crownMode = importModeRef.current === 'crown';
         if (item.kind === 'begin') {
+          canRefine.current = false;
           strokeDirtyRef.current = false;
           try {
             await client.call<boolean>(crownMode ? 'crown_sculpt_begin' : 'sculpt_begin_stroke');
@@ -2759,6 +2771,10 @@ export default function App() {
           }
           continue;
         }
+        // A release-only solve is valid only after a successful preview.
+        // Never overwrite the error of a rejected motion with a no-op.
+        if (item.arap?.final && !item.arap.amount && !item.delta.some(Boolean) && !canRefine.current) continue;
+        canRefine.current = false;
         const request=liveRequestRef.current;
         const {kind: _kind, ...sample} = item;
         if (!crownMode && crownOverride) {
@@ -2770,6 +2786,7 @@ export default function App() {
             if (epoch !== sculptEpochRef.current) return;
             setLive(prev=>liveOverlay(request,res.positions,res.live,prev));
             applyCrownOverride(res, crownOverride.indices, true);
+            canRefine.current = !!item.arap;
             setSculptStatus(null);
           } catch (err) {
             if (epoch !== sculptEpochRef.current) return;
@@ -2786,6 +2803,7 @@ export default function App() {
             if (epoch !== sculptEpochRef.current) return;
             setLive(prev=>liveOverlay(request,res.positions,res.live,prev));
             applyEditResult(res);
+            canRefine.current = !!item.arap;
             setSculptStatus(null);
           } catch (err) {
             if (epoch !== sculptEpochRef.current) return;
@@ -2801,6 +2819,7 @@ export default function App() {
           if (epoch !== sculptEpochRef.current) return;
           setLive(prev=>liveOverlay(request,res.crownPositions,res.live,prev));
           strokeDirtyRef.current = true;
+          canRefine.current = !!item.arap;
           setSculptStatus(null);
           setDesign((prev) =>
             prev
@@ -2833,17 +2852,55 @@ export default function App() {
   const handleSculptStart = () => {
     setStrokeActive(true);
     strokeProfile.current = {mode:brushIndex, ...brushSettings[brushIndex]};
+    lastArap.current = null;
+    arapStart.current = activeArap ? {
+      kind: arapKind, core: coreRatio, amount: 0,
+      axis: deformationAxis(basis, isUpperFdi(tooth), importMode === 'crown' ? undefined : design?.placement.occlusal),
+    } : null;
     sculptQueueRef.current.push({ kind: 'begin' });
     void drainSculptQueue();
   };
 
-  const handleSculpt = (hit: [number, number, number], delta: [number, number, number], pick?:BrushPick) => {
-    sculptQueueRef.current.push({kind:'stroke', ...strokeProfile.current, hit, delta, pick});
+  const handleSculpt = (hit: StrokeSample['hit'], delta: StrokeSample['delta'], pick?:BrushPick,
+    gesture: [number,number] = [0,0]) => {
+    const item: StrokeSample = {kind:'stroke', ...strokeProfile.current, hit, delta, pick};
+    const command = arapStart.current;
+    if (command) {
+      const amount = gestureAmount(command.kind, gesture);
+      if (command.kind !== 'translate') {
+        if (Math.abs(amount) < 1e-9) return;
+        item.delta = [0,0,0];
+      }
+      item.arap = {...command, amount};
+      // Merge consecutive pending previews. A single worker owns the rest
+      // shape and solves for the accumulated pose, independent of RAF rate.
+      const pending = sculptQueueRef.current.at(-1);
+      if (pending?.kind === 'stroke' && pending.arap) {
+        const d = pending.delta;
+        const v = item.delta;
+        const sum: StrokeSample['delta'] = [d[0]+v[0], d[1]+v[1], d[2]+v[2]];
+        const scalar = pending.arap.amount + amount;
+        if (Math.hypot(...sum) <= .24 && Math.abs(scalar) <= (command.kind==='occlusal' ? .24 : .10)) {
+          pending.delta = sum;
+          pending.arap.amount = scalar;
+          return;
+        }
+      }
+      lastArap.current = item;
+    }
+    sculptQueueRef.current.push(item);
     void drainSculptQueue();
   };
 
   const handleSculptEnd = () => {
     setStrokeActive(false);
+    const last = lastArap.current;
+    if (last?.arap) {
+      if (sculptQueueRef.current.at(-1) === last) last.arap.final = true;
+      else sculptQueueRef.current.push({...last, delta:[0,0,0], arap:{...last.arap,amount:0,final:true}});
+    }
+    arapStart.current = null;
+    lastArap.current = null;
     sculptQueueRef.current.push({ kind: 'end' });
     void drainSculptQueue();
   };
@@ -3997,6 +4054,7 @@ export default function App() {
               sculptHardness={hardness}
               sculptFalloff={falloff}
               deformBrush={brushIndex === 0}
+              arapCore={activeArap ? coreRatio : 0}
               sculptStrength={sculptStrength}
               axisVector={tool === 'axis' ? axis : null}
               survey={(tool === 'axis' || tool === 'margin') && !inOverview && !projectingMargin && alpha.focus > 0
@@ -5061,9 +5119,39 @@ export default function App() {
                             onClick={()=>{setLocalDeform(false);setSculptMode(false)}}>整体变形</button>
                         </div>}
                         {tool === 'deform' && localDeform ? <>
-                          {sliders}
-                          <p className="hint">拖动牙冠局部变形，按住 Alt 翻转。</p>
-                          {sculptStatus && <p className="warn-box">{sculptStatus}</p>}
+                          <div className="switch-row arap-row" role="group" aria-label="局部变形算法">
+                            <button disabled={locked} aria-pressed={preserve} onClick={()=>setPreserve(true)}>保形 ARAP</button>
+                            <button disabled={locked} aria-pressed={!preserve} onClick={()=>setPreserve(false)}>普通拖动</button>
+                          </div>
+                          {activeArap ? <>
+                            <div className="switch-row arap-row" role="group" aria-label="局部变形方式">
+                              {operations.map((kind,i)=><button key={kind} data-testid={'arap-'+kind}
+                                aria-pressed={arapKind===kind} disabled={locked} onClick={()=>setArapKind(kind)}>
+                                {['平移','旋转','缩放','沿咬合向'][i]}</button>)}
+                            </div>
+                            <BrushControls radius={sculptRadius} strength={sculptStrength} setRadius={setSculptRadius} setStrength={setSculptStrength}/>
+                            <label className="brush-field">移动区<input type="range" min="10" max="65" step="1"
+                              aria-label="移动区占半径比例" value={Math.round(coreRatio*100)} disabled={locked}
+                              onChange={e=>setCoreRatio(+e.target.value/100)}/>
+                              <output>{(coreRatio*sculptRadius).toFixed(2)} mm</output></label>
+                            {(arapKind==='rotate' || arapKind==='occlusal') && <>
+                              <div className="switch-row arap-row" role="group" aria-label="变形轴">
+                                轴向{(['auto','x','y','z'] as const).map(k=><button key={k} disabled={locked}
+                                  aria-pressed={basis===k} onClick={()=>setBasis(k)}>{k==='auto'?'自动':k.toUpperCase()}</button>)}
+                              </div>
+                              {basis==='auto' && <p className="hint">{direct
+                                ? '按牙位估算为 '+(isUpperFdi(tooth)?'−Z':'+Z')+'，请核对导入方向。'
+                                : '使用当前牙冠的咬合轴。'}</p>}
+                            </>}
+                            <p className="hint">{{
+                              translate:'拖动牙尖或牙嵴，沿屏幕平面移动。',
+                              rotate:'左右拖动，绕选定轴旋转。',
+                              scale:'上拖放大，下拖缩小。',
+                              occlusal:'上下拖动，沿选定轴升降咬合面。'
+                            }[arapKind]}青色为移动区，蓝色为过渡区，圈外固定。</p>
+                            {direct && !editCrown?.outerOffset && <p className="hint">未识别内冠分区，请避开内壁和颈缘，编辑后复核壁厚。</p>}
+                          </> : <>{sliders}<p className="hint">拖动牙冠局部变形，按住 Alt 翻转。</p></>}
+                          {sculptStatus && <p className="warn-box" data-testid="sculpt-status">{sculptStatus}</p>}
                         </> : tool === 'deform' ? (
                           <>
                             <div className="mode-row" role="group" aria-label="变形类型">

@@ -134,6 +134,8 @@
 .brush-field output { font-size:11px; color:#5b708f; text-align:right; min-width:40px }
 .switch-row,.step-field { min-height:37px }
 .switch-row span { margin-right:auto }
+.arap-row button { flex:1 0 auto; padding:5px 4px; white-space:nowrap }
+.arap-row button[aria-pressed=true] { background:#edf3ff; font-weight:600 }
 .step-field>div { display:flex; align-items:center; gap:2px; border:1px solid #d7dfee; background:white; border-radius:5px; overflow:hidden; max-width:59% }
 .step-field button { width:26px; height:27px; color:#4e617e; background:#f6f8fb; font-size:16px; flex-shrink:0 }
 .step-field small { color:#74849e; font-size:10px; margin-right:4px }
