@@ -1,11 +1,13 @@
-import { useEffect, useRef, useState } from 'react'
+import { useEffect, useMemo, useRef, useState } from 'react'
 import { createPortal } from 'react-dom'
 import { defaults, type Arch, type Options, type Finish, type XY } from '../types'
-import type { Builder } from '../hooks/useBuilder'
+import { useBuilder, type Builder } from '../hooks/useBuilder'
+import type { Plan } from '../../../lib/prescription'
+import type { Assignment } from '../scanAssignment'
 import type { CaseModels } from '../hooks/useCaseModels'
 import { volumeText } from '../format'
 import type { FitState } from '../geometry/crownFit'
-import { names } from '../casePlan'
+import { names, printOptions } from '../casePlan'
 import Preview from './Preview'
 import ProfileMap from './ProfileMap'
 import { SeatingInspection } from './SeatingInspection'
@@ -23,7 +25,7 @@ function Slider({ label, value, min, max, step = 0.1, unit = 'mm', change }: {
   </label>
 }
 
-function Jaw({ job, visible, fit }: { job: Builder; visible: boolean; fit?: FitState }) {
+function Jaw({ job, visible, fit, raw }: { job: Builder; visible: boolean; fit?: FitState; raw?: boolean }) {
   const { arch, source, settings: s, output, setSettings, valid, busy, error, download, name } = job
   const [active, select] = useState(0)
   const [boundary, showBoundary] = useState(true)
@@ -143,8 +145,8 @@ function Jaw({ job, visible, fit }: { job: Builder; visible: boolean; fit?: FitS
             <p>选中模型上的蓝点，再调节局部偏移。正值向牙列方向裁剪。</p>
           </>}
           {info && s.automatic && !info.closed && <p>侧壁碰撞时可局部加裁最多 1.32 mm。外缘缺口或常规裁剪失败时尝试分层裁剪。</p>}
-          {info?.peripheralOpening && <p>外缘有缺口，将沿牙龈裁去缺口，不填补牙面。</p>}
-          {report?.bandDepth && report.retained != null && <p><strong>已分层裁剪，参考面下 {report.bandDepth} mm，
+          {info?.peripheralOpening && <p>外缘有 {info.peripheralCount ?? 1} 处缺口，将沿牙龈裁去缺口，不填补牙面。</p>}
+          {report?.bandDepth && report.retained != null && <p><strong>已分层裁剪，参考面下 {report.bandDepth.toFixed(2)} mm，
             保留约 {(report.retained*100).toFixed(1)}% 扫描面积。请对照口扫复核牙列和牙龈。</strong></p>}
         </section>
         <section>
@@ -160,7 +162,9 @@ function Jaw({ job, visible, fit }: { job: Builder; visible: boolean; fit?: FitS
         </section>
         <section>
           <h3>打印结构 · {f.mode === 'hollow' ? '空心' : f.mode === 'honeycomb' ? '贯穿蜂窝' : '实心'}</h3>
-          <p>范围、结构和壁厚统一在设计需求中设置。这里的调整会同步到病例。</p>
+          <p>{raw ? '使用本次导入的原始口扫。此窗口的调整仅用于本次牙模导出。' : '范围、结构和壁厚统一在设计需求中设置。这里的调整会同步到病例。'}</p>
+          {raw && error && (f.mode === 'hollow' || f.mode === 'honeycomb') &&
+            <button type="button" className="mb-suggest" onClick={()=>finish({mode:'solid'})}>改用实心重新计算</button>}
           {(f.mode === 'hollow' || f.mode === 'honeycomb') && <p>壁厚 {f.wall.toFixed(2)} mm</p>}
           {f.mode === 'hollow' && <>
             <Slider label="排液孔径" min={1.5} max={6} value={f.diameter} change={diameter => finish({ diameter })} />
@@ -251,8 +255,34 @@ function Jaw({ job, visible, fit }: { job: Builder; visible: boolean; fit?: FitS
   </section>
 }
 
+// A raw print needs no FDI identification, jaw-to-jaw transform or margin.
+// Each worker only sees its own user-assigned original scan.
+function useRawJaw(arch:Arch, files:File[], map:Assignment, plan:Plan) {
+  const file=files[map[arch]]
+  const job=useMemo(()=>file ? { file, tooth:0, sample:false,
+    initial:printOptions({...plan,range:'全颌',die:'一体代型'},false,undefined,[]) } : undefined,
+    [file,plan])
+  return useBuilder(arch,files,job)
+}
+
+export function ScanPrint({files,map,plan,close}: {
+  files:File[]; map:Assignment; plan:Plan; close:()=>void
+}) {
+  const upper=useRawJaw('upper',files,map,plan)
+  const lower=useRawJaw('lower',files,map,plan)
+  const parts=[upper,lower].filter(job=>map[job.arch]>=0).map(job=>({arch:job.arch,job}))
+  return <PrintDialog parts={parts} initial={parts[0].arch} close={close} title="完整口扫 · 一体牙模" raw />
+}
+
 export default function ModelBuilder({ models, initial, close }: {
   models: CaseModels; initial: Arch; close: () => void
+}) {
+  return <PrintDialog parts={models.parts} initial={initial} close={close} fit={models.fit}
+    fitArch={models.arch} title={models.plan.range+' · '+models.plan.model+(models.archOnly ? ' · 仅一体牙模' : '')} />
+}
+
+function PrintDialog({parts,initial,close,fit,fitArch,title,raw}: {
+  parts:{arch:Arch;job:Builder}[]; initial:Arch; close:()=>void; fit?:FitState; fitArch?:Arch; title:string; raw?:boolean
 }) {
   const dialog = useRef<HTMLDialogElement>(null)
   const [arch, setArch] = useState(initial)
@@ -265,12 +295,12 @@ export default function ModelBuilder({ models, initial, close }: {
     onDragOver={e => { e.stopPropagation(); e.preventDefault() }}
     onDrop={e => { e.stopPropagation(); e.preventDefault() }}>
     <header>
-      <div><b>艾珀</b> 调整配套牙模 <small>{models.plan.range} · {models.plan.model}{models.archOnly && ' · 仅一体牙模'}</small></div>
-      <div className="mb-tabs">{models.parts.map(({arch: k}) =>
+      <div><b>艾珀</b> 调整配套牙模 <small>{title}</small></div>
+      <div className="mb-tabs">{parts.map(({arch: k}) =>
         <button key={k} aria-pressed={arch === k} onClick={() => setArch(k)}>{names[k]}</button>)}</div>
-      <button onClick={close}>返回联合设计　×</button>
+      <button onClick={close}>{raw ? '返回设计需求' : '返回联合设计'}　×</button>
     </header>
-    {models.parts.map(({job, arch: k}) => <Jaw key={k} job={job} visible={arch === k}
-      fit={k === models.arch ? models.fit : undefined} />)}
+    {parts.map(({job, arch: k}) => <Jaw key={k} job={job} visible={arch === k} raw={raw}
+      fit={k === fitArch ? fit : undefined} />)}
   </dialog>, document.body)
 }

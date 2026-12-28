@@ -22,6 +22,33 @@
   color: #395994;
   border-color: #d7e3ff;
 }
+.scan-print {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 10px 16px;
+  align-items: center;
+  padding: 12px 14px;
+  margin-bottom: 14px;
+  background: #f2f6ff;
+  border: 1px solid #d7e3ff;
+  border-radius: 10px;
+}
+.scan-print > div { flex: 1 1 290px }
+.scan-print strong { color: #3557ba; font-size: 15px }
+.scan-print small { display: block; font-size: 13px; line-height: 1.6; color: #465e81 }
+.scan-print > small { flex: 1 0 100%; color: #885118 }
+.scan-print label { display: flex; align-items: center; gap: 6px; font-size:14px }
+.scan-print select {
+  width: clamp(134px, 14vw, 260px);
+  padding: 7px 8px;
+  color: inherit;
+  border: 1px solid #c9d6ef;
+  border-radius: 6px;
+  background: white;
+  text-overflow: ellipsis;
+}
+.scan-print button { padding: 9px 18px; border-radius: 7px; color: white; background: #335cf4 }
+.scan-print button:disabled { opacity: .55; cursor: default }
 .design-grid {
   display: grid;
   grid-template-columns: clamp(190px, 19vw, 268px) minmax(318px, 0.85fr) minmax(330px, 1.15fr);

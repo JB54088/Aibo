@@ -95,6 +95,45 @@ fn peripheral_opening_is_trimmed_without_filling_or_moving_the_plateau() {
 }
 
 #[test]
+fn disjoint_peripheral_defects_and_a_small_hole_are_checked_separately() {
+    let mut m = arch_with_opening(78);
+    m.triangles.retain(|t| {
+        let b = *t.iter().max().unwrap();
+        !((2..4).contains(&(b % 81)) && (28..36).contains(&(b / 81)))
+    });
+    m.triangles.remove(81 * 30);
+    let mut builder = load(&m).unwrap();
+    let info: serde_json::Value = serde_json::from_str(&builder.details()).unwrap();
+    assert_eq!(info["peripheralCount"], 2);
+    let report: serde_json::Value =
+        serde_json::from_str(&builder.build(&Settings::default()).unwrap()).unwrap();
+    assert!(report["patched"].as_u64().unwrap() > 0);
+    assert!(builder.mesh().unwrap().is_closed());
+    // A third defect on the occlusal plateau must not be hidden by the two
+    // valid peripheral openings.
+    m.triangles.retain(|t| {
+        let b = *t.iter().max().unwrap();
+        !((38..42).contains(&(b % 81)) && (18..26).contains(&(b / 81)))
+    });
+    assert!(load(&m).is_err());
+}
+
+#[test]
+fn deeper_scan_retries_a_plane_that_preserves_more_surface() {
+    let mut m = arch_with_opening(78);
+    for p in &mut m.positions {
+        p.z *= 2.;
+    }
+    let mut builder = load(&m).unwrap();
+    let report: serde_json::Value =
+        serde_json::from_str(&builder.build(&Settings::default()).unwrap()).unwrap();
+    let depth = report["bandDepth"].as_f64().unwrap();
+    assert!(depth > 8.5 && depth < 18.6, "{report}");
+    assert!(report["retained"].as_f64().unwrap() >= 0.55);
+    assert!(builder.mesh().unwrap().is_closed());
+}
+
+#[test]
 fn opening_in_occlusal_surface_cannot_be_automatically_cut_or_capped() {
     let m = arch_with_opening(40);
     let error = load(&m).err().unwrap();

@@ -135,7 +135,7 @@ pub struct ModelBuilder {
     frame_to_scan: DMat4,
     field: trim::Field,
     has_opening: bool,
-    can_band: bool,
+    band_limit: Option<f64>,
     result: Option<TriMesh>,
     info: String,
     contour: Vec<DVec3>,
@@ -168,7 +168,7 @@ impl ModelBuilder {
         let scan::Rim {
             outer: rim,
             patched,
-            opening,
+            openings,
         } = scan::rim(&mut m, true)?;
         let repair = scan::fix_folds(&mut m)?;
         if rim.is_empty() && m.signed_volume() < 0. {
@@ -180,10 +180,13 @@ impl ModelBuilder {
             *p = q * (*p - center)
         }
         let field = trim::Field::new(&m, &rim);
-        let can_band =
-            votes >= 8 && !rim.is_empty() && m.bounds().unwrap().size().z > trim::BAND_DEPTH;
-        let has_opening = !opening.is_empty();
-        if has_opening && !(can_band && field.peripheral(&opening)) {
+        let band_limit = if votes >= 8 && !rim.is_empty() {
+            field.band_limit(&openings)
+        } else {
+            None
+        };
+        let has_opening = !openings.is_empty();
+        if has_opening && band_limit.is_none() {
             return Err("口扫缺口靠近牙列或远离外缘，无法安全补洞，请补扫缺失区域".into());
         }
         let contour = rim.iter().map(|&i| m.positions[i as usize]).collect();
@@ -195,7 +198,8 @@ impl ModelBuilder {
         let scan_faces = m.triangles.len();
         let info = json!({
             "removed":removed, "patched":patched, "repaired":repair,
-            "votes":votes, "closed":rim.is_empty(), "original":original,"peripheralOpening":has_opening
+            "votes":votes, "closed":rim.is_empty(), "original":original,"peripheralOpening":has_opening,
+            "peripheralCount":openings.len()
         })
         .to_string();
         Ok(Self {
@@ -204,7 +208,7 @@ impl ModelBuilder {
             frame_to_scan: DMat4::from_rotation_translation(q.inverse(), center),
             field,
             has_opening,
-            can_band,
+            band_limit,
             result: None,
             info,
             contour,
@@ -220,17 +224,36 @@ impl ModelBuilder {
             if !cfg.automatic {
                 return Err("外缘有未封闭缺口，请启用自动裁剪或重新补扫".into());
             }
-            return self.try_build(cfg, true);
+            return self.build_band(cfg);
         }
-        match self.try_build(cfg, false) {
-            Err(reason) if cfg.automatic && self.can_band => self
-                .try_build(cfg, true)
+        match self.try_build(cfg, None) {
+            Err(reason) if cfg.automatic && self.band_limit.is_some() => self
+                .build_band(cfg)
                 .map_err(|other| format!("{reason}。牙龈分层裁剪也未通过检查（{other}）")),
             result => result,
         }
     }
 
-    fn try_build(&mut self, cfg: &Settings, band: bool) -> Result<String, String> {
+    fn build_band(&mut self, cfg: &Settings) -> Result<String, String> {
+        let limit = self.band_limit.ok_or("无法确定安全的分层裁剪范围")?;
+        // Keep the normal result stable. A deep scan can lose too much
+        // area at the first plane. Retry with more gingiva retained, always
+        // from the original mesh and with the same full manufacturing audit.
+        let mut result = self.try_build(cfg, Some(trim::BAND_DEPTH));
+        if result.is_err() && limit - trim::BAND_DEPTH >= 0.2 {
+            for fraction in [0.5, 1.0] {
+                let depth = trim::BAND_DEPTH + fraction * (limit - trim::BAND_DEPTH);
+                result = self.try_build(cfg, Some(depth));
+                if result.is_ok() {
+                    break;
+                }
+            }
+        }
+        result
+    }
+
+    fn try_build(&mut self, cfg: &Settings, band_depth: Option<f64>) -> Result<String, String> {
+        let band = band_depth.is_some();
         let [x, y, z] = cfg.tilt.map(f64::to_radians);
         let q = DQuat::from_euler(
             EulerRot::ZYX,
@@ -245,7 +268,7 @@ impl ModelBuilder {
         let mut relief = vec![0.; rotated.positions.len()];
         for pass in 0..=6 {
             let mut m = rotated.clone();
-            self.field.cut(&mut m, cfg, &relief, band)?;
+            self.field.cut(&mut m, cfg, &relief, band_depth)?;
             let scan::Rim {
                 outer: mut rim,
                 patched,
@@ -377,7 +400,7 @@ impl ModelBuilder {
                 "size":m.bounds().unwrap().size().to_array(), "volume":m.signed_volume(),
                 "faces":m.triangles.len(), "scanFaces":self.scan_faces, "patched":patched,
                 "boundary":rim.len(), "adjustment":adjustment,
-                "bandDepth":band.then_some(trim::BAND_DEPTH), "retained":retained
+                "bandDepth":band_depth, "retained":retained
             });
             self.result = Some(m);
             return Ok(report.to_string());

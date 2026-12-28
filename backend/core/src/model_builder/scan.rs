@@ -110,7 +110,7 @@ pub(super) struct Rim {
     pub patched: usize,
     // A large opening is never patched. At import only, defer a peripheral
     // loop to the guarded cut, which must remove it completely.
-    pub opening: Vec<u32>,
+    pub openings: Vec<Vec<u32>>,
 }
 
 pub(super) fn rim(m: &mut TriMesh, importing: bool) -> Result<Rim, String> {
@@ -121,7 +121,7 @@ pub(super) fn rim(m: &mut TriMesh, importing: bool) -> Result<Rim, String> {
         return Ok(Rim {
             outer: main,
             patched: 0,
-            opening: vec![],
+            openings: vec![],
         });
     }
     // A clip tangent to a folded rim may detach a tiny patch. Never cap
@@ -137,21 +137,25 @@ pub(super) fn rim(m: &mut TriMesh, importing: bool) -> Result<Rim, String> {
         return rim(m, importing);
     }
     let max = loops.last().unwrap().len();
-    if max >= main.len()
-        || max > 96
-        || loops.iter().any(|l| {
-            let p = m.positions[l[0] as usize];
-            l.iter().any(|&v| p.distance(m.positions[v as usize]) > 2.)
-        })
-    {
-        if importing && loops.len() == 1 && max * 4 < main.len() {
-            let opening = loops.pop().unwrap();
+    let large = |l: &Vec<u32>| {
+        let p = m.positions[l[0] as usize];
+        l.len() > 96 || l.iter().any(|&v| p.distance(m.positions[v as usize]) > 2.)
+    };
+    if max >= main.len() || loops.iter().any(large) {
+        if importing && max * 4 < main.len() {
             let mut ids = HashSet::new();
-            if main.iter().chain(&opening).all(|i| ids.insert(*i)) {
+            if main
+                .iter()
+                .chain(loops.iter().flatten())
+                .all(|i| ids.insert(*i))
+            {
+                // Every large loop must independently meet the peripheral
+                // tests. Small holes are rechecked on the actual cut mesh.
+                loops.retain(large);
                 return Ok(Rim {
                     outer: main,
                     patched: 0,
-                    opening,
+                    openings: loops,
                 });
             }
         }
@@ -181,7 +185,7 @@ pub(super) fn rim(m: &mut TriMesh, importing: bool) -> Result<Rim, String> {
     Ok(Rim {
         outer: rest.pop().unwrap(),
         patched: m.triangles.len() - n,
-        opening: vec![],
+        openings: vec![],
     })
 }
 

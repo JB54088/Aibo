@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from 'react';
 import { checkScans, scanWarnings, type ScanResult } from '../features/model-builder/scanPreflight';
+import ScanPrintEntry from '../features/model-builder/components/ScanPrintEntry';
 import {
   defaults,
   fields,
@@ -115,7 +116,9 @@ interface Props {
   choose: (n: number) => void;
   file: string;
   scanFiles?: File[];
+  referenceIssue?: string;
   upload: () => void;
+  importFolder: (files:File[]) => void;
   modelTab: boolean;
   setModelTab: (on: boolean) => void;
   demo: (arch?: boolean) => void;
@@ -136,7 +139,9 @@ export default function Requirements({
   choose,
   file,
   scanFiles,
+  referenceIssue,
   upload,
+  importFolder,
   modelTab,
   setModelTab,
   demo,
@@ -169,11 +174,15 @@ export default function Requirements({
   const [attempt, setAttempt] = useState(false);
   const field = fields.find((f) => f.key === key)!;
   const box = useRef<HTMLDivElement>(null);
+  const folder = useRef<HTMLInputElement>(null);
   const issue = validate(mode === 'prep' ? plan : {
     ...defaults, range:plan.range, printer:plan.printer, base:plan.base,
     die:plan.die, wall:plan.wall, model:plan.model,
   });
   const direct = mode === 'crown';
+  const toothHint = !direct && scanFiles?.length
+    ? '可直接生成一体牙模。联合设计请先选择牙号。'
+    : !direct && modelTab ? '请导入口扫，单独制作牙模无需选择牙号。' : '请在牙位图中选择要设计的牙号。';
   const pick = (k: Key) => {
     setModelTab(fields.slice(0, 6).some((f) => f.key === k));
     setKey(k);
@@ -300,7 +309,7 @@ export default function Requirements({
       onSubmit={(e) => {
         e.preventDefault();
         setAttempt(true);
-        if (!tooth) return;
+        if (!tooth || referenceIssue) return;
         if (issue) {
           const f = fields.find((f) => issue.startsWith(f.label));
           if (f) pick(f.key);
@@ -344,11 +353,17 @@ export default function Requirements({
               )}
             </div>
           </div>
+          {referenceIssue && (
+            <div className="scan-preflight" role="alert">
+              <strong>未使用 scanInfo</strong>　{referenceIssue}
+              <div>仍可用原始口扫生成一体牙模。联合设计请重新选择网格或附上有效病例记录。</div>
+            </div>
+          )}
           {(inspecting || warnings.length > 0) && (
             <div className={'scan-preflight' + (inspecting ? ' checking' : '')} role="status" data-testid="scan-preflight">
               {inspecting ? '正在检查口扫网格连通性…' : (
                 <>
-                  <strong>牙模预检</strong>　可继续{direct ? '编辑牙冠' : '单冠设计'}，请在制作牙模前核对口扫。
+                  <strong>牙模预检</strong>　请在制作牙模前核对口扫。
                   {warnings.map((warning, index) => <div key={index}>{warning}</div>)}
                 </>
               )}
@@ -418,6 +433,18 @@ export default function Requirements({
                   <Icon name={file ? 'file' : 'upload'} />
                   <span>{file || (direct ? '选择牙冠文件' : '导入扫描模型')}</span>
                 </button>
+                {!direct && <>
+                  <input type="file" hidden multiple ref={el => {
+                    if (el) el.setAttribute('webkitdirectory','');
+                    folder.current = el;
+                  }} onChange={e => {
+                    importFolder(Array.from(e.target.files ?? []));
+                    e.target.value = '';
+                  }} />
+                  <button type="button" className="link" disabled={pending} onClick={() => folder.current?.click()}>
+                    选择口扫文件夹
+                  </button>
+                </>}
                 <button type="button" className="link" disabled={pending} onClick={() => demo()}>
                   单牙示例
                 </button>
@@ -441,6 +468,9 @@ export default function Requirements({
                   <Icon name="inspect" size={16}/>咬合检测示例
                 </a>
               </div>
+              {!direct && !!scanFiles?.length && <ScanPrintEntry files={scanFiles}
+                checks={checked?.files === scanFiles ? checked.result : undefined}
+                tooth={tooth} plan={plan} pending={pending || inspecting} />}
               <div className={'design-grid' + (direct && !modelTab ? ' direct-grid' : '')}>
                 <aside className="case-chart">
                   <div className="guide-title">
@@ -487,7 +517,7 @@ export default function Requirements({
                             <Icon name="cube" size={20} />
                             <span>牙冠与牙模一起生成<small>{direct
                               ? '请同时选择单冠 STL 和已配准的上下颌 PLY。'
-                              : '共用本次牙弓口扫，在「影像数据」分层查看。单牙文件仅生成单冠。'}</small></span>
+                              : '导入后可直接生成一体牙模。分割代型请选牙号，点击「下一步」。'}</small></span>
                           </div>
                         )}
                         {(modelTab
@@ -533,7 +563,8 @@ export default function Requirements({
         <div className="req-wrap">
           <span className={error || issue || (attempt && !file) ? 'issue' : ''} role="status">
             {error ||
-              (!tooth ? '请在牙位图中选择要设计的牙号。' : '') ||
+              (referenceIssue ? '本次仅可生成一体牙模，请检查病例记录。' : '') ||
+              (!tooth ? toothHint : '') ||
               issue ||
               (checkingGroove ? '正在复核当前牙冠的开沟净距…' : !ready
                 ? '正在加载设计核心…'
@@ -558,7 +589,7 @@ export default function Requirements({
               取消
             </button>
           )}
-          <button type="submit" className="primary-action" disabled={!ready || pending || !tooth || ((review || direct) && inspecting)}>
+          <button type="submit" className="primary-action" disabled={!ready || pending || !tooth || !!referenceIssue || ((review || direct) && inspecting)}>
             {direct
               ? '进入编辑'
               : !review

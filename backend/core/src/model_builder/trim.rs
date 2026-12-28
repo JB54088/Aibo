@@ -84,11 +84,20 @@ impl Field {
         }
     }
 
-    pub fn peripheral(&self, opening: &[u32]) -> bool {
-        opening.iter().any(|&i| self.distance[i as usize] <= 2.)
-            && opening
-                .iter()
-                .all(|&i| self.depth[i as usize] > BAND_DEPTH + 0.1)
+    // Keep at least the original 8.5 mm envelope and leave every opening
+    // entirely below the cut. A distant defect must never inherit the
+    // proximity of another loop.
+    pub fn band_limit(&self, openings: &[Vec<u32>]) -> Option<f64> {
+        let mut limit = self.depth.iter().copied().fold(0., f64::max);
+        for opening in openings {
+            if !opening.iter().any(|&i| self.distance[i as usize] <= 2.) {
+                return None;
+            }
+            for &i in opening {
+                limit = limit.min(self.depth[i as usize]);
+            }
+        }
+        (limit > BAND_DEPTH + 0.1).then_some(limit - 0.1)
     }
 
     pub fn cut(
@@ -96,7 +105,7 @@ impl Field {
         m: &mut TriMesh,
         cfg: &Settings,
         relief: &[f64],
-        band: bool,
+        band: Option<f64>,
     ) -> Result<(), String> {
         let closed = self.handles.is_empty();
         let bottom = m.bounds().unwrap().min.z;
@@ -118,11 +127,7 @@ impl Field {
                     cfg.trim + cfg.profile[k % 16] * (1. - u) + cfg.profile[(k + 1) % 16] * u;
                 let weight = if cfg.automatic { self.gingiva[i] } else { 1. };
                 let edge = self.distance[i].min(7.) - weight * (trim + relief[i]).clamp(0., 6.);
-                if band {
-                    edge.min(BAND_DEPTH - self.depth[i])
-                } else {
-                    edge
-                }
+                band.map_or(edge, |depth| edge.min(depth - self.depth[i]))
             })
             .collect();
         if f.iter().all(|&d| d >= 0.) {
@@ -134,7 +139,7 @@ impl Field {
                 *d = 0.
             }
         }
-        if band {
+        if band.is_some() {
             preserve_high_rim(m, &self.gingiva, &mut f);
         }
         let mut out = Vec::with_capacity(m.triangles.len());

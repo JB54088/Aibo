@@ -63,6 +63,44 @@ try {
     return waitForParts(die === '一体代型' ? 2 : 3)
   }
 
+  // An unrelated partial OBJ under 22 mm, with no tooth or registration.
+  // Include a broken second jaw and a scanner screenshot to verify that an
+  // independent valid arch still exports and stale geometry never leaks.
+  await page.goto(new URL('?module=model-builder',host).href)
+  const rows = []
+  for (let j=0;j<=16;j++) for (let i=0;i<=20;i++) {
+    const b=j*21+i+1
+    rows.push('v '+i+' '+j+' '+Math.sin(i/3)*Math.sin(j/5))
+    if (i && j) rows.push('f '+[b-22,b-21,b].join(' '),'f '+[b-22,b,b-1].join(' '))
+  }
+  const [newFiles] = await Promise.all([page.waitForEvent('filechooser'),button('导入扫描模型').click()])
+  await newFiles.setFiles([
+    {name:'new.obj',mimeType:'application/octet-stream',buffer:Buffer.from(rows.join('\n'))},
+    {name:'preview.png',mimeType:'image/png',buffer:Buffer.from('ignored')},
+    {name:'other.scanInfo',mimeType:'application/xml',buffer:Buffer.from('<UnknownScanner/>')},
+    {name:'broken.ply',mimeType:'application/octet-stream',buffer:Buffer.from('broken')},
+  ])
+  await page.locator('#req-model').selectOption('实心')
+  await page.getByLabel('上颌口扫文件').selectOption('0')
+  await page.getByLabel('下颌口扫文件').selectOption('1')
+  await page.getByTestId('scan-print').click()
+  const raw = page.getByRole('dialog',{name:'调整配套牙模'})
+  const [stl] = await Promise.all([page.waitForEvent('download'),
+    raw.getByRole('button',{name:'导出上颌 STL',exact:true}).click()])
+  const data = readFileSync(await stl.path())
+  assert(data.readUInt32LE(80)>640)
+  assert.equal(data.length,84+50*data.readUInt32LE(80))
+  await raw.getByRole('button',{name:'下颌',exact:true}).click()
+  await raw.locator('.mb-error:visible').first().waitFor()
+  assert(await raw.getByRole('button',{name:'导出下颌 STL',exact:true}).isDisabled())
+  await raw.getByRole('button',{name:/返回设计需求/}).click()
+  assert.equal(await page.getByLabel('目标牙位',{exact:true}).inputValue(),'0')
+  await page.getByRole('alert').filter({hasText:'未使用 scanInfo'}).waitFor()
+  await page.getByLabel('目标牙位',{exact:true}).selectOption('26')
+  assert(await button('下一步').isDisabled())
+  assert.equal((await stats()).design,0)
+  console.log('PASS partial scan, mixed input, no FDI and isolated failure')
+
   // The same scan can enter through the demo or a normal file selection.
   // Upload the lower arch first to catch accidental dependence on file order.
   const core = await import('../../frontend/generated/wasm/aier_core.js')

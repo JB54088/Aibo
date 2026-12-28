@@ -19,7 +19,7 @@ export function scanWarnings(files: File[], result: ScanResult, tooth: number): 
     warnings.push(label + files[i].name + '　' + message)
   }
   if (files.length === 2 && !arches.length && !warnings.length) {
-    warnings.push('无法区分上下颌，请检查两份口扫的配准和坐标方向。')
+    warnings.push('无法区分上下颌，可手动指定文件生成一体牙模。联合设计请先检查双颌配准。')
   }
   return warnings
 }
@@ -28,7 +28,7 @@ export function scanWarnings(files: File[], result: ScanResult, tooth: number): 
 // synchronous WASM work when the user replaces a selection or switches modes.
 export function checkScans(files: File[], done: (result: ScanResult) => void) {
   if (files.length > 2) {
-    done('牙模需要一份单颌口扫或两份已配准的上下颌口扫，请检查所选文件。')
+    done('已选多份扫描，请指定要打印的上颌或下颌文件。联合设计请重新选择一份口扫或一对已配准的口扫。')
     return
   }
   let worker: Worker | undefined

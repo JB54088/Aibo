@@ -1,5 +1,5 @@
 import { patchColors, readReference, scanColors, type CaseReference } from './lib/scanCase';
-import { selectJawScans } from './lib/scanSelection';
+import { scanBundle, selectJawScans } from './lib/scanSelection';
 import { locatePreparation, preparationAxes } from './lib/preparationAxis';
 import { lazy, Suspense, useEffect, useMemo, useRef, useState } from 'react';
 import { MarginStroke, marginHandles, moveMarginAt, rememberMargin, restoreMargin, type MarginHistory } from './lib/margin';
@@ -277,7 +277,9 @@ export default function App() {
   // scan files successfully opened by the crown worker, in source order.
   const [caseFiles, setCaseFiles] = useState<File[]>([]);
   const [adjustArch, setAdjustArch] = useState<Arch>();
-  const [pendingCase, setPendingCase] = useState<{reference?:CaseReference; images:File[]; crown?:File; bites?:number}>({images:[]});
+  const [pendingCase, setPendingCase] = useState<{
+    reference?:CaseReference; referenceIssue?:string; images:File[]; crown?:File; bites?:number; skipped?:number
+  }>({images:[]});
   const [caseRef,setCaseRef] = useState<CaseReference>();
   const [textureWarning,setTextureWarning] = useState('');
   const [pairedCrown,setPairedCrown] = useState(false);
@@ -3124,9 +3126,10 @@ export default function App() {
   const fileLabel = useDemo
     ? '双颌示例 · ' + (draftTooth || '待选牙号')
     : changingFile
-      ? pendingCase.reference || pendingCase.images.length || pendingCase.crown || pendingCase.bites ?
+      ? pendingCase.reference || pendingCase.images.length || pendingCase.crown || pendingCase.bites || pendingCase.skipped ?
         [pendingCase.crown ? '已有单冠' : '', files.length+' 份扫描', pendingCase.reference ? pendingCase.reference.tooth+' 号病例参数' : '',
-          pendingCase.images.length ? '纹理' : '', pendingCase.bites ? `已排除 ${pendingCase.bites} 份 TotalJaw 咬合记录` : ''].filter(Boolean).join(' · ') : files.map((f) => f.name).join(' + ')
+          pendingCase.images.length ? '纹理' : '', pendingCase.bites ? `已排除 ${pendingCase.bites} 份咬合记录` : '',
+          pendingCase.skipped ? `已略过 ${pendingCase.skipped} 份附件` : ''].filter(Boolean).join(' · ') : files.map((f) => f.name).join(' + ')
       : draftMode === importMode
         ? (fileInfo?.name ?? '')
         : '';
@@ -3137,13 +3140,18 @@ export default function App() {
     setExample(false);
     setLoadingExample(true);
     try {
-      const models=entries.filter(f=>/[.](stl|ply|obj)$/i.test(f.name));
-      const xml=entries.filter(f=>/[.]scanInfo$/i.test(f.name));
-      const images=entries.filter(f=>/[.]ply[.]png$/i.test(f.name));
-      if (!models.length || xml.length>1 || models.length+xml.length+images.length!==entries.length)
-        throw Error('请选择模型文件，可附带一份 scanInfo 和对应 .ply.png');
-      if(new Set(entries.map(f=>f.name+'-'+f.size)).size!==entries.length) throw Error('请勿重复添加相同模型');
-      const reference=xml.length?await readReference(xml[0]):undefined;
+      const {models,xml,images,skipped}=scanBundle(entries);
+      let reference:CaseReference|undefined, referenceIssue:string|undefined;
+      if (xml.length) {
+        try {
+          reference=await readReference(xml[0]);
+        } catch (e) {
+          // A scanner project is optional for raw printing. Never continue
+          // into crown design using an invalid transform or partial record.
+          if (draftMode !== 'prep') throw e;
+          referenceIssue=e instanceof Error ? e.message : String(e);
+        }
+      }
       if(id!==choiceId.current) return;
       const crown=draftMode==='crown' && models.length===3 ? models.find(f=>/[.]stl$/i.test(f.name)) : undefined;
       const { scans, bites } = selectJawScans(models.filter(f=>f!==crown));
@@ -3154,7 +3162,7 @@ export default function App() {
         if(draftMode==='prep') setDraft(d=>({...d,...reference.parameters}));
       }
       const textures=images.filter(img=>!bites.some(f=>f.name+'.png'===img.name));
-      setPendingCase({reference,images:textures,crown,bites:bites.length});
+      setPendingCase({reference,referenceIssue,images:textures,crown,bites:bites.length,skipped});
       setFiles(scans);
     } catch (e) {
       if(id===choiceId.current){
@@ -3933,6 +3941,7 @@ export default function App() {
           mode={draftMode}
           file={fileLabel}
           scanFiles={!useDemo && (draftMode === 'prep' || pendingCase.crown) ? files : undefined}
+          referenceIssue={files.length ? pendingCase.referenceIssue : undefined}
           switchMode={(m) => {
             setDraftMode(m);
             setExample(false);
@@ -3940,6 +3949,7 @@ export default function App() {
             setError(null);
           }}
           upload={() => inputRef.current?.click()}
+          importFolder={changeSource}
           modelTab={printing}
           setModelTab={showPrinting}
           demo={demo}
