@@ -1,57 +1,101 @@
-import { Matrix4, Object3D, type MeshStandardMaterial, type BufferGeometry, type Vector3 } from 'three';
+import { Matrix4, Object3D, Vector3, type MeshStandardMaterial, type BufferGeometry } from 'three';
 import { BrushFootprint } from './BrushFootprint.ts';
+
+type Face = {a:number;b:number;c:number};
 
 /** Draw on the crown's fragments, including curved cusps, in the existing
  * material pass. Radius is measured in model space, as in the Rust brushes. */
 export class BrushPreview extends Object3D {
   private footprint?: BrushFootprint;
+  private lastHit?: {
+    geometry: BufferGeometry; face: Face; offset: number; radius: number;
+    index: BufferGeometry['index']; version: number;
+  };
+  private point = new Vector3();
+  private hasSurface = false;
   private uniforms = {
-    surfaceRadius: {value:false},
     toBrush: { value: new Matrix4() },
+    brushAxis: { value: new Vector3() },
     showBrush: { value: false },
     deformBrush: { value: false },
     brushStrength: { value: 0.6 },
+    brushHardness: { value: 0.5 },
+    brushSmoothstep: { value: false },
   };
 
-  settings(deform: boolean, strength: number) {
+  settings(deform: boolean, strength: number, hardness = 0.5, falloff: 'gaussian'|'smoothstep' = 'gaussian') {
     this.uniforms.deformBrush.value = deform;
     this.uniforms.brushStrength.value = strength;
+    this.uniforms.brushHardness.value = hardness;
+    this.uniforms.brushSmoothstep.value = falloff === 'smoothstep';
+    const last = this.lastHit;
+    if (this.visible && last && last.radius !== this.scale.x) {
+      this.project(last.geometry, this.point, last.face, last.offset);
+    }
   }
 
-  project(geometry: BufferGeometry, p: Vector3, face: {a:number;b:number;c:number}, offset: number) {
-    if (!this.footprint || this.footprint.attribute !== geometry.attributes.brushDistance) {
+  project(geometry: BufferGeometry, p: Vector3, face: Face, offset: number) {
+    this.hasSurface = false;
+    const {index} = geometry;
+    if (!index) {
+      this.lastHit = undefined;
+      return;
+    }
+    if (!this.footprint || this.footprint.attribute !== geometry.attributes.brushDistance ||
+        !this.lastHit || this.lastHit.index !== index || this.lastHit.version !== index.version) {
       this.footprint = new BrushFootprint(geometry);
     }
-    this.uniforms.surfaceRadius.value = this.footprint.update(geometry, p, face, this.scale.x, offset);
+    this.point.copy(p);
+    this.lastHit = {geometry, face, offset, radius:this.scale.x, index, version:index.version};
+    this.hasSurface = this.footprint.update(geometry, p, face, this.scale.x, offset);
+    this.uniforms.brushAxis.value.copy(this.footprint.axis);
   }
 
   bind(material: MeshStandardMaterial) {
     this.footprint = undefined;
-    this.uniforms.surfaceRadius.value = false;
+    this.lastHit = undefined;
+    this.hasSurface = false;
     material.onBeforeRender = () => {
-      this.uniforms.showBrush.value = this.visible;
-      if (this.visible) this.uniforms.toBrush.value.copy(this.matrixWorld).invert();
+      this.uniforms.showBrush.value = this.visible && this.hasSurface;
+      if (this.uniforms.showBrush.value) this.uniforms.toBrush.value.copy(this.matrixWorld).invert();
     };
     material.onBeforeCompile = shader => {
       Object.assign(shader.uniforms, this.uniforms);
-      shader.vertexShader = 'uniform mat4 toBrush; varying vec3 brushPoint; attribute float brushDistance; varying float surfaceD;\n' +
+      shader.vertexShader = `
+        uniform mat4 toBrush;
+        uniform vec3 brushAxis;
+        varying vec3 brushPoint;
+        attribute float brushDistance;
+        varying float surfaceD;
+        varying float brushFacing;
+      ` +
         shader.vertexShader.replace('#include <project_vertex>', `
           #include <project_vertex>
           surfaceD = brushDistance;
+          brushFacing = smoothstep(0.0, 0.5, dot(normal, brushAxis));
           brushPoint = (toBrush * modelMatrix * vec4(transformed, 1.0)).xyz;
         `);
       shader.fragmentShader = `
         uniform bool showBrush;
-        uniform bool surfaceRadius;
         varying float surfaceD;
+        varying float brushFacing;
         uniform bool deformBrush;
         uniform float brushStrength;
+        uniform float brushHardness;
+        uniform bool brushSmoothstep;
         varying vec3 brushPoint;
       ` + shader.fragmentShader.replace('#include <colorspace_fragment>', `
         #include <colorspace_fragment>
-        if (showBrush) {
-          float d = surfaceRadius ? surfaceD : length(brushPoint);
-          float weight = brushStrength * exp(-2.0 * d*d) * (1.0 - smoothstep(0.75, 1.0, d));
+        if (showBrush && gl_FrontFacing) {
+          // Same radial profile as Profile::weight in api/brush.rs.
+          float d = surfaceD;
+          float h = 2.0 * brushHardness - 1.0;
+          float core = 0.7 * max(0.0, h);
+          float u = clamp((d - core) / (1.0 - core), 0.0, 1.0);
+          u *= 1.0 - min(0.0, h) * (1.0 - u);
+          float radial = brushSmoothstep ? 1.0 - smoothstep(0.0, 1.0, u)
+            : exp(-2.0 * u*u) * (1.0 - smoothstep(0.75, 1.0, u));
+          float weight = brushStrength * brushFacing * radial;
           float px = clamp(fwidth(d), 0.0001, 0.15);
           float outline = 1.0 - smoothstep(0.35, 1.25, abs(d - 1.0) / px);
           vec3 blue = vec3(0.09, 0.31, 0.99);
@@ -61,14 +105,14 @@ export class BrushPreview extends Object3D {
             float grid = 1.0 - smoothstep(0.10, 0.85, min(lines.x, lines.y));
             float fade = 1.0 - smoothstep(0.96, 1.0, d);
             vec3 tint = mix(vec3(0.02, 0.52, 0.98), vec3(0.02, 0.91, 0.65), weight);
-            gl_FragColor.rgb = mix(gl_FragColor.rgb, tint, fade * (0.25 + 0.40 * weight));
+            gl_FragColor.rgb = mix(gl_FragColor.rgb, tint, fade * (0.25 * brushFacing + 0.40 * weight));
             outline = max(outline, grid * fade * 0.67);
           } else {
             gl_FragColor.rgb = mix(gl_FragColor.rgb, blue, weight * 0.14);
-            float inner = mix(0.10, 0.88, brushStrength);
-            outline = max(outline, 1.0 - smoothstep(0.2, 1.1, abs(d - inner) / px));
+            float inner = abs(radial - 0.5) / clamp(fwidth(radial), 0.0001, 0.15);
+            outline = max(outline, 1.0 - smoothstep(0.2, 1.1, inner));
           }
-          gl_FragColor.rgb = mix(gl_FragColor.rgb, blue, outline);
+          gl_FragColor.rgb = mix(gl_FragColor.rgb, blue, outline * brushFacing);
         }
       `);
     };

@@ -19,6 +19,7 @@ import init, {
   analyze_axis,
   optimize_axis,
   type DesignResult,
+  type SculptUpdate,
   type EditMeshResult,
   type ImportedMesh,
   type MarginTracerHandle,
@@ -27,6 +28,23 @@ import init, {
   type AxisUndercutResult,
   type HeatmapResult,
 } from '../../generated/wasm/aier_core.js';
+
+type BrushOptions = {
+  hardness?: number;
+  falloff?: 'gaussian' | 'smoothstep';
+  pick?: [number, number, number, number];
+};
+
+// The optional pick is the hit triangle and its barycentric weights. Keep
+// XYZ-only calls compatible with the original API and offline scripts.
+function brushProfile(args: BrushOptions & {mode?:number}) {
+  if (args.mode !== undefined && (!Number.isInteger(args.mode) || args.mode < 0 || args.mode > 4))
+    throw Error('未知雕刻笔刷');
+  if (args.falloff !== undefined && args.falloff !== 'smoothstep' && args.falloff !== 'gaussian')
+    throw Error('未知笔刷衰减');
+  if (args.pick && args.pick.length !== 4) throw Error('笔刷命中坐标无效');
+  return new Float64Array([args.hardness ?? 0.5, args.falloff === 'smoothstep' ? 1 : 0, ...args.pick ?? []]);
+}
 
 /// `open_stl` 返回给主线程的数据（typed array 通过 transfer 零拷贝传递）。
 export interface OpenStlResult {
@@ -450,7 +468,7 @@ function packDesignResult(
 
 /** 把雕刻 / 撤销 / 重置的 DesignResult 打包成轻量结果（只回传牙冠顶点与统计）。 */
 function packSculptResult(
-  res: DesignResult,
+  res: DesignResult | SculptUpdate,
   elapsedMs: number,
   canUndo: boolean,
 ): {
@@ -684,7 +702,7 @@ export type CoreRequest =
   | {
       id: number;
       method: 'sculpt_crown';
-      args: {
+      args: BrushOptions & {
         live?: LiveRequest;
         mode: number;
         hit: number[];
@@ -693,7 +711,7 @@ export type CoreRequest =
         strength: number;
       };
     }
-  | { id: number; method: 'shell_brush'; args: { live?:LiveRequest; mode:number; hit:number[]; delta:number[]; radius:number; strength:number } }
+  | { id: number; method: 'shell_brush'; args: BrushOptions & { live?:LiveRequest; mode:number; hit:number[]; delta:number[]; radius:number; strength:number } }
   | { id: number; method: 'undo_sculpt' }
   | { id: number; method: 'reset_sculpt' }
   | { id: number; method: 'sculpt_begin_stroke' }
@@ -702,15 +720,17 @@ export type CoreRequest =
   | {
       id: number;
       method: 'crown_sculpt';
-      args: {
+      args: BrushOptions & {
+        mode?:number;
         live?: LiveRequest;
         hit: number[];
         delta: number[];
         radius: number;
         strength: number;
-        smooth: boolean;
+        smooth?: boolean;
       };
     }
+  | { id: number; method: 'warm_sculpt_index' }
   | { id: number; method: 'crown_sculpt_begin' }
   | { id: number; method: 'crown_sculpt_end' }
   | { id: number; method: 'crown_undo' }
@@ -1312,7 +1332,7 @@ self.onmessage = async (event: MessageEvent<CoreRequest>) => {
         if (!crownEdit9) throw new Error('牙冠编辑已失效');
         const {mode, hit, delta, radius, strength} = req.args;
         const started = performance.now();
-        const res = crownEdit9.shell_brush(mode, hit[0], hit[1], hit[2], delta[0], delta[1], delta[2], radius, strength);
+        const res = crownEdit9.precision_brush(mode, hit[0], hit[1], hit[2], delta[0], delta[1], delta[2], radius, strength, brushProfile(req.args));
         const packed = packEditResult(res, performance.now() - started, false);
         packed.out.outerOffset = crownEdit9.outer_offset;
         result = packed.out;
@@ -1325,8 +1345,7 @@ self.onmessage = async (event: MessageEvent<CoreRequest>) => {
         if (!marginTracer) throw new Error('请先生成内表面与牙冠，再进行雕刻');
         const a = req.args;
         const started = performance.now();
-        // 真实算法：球状笔刷推/拉外冠顶点，逐顶点满足厚度要求并拒绝折叠。
-        const res = marginTracer.brush_crown(
+        const res = marginTracer.precision_brush_crown(
           a.hit[0],
           a.hit[1],
           a.hit[2],
@@ -1336,6 +1355,7 @@ self.onmessage = async (event: MessageEvent<CoreRequest>) => {
           a.radius,
           a.strength,
           a.mode,
+          brushProfile(a),
         );
         const elapsedMs = performance.now() - started;
         const packed = packSculptResult(res, elapsedMs, marginTracer.can_undo_sculpt());
@@ -1404,7 +1424,8 @@ self.onmessage = async (event: MessageEvent<CoreRequest>) => {
         if (!crownEditor) throw new Error('请先打开牙冠模型，再进行编辑');
         const a = req.args;
         const started = performance.now();
-        const res = crownEditor.sculpt(
+        const res = crownEditor.precision_brush(
+          a.mode ?? (a.smooth ? 3 : 0),
           a.hit[0],
           a.hit[1],
           a.hit[2],
@@ -1413,12 +1434,17 @@ self.onmessage = async (event: MessageEvent<CoreRequest>) => {
           a.delta[2],
           a.radius,
           a.strength,
-          a.smooth,
+          brushProfile(a),
         );
         const elapsedMs = performance.now() - started;
         const packed = packEditResult(res, elapsedMs, false);
         result = packed.out;
         transfer = packed.transfer;
+        break;
+      }
+      case 'warm_sculpt_index': {
+        (crownEditor ?? crownEdit9 ?? marginTracer)?.warm_sculpt_index();
+        result = true;
         break;
       }
       case 'crown_sculpt_begin': {

@@ -82,7 +82,8 @@ function mount(options) {
   effects=[];
   const root=exports.default({
     directionRef, mesh:box(14), sourceCounts:[], alpha:{}, view:{id:9}, tooth:46, workingSide:1,
-    marginHandles:[], sculptRadius:.5, transformMode:'translate', crownXray:false,
+    marginHandles:[], sculptRadius:.5, sculptHardness:.5, sculptFalloff:'gaussian', brushStamp:false,
+    transformMode:'translate', crownXray:false,
     crownTransform:{tx:0,ty:0,tz:0,rx:0,ry:0,rz:0,scale:1},
     ...options,
   });
@@ -111,12 +112,21 @@ function mount(options) {
   return {send,unmount,label,api:window.__aierViewport,direction:directionRef.current};
 }
 
+function pickedPoint(crown,[face,...weights]) {
+  assert(Number.isInteger(face) && face>=0 && face<crown.triangleCount);
+  assert(Math.abs(weights.reduce((a,b)=>a+b,0)-1)<1e-8);
+  const p = new THREE.Vector3();
+  weights.forEach((w,i)=>p.addScaledVector(new THREE.Vector3()
+    .fromArray(crown.positions,3*crown.indices[face*3+i]),w));
+  return p;
+}
+
 {
   const strokes=[], crown=box(6);
   const {send,api,label,direction,unmount}=mount({
-    crown,showCrown:true,sculptMode:true,localOrbit:true,
+    crown,showCrown:true,sculptMode:true,localOrbit:true,deformBrush:true,
     readings:{prep:false,checkFront:false,values:new Float32Array(crown.positions.length/3).fill(.25)},
-    onSculptStart:()=>strokes.push('start'),onSculpt:()=>strokes.push('sample'),onSculptEnd:()=>strokes.push('end'),
+    onSculptStart:()=>strokes.push('start'),onSculpt:(p,delta,pick)=>strokes.push({p,delta,pick}),onSculptEnd:()=>strokes.push('end'),
   });
   renderer.domElement.dispatchEvent(new Event('webglcontextrestored'));
   const first=renderer.draws;
@@ -152,11 +162,64 @@ function mount(options) {
   send('pointerdown',500,300,{buttons:1});
   assert(label.hidden,'hide stale reading while sculpting');
   send('pointermove',515,300,{buttons:1});
-  send('pointermove',530,300,{buttons:1});
+  send('pointermove',525,300,{buttons:1});
   send('pointerup',530,300);
-  assert.deepEqual(strokes,['start','sample','sample','end'],'real strokes retain all samples');
+  assert.equal(strokes.shift(),'start');
+  assert.equal(strokes.pop(),'end');
+  const anchor = strokes[0].pick;
+  const origin = pickedPoint(crown,anchor);
+  assert(Math.hypot(...api.modelScreenPoint(origin.toArray()).map((n,i)=>n-[500,300][i]))<1e-7);
+  const camera = renderer.scene.children.find(obj=>obj.isCamera);
+  const right = new THREE.Vector3(1,0,0).applyQuaternion(camera.quaternion);
+  const pixelsPerMm = api.modelScreenPoint(origin.clone().add(right).toArray())[0]-500;
+  const travel = 30/pixelsPerMm;
+  // The radius is .5 mm. The minimum spacing of .08 mm applies here.
+  assert.equal(strokes.length,Math.ceil(travel/.08));
+  const accumulated = origin.clone();
+  strokes.forEach(({p,delta,pick},i)=>{
+    assert.deepEqual(pick,anchor,'the pull follows its initial material point');
+    assert(accumulated.distanceTo(new THREE.Vector3(...p))<1e-8);
+    accumulated.add(new THREE.Vector3(...delta));
+    const expected = origin.clone().addScaledVector(right,Math.min((i+1)*.08,travel));
+    assert(accumulated.distanceTo(expected)<1e-8,'uniform steps followed by the actual release displacement');
+  });
+  const [x,y] = api.modelScreenPoint(accumulated.toArray());
+  assert(Math.hypot(x-530,y-300)<1e-7,'pull must include the final pointerup segment');
   frame();
   assert(!label.hidden,'refresh the reading after the stroke');
+  unmount();
+}
+{
+  const stamps=[], crown=box(6);
+  const {send,api,unmount}=mount({
+    view:{id:2},crown,showCrown:true,sculptMode:true,brushStamp:true,
+    onSculptStart:()=>stamps.push('start'),onSculptEnd:()=>stamps.push('end'),
+    onSculpt:(p,delta,pick)=>stamps.push({p,delta,pick}),
+  });
+  const screen = (x,y) => api.modelScreenPoint([x,y,1]);
+  // Sweep 1 mm to a corner, then 1.01 mm up. Both the turn and the
+  // final pointerup carry motion. Neither should introduce an extra dab.
+  send('pointerdown',...screen(-.8,-.5),{buttons:1});
+  const [clientX,clientY] = screen(.2,-.5);
+  send('pointermove',...screen(.2,.25),{buttons:1,getCoalescedEvents:()=>[{clientX,clientY}]});
+  send('pointerup',...screen(.2,.51));
+  assert.equal(stamps.shift(),'start');
+  assert.equal(stamps.pop(),'end');
+  assert.equal(stamps.length,26);
+  stamps.forEach(({p,delta,pick},i)=>{
+    const d = .08*i;
+    const expected = new THREE.Vector3(-.8+Math.min(d,1),-.5+Math.max(0,d-1),1);
+    assert(new THREE.Vector3(...p).distanceTo(expected)<1e-8);
+    assert(pickedPoint(crown,pick).distanceTo(expected)<1e-8,'every dab must include its own surface location');
+    assert.deepEqual(delta,[0,0,0]);
+  });
+  stamps.length=0;
+  send('pointerdown',...screen(2.8,0),{buttons:1});
+  send('pointerup',...screen(3.3,0));
+  assert.equal(stamps.shift(),'start');
+  assert.equal(stamps.pop(),'end');
+  assert.equal(stamps.length,3,'no stamps past the 3 mm silhouette');
+  stamps.forEach(({p},i)=>assert(Math.abs(p[0]-(2.8+.08*i))<1e-8));
   unmount();
 }
 {

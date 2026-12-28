@@ -657,6 +657,7 @@ const SCULPT_HISTORY_LIMIT: usize = 100;
 
 /// 外冠局部雕刻的辅助数据（首次雕刻时惰性构建；牙冠重新装配后作废重建）。
 struct SculptData {
+    closed: bool,
     surface: brush::Surface,
     /// 外冠顶点（局部索引）到内表面的最近距离（毫米）。
     vertex_thickness: Vec<f64>,
@@ -1712,6 +1713,7 @@ impl MarginTracerHandle {
         let base_positions = cache.built.mesh.positions[offset..].to_vec();
         let base_min_thickness = cache.built.report.min_thickness;
         cache.sculpt = Some(SculptData {
+            closed: cache.built.mesh.is_closed(),
             surface: brush::Surface::new(
                 &cache.built.mesh,
                 offset,
@@ -2234,6 +2236,61 @@ impl MarginTracerHandle {
         strength: f64,
         mode: u8,
     ) -> Result<DesignResult, JsValue> {
+        self.apply_brush_crown(hit_x, hit_y, hit_z, dx, dy, dz, radius, strength, mode, &[])?;
+        self.design_result_from_cache()
+    }
+
+    pub fn warm_sculpt_index(&mut self) {
+        if let Some(cache) = self.crown_cache.as_mut() {
+            Self::ensure_sculpt_data(cache);
+        }
+    }
+
+    /// The Worker already owns the topology, lining and margin buffers.
+    #[allow(clippy::too_many_arguments)]
+    pub fn precision_brush_crown(
+        &mut self,
+        hit_x: f64,
+        hit_y: f64,
+        hit_z: f64,
+        dx: f64,
+        dy: f64,
+        dz: f64,
+        radius: f64,
+        strength: f64,
+        mode: u8,
+        options: &[f64],
+    ) -> Result<SculptUpdate, JsValue> {
+        self.apply_brush_crown(
+            hit_x, hit_y, hit_z, dx, dy, dz, radius, strength, mode, options,
+        )?;
+        let cache = self.crown_cache.as_ref().unwrap();
+        let data = cache.sculpt.as_ref().unwrap();
+        let (positions, normals) = data.surface.buffers();
+        Ok(SculptUpdate {
+            positions,
+            normals,
+            min_thickness_mm: cache.built.report.min_thickness,
+            crown_closed: data.closed,
+            crown_triangle_count: cache.built.mesh.triangle_count() as u32,
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn apply_brush_crown(
+        &mut self,
+        hit_x: f64,
+        hit_y: f64,
+        hit_z: f64,
+        dx: f64,
+        dy: f64,
+        dz: f64,
+        radius: f64,
+        strength: f64,
+        mode: u8,
+        options: &[f64],
+    ) -> Result<(), JsValue> {
+        let profile = brush::Profile::parse(options).map_err(JsValue::from_str)?;
         if mode > 4 {
             return Err(JsValue::from_str("未知雕刻笔刷"));
         }
@@ -2259,7 +2316,7 @@ impl MarginTracerHandle {
         }
         Self::ensure_sculpt_data(self.crown_cache.as_mut().unwrap());
         if mode == 0 && delta.length() < 1e-9 {
-            return self.design_result_from_cache();
+            return Ok(());
         }
 
         // 1) 计算受影响顶点的目标位置（厚度约束在副本上完成，不改动缓存）。
@@ -2279,6 +2336,7 @@ impl MarginTracerHandle {
             let margin = &cache.inner_margin;
             let mut moved = Vec::new();
             let stamp = brush::Stamp {
+                profile,
                 hit,
                 delta,
                 radius,
@@ -2332,46 +2390,12 @@ impl MarginTracerHandle {
             moved
         };
         if moved.is_empty() {
-            return Err(JsValue::from_str("此处受保护或没有可移动的顶点，请调整位置或半径"));
+            return Err(JsValue::from_str(
+                "此处受保护或没有可移动的顶点，请调整位置或半径",
+            ));
         }
 
-        // 2) 折叠检查：所有含被移动顶点的外冠三角面，法线不得翻转。
-        {
-            let cache = self.crown_cache.as_ref().unwrap();
-            let offset = cache.outer_offset;
-            let outer_count = cache.built.mesh.positions.len() - offset;
-            let mut moved_flag = vec![false; outer_count];
-            let mut new_positions = cache.built.mesh.positions.clone();
-            for &(i, _, target) in &moved {
-                moved_flag[i] = true;
-                new_positions[offset + i] = target;
-            }
-            for (fi, tri) in cache.built.mesh.triangles.iter().enumerate() {
-                if tri.iter().all(|&v| (v as usize) < offset) {
-                    continue;
-                }
-                if !tri
-                    .iter()
-                    .any(|&v| (v as usize) >= offset && moved_flag[v as usize - offset])
-                {
-                    continue;
-                }
-                let old_cross = cache.built.mesh.triangle_cross(fi);
-                let a = new_positions[tri[0] as usize];
-                let b = new_positions[tri[1] as usize];
-                let c = new_positions[tri[2] as usize];
-                let new_cross = (b - a).cross(c - a);
-                if !new_cross.is_finite()
-                    || new_cross.length_squared() < 1e-24
-                    || new_cross.dot(old_cross) <= 0.0
-                {
-                    return Err(JsValue::from_str(
-                        "雕刻幅度过大导致牙冠网格折叠，请减小力度或笔刷半径后重试",
-                    ));
-                }
-            }
-        }
-
+        // 2) 校验局部三角面和自交，通过后才保留变形。
         // 3) 提交：写入顶点、局部更新空间索引及厚度，并记录撤销快照。
         let cache = self.crown_cache.as_mut().unwrap();
         let offset = cache.outer_offset;
@@ -2379,12 +2403,14 @@ impl MarginTracerHandle {
             .iter()
             .map(|&(i, old, target)| ((offset + i) as u32, old, target))
             .collect();
-        crown_quality::check_moves(&cache.built.mesh, &global_moves)?;
-        let mut undo_entry: Vec<(u32, DVec3)> = Vec::with_capacity(moved.len());
-        for &(i, old, target) in &moved {
-            cache.built.mesh.positions[offset + i] = target;
-            undo_entry.push(((offset + i) as u32, old));
-        }
+        cache
+            .sculpt
+            .as_mut()
+            .unwrap()
+            .surface
+            .apply_checked(&mut cache.built.mesh, &global_moves)
+            .map_err(|why| JsValue::from_str(&why))?;
+        let undo_entry: Vec<_> = global_moves.iter().map(|&(i, old, _)| (i, old)).collect();
         let bvh = &cache.inner_bvh;
         let inner_mesh = &cache.inner.mesh;
         let sculpt = cache.sculpt.as_mut().unwrap();
@@ -2393,9 +2419,6 @@ impl MarginTracerHandle {
                 sculpt.vertex_thickness[i] = c.distance;
             }
         }
-        sculpt
-            .surface
-            .refit(&cache.built.mesh, undo_entry.iter().map(|x| x.0));
         let vertex_min = sculpt
             .vertex_thickness
             .iter()
@@ -2421,7 +2444,7 @@ impl MarginTracerHandle {
         if cache.undo.len() > SCULPT_HISTORY_LIMIT {
             cache.undo.remove(0);
         }
-        self.design_result_from_cache()
+        Ok(())
     }
 
     /// 任务 6：开始一笔雕刻（一次拖动）——期间的多段形变合并为一条撤销记录。
@@ -2525,7 +2548,26 @@ impl MarginTracerHandle {
 // 任务 8：PLY / OBJ 导入 + 导入牙冠模型的直接编辑（exocad 风格自由调整）
 // ---------------------------------------------------------------------------
 
-/// 导入牙冠模型编辑后的网格结果（顶点索引不变，仅坐标 / 法线 / 包围盒变化）。
+/// 拓扑未变的生成冠只返回变化的几何和厚度信息。
+#[wasm_bindgen]
+pub struct SculptUpdate {
+    positions: Vec<f32>,
+    normals: Vec<f32>,
+    pub min_thickness_mm: f64,
+    pub crown_closed: bool,
+    pub crown_triangle_count: u32,
+}
+
+#[wasm_bindgen]
+impl SculptUpdate {
+    pub fn crown_positions(&self) -> Float32Array {
+        Float32Array::from(self.positions.as_slice())
+    }
+    pub fn crown_normals(&self) -> Float32Array {
+        Float32Array::from(self.normals.as_slice())
+    }
+}
+
 #[wasm_bindgen]
 pub struct EditMeshResult {
     positions: Vec<f32>,
@@ -2673,7 +2715,21 @@ impl CrownEditor {
 
     /// 当前编辑结果（顶点、法线、索引、包围盒、撤销状态）。
     pub fn result(&self) -> EditMeshResult {
-        let (positions, indices, normals) = mesh_to_buffers(&self.mesh);
+        self.edit_result(true)
+    }
+
+    fn edit_result(&self, with_indices: bool) -> EditMeshResult {
+        let (positions, indices, normals) = if let Some(surface) = &self.brush_surface {
+            let (positions, normals) = surface.buffers();
+            let indices = if with_indices {
+                self.mesh.triangles.as_flattened().to_vec()
+            } else {
+                Vec::new()
+            };
+            (positions, indices, normals)
+        } else {
+            mesh_to_buffers(&self.mesh)
+        };
         let bounds = self
             .mesh
             .bounds()
@@ -2736,52 +2792,104 @@ impl CrownEditor {
         strength: f64,
         smooth: bool,
     ) -> Result<EditMeshResult, JsValue> {
-        if [hit_x, hit_y, hit_z, dx, dy, dz, radius, strength]
-            .iter()
-            .any(|v| !v.is_finite())
-        {
-            return Err(JsValue::from_str("编辑参数包含非法数值"));
-        }
-        if !(0.3..=6.0).contains(&radius) {
-            return Err(JsValue::from_str("笔刷半径超出允许范围（0.3–6.0 mm）"));
-        }
-        if !(0.05..=1.0).contains(&strength) {
-            return Err(JsValue::from_str("笔刷力度超出允许范围（0.05–1.0）"));
-        }
-        let hit = DVec3::new(hit_x, hit_y, hit_z);
+        self.brush_edit(
+            if smooth { 3 } else { 0 },
+            hit_x,
+            hit_y,
+            hit_z,
+            dx,
+            dy,
+            dz,
+            radius,
+            strength,
+            &[],
+            true,
+        )
+    }
+
+    /// Warm the lazy topology and surface index when the sculpt tool opens.
+    pub fn warm_sculpt_index(&mut self) {
+        self.ensure_brush_surface();
+    }
+
+    /// Worker path for both an imported crown and an already edited shell.
+    #[allow(clippy::too_many_arguments)]
+    pub fn precision_brush(
+        &mut self,
+        mode: u8,
+        x: f64,
+        y: f64,
+        z: f64,
+        dx: f64,
+        dy: f64,
+        dz: f64,
+        radius: f64,
+        strength: f64,
+        options: &[f64],
+    ) -> Result<EditMeshResult, JsValue> {
+        self.brush_edit(mode, x, y, z, dx, dy, dz, radius, strength, options, false)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn brush_edit(
+        &mut self,
+        mode: u8,
+        x: f64,
+        y: f64,
+        z: f64,
+        dx: f64,
+        dy: f64,
+        dz: f64,
+        radius: f64,
+        strength: f64,
+        options: &[f64],
+        with_indices: bool,
+    ) -> Result<EditMeshResult, JsValue> {
+        let profile = brush::Profile::parse(options).map_err(JsValue::from_str)?;
+        let hit = DVec3::new(x, y, z);
         let delta = DVec3::new(dx, dy, dz);
-        if !smooth && delta.length() > 4.0 {
-            return Err(JsValue::from_str("单步编辑位移过大（不超过 4 mm）"));
+        if mode > 4
+            || !hit.is_finite()
+            || !delta.is_finite()
+            || delta.length() > 4.
+            || !(0.3..=6.).contains(&radius)
+            || !(0.05..=1.).contains(&strength)
+        {
+            return Err(JsValue::from_str("雕刻参数无效，请检查半径、强度和位移"));
         }
         if self.mesh.is_empty() {
             return Err(JsValue::from_str("牙冠网格为空，无法编辑"));
         }
-        if !smooth && delta.length() < 1e-9 {
-            return Ok(self.result());
+        if mode == 0 && delta.length() < 1e-9 {
+            return Ok(self.edit_result(with_indices));
         }
-        let stamp = brush::Stamp {
+        let mut moved = self.brush_moves(brush::Stamp {
+            profile,
             hit,
             delta,
             radius,
             strength,
-            mode: if smooth { 3 } else { 0 },
-        };
-        let moved = self.brush_moves(stamp);
-        tools::check_no_fold(&self.mesh, &moved)?;
-        Ok(self.commit_stroke(&moved))
+            mode,
+        });
+        if self.shell.is_some() {
+            tools::limit_deformation(&self.mesh, &mut moved);
+        }
+        if moved.is_empty() {
+            if self.shell.is_some() || !with_indices {
+                return Err(JsValue::from_str("此处为受保护区域或没有有效位移"));
+            }
+            return Ok(self.result());
+        }
+        self.brush_surface
+            .as_mut()
+            .unwrap()
+            .apply_checked(&mut self.mesh, &moved)
+            .map_err(|why| JsValue::from_str(&why))?;
+        self.commit_stroke(&moved);
+        Ok(self.edit_result(with_indices))
     }
 
-    fn commit_stroke(&mut self, moved: &[(u32, DVec3, DVec3)]) -> EditMeshResult {
-        if moved.is_empty() {
-            return self.result();
-        }
-        // 提交位移并记录撤销（同一笔内合并，只保留顶点在该笔开始时的位置）。
-        for &(i, _, target) in moved {
-            self.mesh.positions[i as usize] = target;
-        }
-        if let Some(surface) = self.brush_surface.as_mut() {
-            surface.refit(&self.mesh, moved.iter().map(|m| m.0));
-        }
+    fn commit_stroke(&mut self, moved: &[(u32, DVec3, DVec3)]) {
         let entry: Vec<(u32, DVec3)> = moved.iter().map(|&(i, old, _)| (i, old)).collect();
         if self.stroke_active {
             if self.stroke_entry_open {
@@ -2799,7 +2907,6 @@ impl CrownEditor {
         } else {
             self.push_undo(entry);
         }
-        self.result()
     }
 
     /// 烘焙一次变换到牙冠顶点：`p' = pivot + t + R(scale · (p − pivot))`。

@@ -7,6 +7,7 @@ import { PrintAssembly, type PrintLayer } from '../viewer/PrintAssembly';
 import { standardDirections, standardDistance, visibleBounds } from '../viewer/standardView';
 import { ChannelHandle } from '../viewer/ChannelHandle';
 import { BrushPreview } from '../viewer/BrushPreview';
+import { brushPick, StrokeSampler, strokeMetric, strokeSpacing, type BrushPick } from '../viewer/StrokeSampler';
 import type { ChannelPreview, Point3, Tilt } from '../lib/channel';
 import { cachedSurface, prepareSurface } from '../lib/marginSection';
 import { TransformControls } from 'three/examples/jsm/controls/TransformControls.js';
@@ -69,6 +70,8 @@ interface ViewportProps {
   brushStamp: boolean;
   deformBrush: boolean;
   sculptStrength: number;
+  sculptHardness: number;
+  sculptFalloff: 'gaussian' | 'smoothstep';
   sculptMode: boolean;
   sculptRadius: number;
   /** 任务 9：选中目标牙的叠加网格（数据修整对象，贴合主模型显示编辑结果） */
@@ -88,7 +91,7 @@ interface ViewportProps {
   onPickSeed?: (point: [number, number, number]) => void;
   onMoveHandle: (pointIndex: number, point: [number, number, number]) => void;
   onTransformChange: (t: CrownTransform) => void;
-  onSculpt: (hit: [number, number, number], delta: [number, number, number]) => void;
+  onSculpt: (hit: Point3, delta: Point3, pick?: BrushPick) => void;
   /** 一笔雕刻开始（按下）/结束（抬起），用于把多次形变合并为一条撤销记录 */
   onSculptStart: () => void;
   onSculptEnd: () => void;
@@ -118,7 +121,6 @@ interface Live extends MarginScene {
   focusObj: THREE.Mesh | null;
   /** 雕刻笔刷光标 */
   brush: BrushPreview | null;
-  deformBrush: boolean;
   modelRadius: number;
   onMarginEnd: (cancelled: boolean) => void;
   crownOuterOffset: number;
@@ -132,7 +134,7 @@ interface Live extends MarginScene {
   onPickSeed?: ViewportProps['onPickSeed'];
   onMoveHandle: (pointIndex: number, point: [number, number, number]) => void;
   onTransformChange: (t: CrownTransform) => void;
-  onSculpt: (hit: [number, number, number], delta: [number, number, number]) => void;
+  onSculpt: ViewportProps['onSculpt'];
   onSculptStart: () => void;
   onSculptEnd: () => void;
   reconBrushMode: boolean;
@@ -149,8 +151,7 @@ function disposeObject(root: THREE.Object3D) {
   });
 }
 
-function toNdc(e: MouseEvent, renderer: THREE.WebGLRenderer): THREE.Vector2 {
-  const rect = renderer.domElement.getBoundingClientRect();
+function toNdc(e: MouseEvent, renderer: THREE.WebGLRenderer, rect = renderer.domElement.getBoundingClientRect()): THREE.Vector2 {
   return new THREE.Vector2(
     ((e.clientX - rect.left) / rect.width) * 2 - 1,
     -((e.clientY - rect.top) / rect.height) * 2 + 1,
@@ -212,6 +213,8 @@ export default function Viewport({
   brushStamp,
   deformBrush = false,
   sculptStrength = 0.6,
+  sculptHardness,
+  sculptFalloff,
   sculptMode,
   sculptRadius,
   focus = null,
@@ -247,7 +250,6 @@ export default function Viewport({
     crownPivot: null,
     focusObj: null,
     brush: null,
-    deformBrush: false,
     modelRadius: 1,
     handles: [],
     marginPoints: null,
@@ -317,7 +319,6 @@ export default function Viewport({
     live.onSculptEnd = onSculptEnd;
     live.crownOuterOffset = crownOuterOffset;
     live.brushStamp = brushStamp;
-    live.deformBrush = deformBrush;
     live.sculptMode = sculptMode;
     live.sculptRadius = sculptRadius;
     live.showModel = showModel;
@@ -460,7 +461,7 @@ export default function Viewport({
     function draw() {
       frame = null;
       flushDrag();
-      if (pendingHover && lastPointer && !controls.isNavigating && controls.enabled) {
+      if (pendingHover && lastPointer && !controls.isNavigating && (controls.enabled || sculptRef.current?.stamp)) {
         pendingHover = false;
         inspectHover(lastPointer);
       }
@@ -501,9 +502,12 @@ export default function Viewport({
         offset: THREE.Vector2; moved: boolean } | null;
     } = { current: null };
     const clickRef: { current: { x: number; y: number } | null } = { current: null };
-    const sculptRef: {
-      current: { last: Point3; plane: THREE.Plane; pointerId: number } | null;
-    } = { current: null };
+    type Stroke = {
+      pointerId: number; sampler: StrokeSampler; stamp: boolean;
+      topology: THREE.BufferGeometry['index'];
+      anchor: BrushPick; plane: THREE.Plane; last: THREE.Vector3;
+    };
+    const sculptRef: { current: Stroke | null } = { current: null };
     const camDir = new THREE.Vector3();
 
     /** 把笔刷光环放到牙冠表面命中点，并按表面法线取向；无命中时隐藏。 */
@@ -553,10 +557,13 @@ export default function Viewport({
     // Sample a single cursor position per frame. Never decimate actual edits.
     function inspectHover(event: MouseEvent) {
       const cursor = toNdc(event, renderer);
-      if (Math.abs(cursor.x) > 1 || Math.abs(cursor.y) > 1) return;
       const { crownObj, focusObj, meshObj, readings, sculptMode } = live;
       const label = readingRef.current;
       if (label) label.hidden = true;
+      if (Math.abs(cursor.x) > 1 || Math.abs(cursor.y) > 1) {
+        updateBrush(null);
+        return;
+      }
       // Hover can wait for the remaining index slices. Presses and drags use
       // the complete geometry immediately, even during warmup.
       if (probe.enabled && !sculptMode) {
@@ -622,19 +629,27 @@ export default function Viewport({
       // 任务 6：雕刻模式——按住牙冠表面开始一笔雕刻
       if (st.sculptMode) {
         if (!st.crownObj || !st.crownObj.visible || !st.content) return;
-        raycaster.setFromCamera(toNdc(e, st.renderer), st.camera);
+        const cursor = toNdc(e, st.renderer);
+        raycaster.setFromCamera(cursor, st.camera);
         const hit = pickEditable(st.crownObj);
-        if (!hit) return;
-        const p = hit.point.clone().sub(st.content.position);
+        const anchor = hit && brushPick(hit);
+        if (!hit || !anchor) return;
         const normal = st.camera.getWorldDirection(camDir).clone().negate();
         const plane = new THREE.Plane().setFromNormalAndCoplanarPoint(normal, hit.point);
-        sculptRef.current = { last: [p.x, p.y, p.z], plane, pointerId: e.pointerId };
+        const spacing = strokeSpacing(st.sculptRadius);
+        const sampler = new StrokeSampler(cursor, strokeMetric(st.camera, hit.point),
+          st.brushStamp ? spacing : Math.min(spacing, 0.2));
+        const local = st.crownObj.worldToLocal(hit.point.clone());
+        sculptRef.current = {
+          last: local, anchor, sampler, stamp: st.brushStamp, plane, pointerId: e.pointerId,
+          topology: st.crownObj.geometry.index,
+        };
         e.preventDefault();
         e.stopPropagation();
         renderer.domElement.setPointerCapture(e.pointerId);
         st.controls.enabled = false;
         st.onSculptStart();
-        if (st.brushStamp) st.onSculpt([p.x, p.y, p.z], [0, 0, 0]);
+        if (st.brushStamp) st.onSculpt(local.toArray(), [0, 0, 0], anchor);
         updateBrush(hit);
         invalidate();
         return;
@@ -664,6 +679,47 @@ export default function Viewport({
       clickRef.current = { x: e.clientX, y: e.clientY };
     };
 
+    function advanceStroke(stroke: Stroke, event: PointerEvent, ending = false) {
+      const obj = live.crownObj;
+      if (!live.sculptMode || !obj?.visible || live.brushStamp !== stroke.stamp ||
+          obj.geometry.index !== stroke.topology) return;
+      const rect = renderer.domElement.getBoundingClientRect();
+      if (!rect.width || !rect.height) return;
+      const emit = (cursor: THREE.Vector2) => {
+        if (stroke.stamp && (Math.abs(cursor.x) > 1 || Math.abs(cursor.y) > 1)) return;
+        raycaster.setFromCamera(cursor, camera);
+        if (stroke.stamp) {
+          // A chord between surface hits could cut through a cusp or bridge a gap.
+          const hit = pickEditable(obj);
+          const pick = hit && brushPick(hit);
+          if (hit && pick) live.onSculpt(obj.worldToLocal(hit.point.clone()).toArray(), [0, 0, 0], pick);
+          return;
+        }
+        // A pull keeps its original material point, including off the silhouette.
+        const next = raycaster.ray.intersectPlane(stroke.plane, new THREE.Vector3());
+        if (!next) return;
+        obj.worldToLocal(next);
+        const delta = next.clone().sub(stroke.last);
+        if (delta.length() < 1e-7) return;
+        live.onSculpt(stroke.last.toArray(), delta.toArray(), stroke.anchor);
+        stroke.last.copy(next);
+        brush.position.copy(next);
+      };
+      for (const point of event.getCoalescedEvents?.() ?? []) {
+        stroke.sampler.append(toNdc(point, renderer, rect), emit);
+      }
+      const cursor = toNdc(event, renderer, rect);
+      stroke.sampler.append(cursor, emit);
+      // Flush the actual release position for pulls. A full-strength dab
+      // below the spacing threshold would double a short click.
+      if (ending && !stroke.stamp) emit(cursor);
+      if (!ending && stroke.stamp) {
+        lastPointer = event;
+        pendingHover = true;
+      }
+      invalidate();
+    }
+
     const onPointerMove = (e: PointerEvent) => {
       const st = liveRef.current;
       if (!e.isPrimary) return;
@@ -681,42 +737,7 @@ export default function Viewport({
       const sculpt = sculptRef.current;
       if (sculpt) {
         if (e.pointerId !== sculpt.pointerId) return;
-        raycaster.setFromCamera(toNdc(e, st.renderer), st.camera);
-        let next: THREE.Vector3 | null = null;
-        let hit: THREE.Intersection | null = null;
-        // A local pull stays at the depth where it began. Crossing a cusp
-        // must not introduce a sudden jump along the viewing direction.
-        if (!st.deformBrush && st.crownObj?.visible) {
-          hit = pickEditable(st.crownObj);
-          if (hit) next = hit.point.clone().sub(st.content.position);
-        }
-        if (!next) {
-          // 拖出牙冠轮廓时在过起始点的相机朝向平面上继续移动
-          const p = raycaster.ray.intersectPlane(sculpt.plane, new THREE.Vector3());
-          if (!p) return;
-          next = p.sub(st.content.position);
-        }
-        const delta: [number, number, number] = [
-          next.x - sculpt.last[0],
-          next.y - sculpt.last[1],
-          next.z - sculpt.last[2],
-        ];
-        if (
-          Math.hypot(delta[0], delta[1], delta[2]) >
-          (st.brushStamp ? Math.max(st.sculptRadius * 0.13, 0.08) : 0.02)
-        ) {
-          if (hit || !st.brushStamp)
-            st.onSculpt(
-              st.brushStamp
-                ? [next.x, next.y, next.z]
-                : [sculpt.last[0], sculpt.last[1], sculpt.last[2]],
-              delta,
-            );
-          sculpt.last = [next.x, next.y, next.z];
-        }
-        if (st.deformBrush) brush.position.copy(next);
-        else updateBrush(hit);
-        invalidate();
+        advanceStroke(sculpt, e);
         e.preventDefault();
         return;
       }
@@ -758,6 +779,7 @@ export default function Viewport({
       } else if (e.target === renderer.domElement && e.pointerType !== 'touch') lastPointer = e;
       if (sculptRef.current) {
         if (e.pointerId !== sculptRef.current.pointerId) return;
+        if (e.type !== 'pointercancel') advanceStroke(sculptRef.current, e, true);
         sculptRef.current = null;
         if (renderer.domElement.hasPointerCapture(e.pointerId)) renderer.domElement.releasePointerCapture(e.pointerId);
         if (st.controls) st.controls.enabled = true;
@@ -1501,10 +1523,10 @@ export default function Viewport({
     const brush = live.brush;
     if (!brush) return;
     brush.scale.setScalar(Math.max(sculptRadius, 0.05));
-    brush.settings(deformBrush, sculptStrength);
+    brush.settings(deformBrush, sculptStrength, sculptHardness, sculptFalloff);
     if (!sculptMode || !crown || !showCrown) brush.visible = false;
     else live.refreshHover?.();
-  }, [sculptMode, sculptRadius, sculptStrength, deformBrush, crown, showCrown]);
+  }, [sculptMode, sculptRadius, sculptStrength, sculptHardness, sculptFalloff, deformBrush, crown, showCrown]);
 
   // 任务 9：选中目标牙叠加网格（数据修整对象；稍微偏移深度避免与原网格 z-fighting）
   useEffect(() => {

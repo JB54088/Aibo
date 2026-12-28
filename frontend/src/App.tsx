@@ -95,8 +95,10 @@ interface FileInfo {
 
 /** 导入用途：预备体扫描（设计牙冠）或已有牙冠模型（直接编辑）。 */
 type ImportMode = 'prep' | 'crown';
-/** 导入牙冠编辑笔刷：拖动形变 / 平滑。 */
-type BrushKind = 'drag' | 'smooth';
+/** 顺序与 Rust 中的雕刻模式编号一致，导入冠与生成冠共用。 */
+const brushKinds = ['drag','add','remove','smooth','flatten'] as const;
+type BrushKind = typeof brushKinds[number];
+type BrushPick = [number, number, number, number];
 
 /** 正在直接编辑的导入牙冠网格（坐标保持导入时的模型坐标系，毫米）。 */
 interface EditCrown {
@@ -219,6 +221,9 @@ type SculptQueueItem =
   | {
       kind: 'stroke';
       mode: number;
+      pick?: BrushPick;
+      hardness: number;
+      falloff: 'gaussian' | 'smoothstep';
       hit: [number, number, number];
       delta: [number, number, number];
       radius: number;
@@ -390,9 +395,10 @@ export default function App() {
   const [crownBrush, setCrownBrush] = useState(1);
   const [sculptMode, setSculptMode] = useState(false);
   const [brushSettings, setBrushSettings] = useState(() =>
-    Array.from({length: 5}, () => ({radius: 1.6, strength: 0.6})));
-  const brushIndex = importMode === 'crown' ? (brushKind === 'drag' ? 0 : 3) : crownBrush;
-  const {radius: sculptRadius, strength: sculptStrength} = brushSettings[brushIndex];
+    brushKinds.map(() => ({radius: 1.6, strength: 0.6, hardness: 0.5,
+      falloff: 'gaussian' as 'gaussian' | 'smoothstep'})));
+  const brushIndex = importMode === 'crown' ? brushKinds.indexOf(brushKind) : crownBrush;
+  const {radius: sculptRadius, strength: sculptStrength, hardness, falloff} = brushSettings[brushIndex];
   const updateBrush = (change: Partial<typeof brushSettings[number]>) =>
     setBrushSettings(all => all.map((b, i) => i === brushIndex ? {...b, ...change} : b));
   const setSculptRadius = (radius: number) => updateBrush({radius});
@@ -486,10 +492,7 @@ export default function App() {
   const params = { gridStep, plan };
   const paramsRef = useRef(params);
   paramsRef.current = params;
-  const sculptRadiusRef = useRef(sculptRadius);
-  sculptRadiusRef.current = sculptRadius;
-  const sculptStrengthRef = useRef(sculptStrength);
-  sculptStrengthRef.current = sculptStrength;
+  const strokeProfile = useRef({mode:brushIndex, ...brushSettings[brushIndex]});
   const sculptQueueRef = useRef<SculptQueueItem[]>([]);
   const sculptRunningRef = useRef(false);
   const sculptEpochRef = useRef(0);
@@ -502,8 +505,6 @@ export default function App() {
   const pickTokenRef = useRef(0);
   const importModeRef = useRef(importMode);
   importModeRef.current = importMode;
-  const brushKindRef = useRef(brushKind);
-  brushKindRef.current = brushKind;
   /** 任务 8：上传的完整源网格（多壳体牙冠编辑时用于重新选择目标牙冠） */
   const sourceMeshRef = useRef<OpenStlResult | null>(null);
   /** 牙冠模型编辑面板（载入牙冠后自动滚动到该面板，让编辑控件像工具面板一样直接可见） */
@@ -602,6 +603,15 @@ export default function App() {
         : null;
   const editSculptEnabled =
     importMode === 'crown' && !!editCrown && sculptMode && !editBusy && !transformBusy;
+
+  // Build connectivity in the worker while the user is choosing a brush.
+  // Changes of topology invalidate it. Dabs only replace XYZ and normals.
+  const activeBrushIndex = (editSculptEnabled || sculptEnabled) ? crownBuffers?.indices : undefined;
+  useEffect(() => {
+    if (activeBrushIndex) void clientRef.current?.call('warm_sculpt_index').catch(() => {
+      // The first dab will retry initialization and expose any failure.
+    });
+  }, [activeBrushIndex]);
 
   // 导入牙冠编辑模式下的变换枢轴（打开 / 重置时按原始包围盒中心固定）
   const activeCrownPivot = importMode === 'crown' ? editPivot : crownPivot;
@@ -2729,6 +2739,7 @@ export default function App() {
         const item = sculptQueueRef.current.shift()!;
         const crownMode = importModeRef.current === 'crown';
         if (item.kind === 'begin') {
+          strokeDirtyRef.current = false;
           try {
             await client.call<boolean>(crownMode ? 'crown_sculpt_begin' : 'sculpt_begin_stroke');
           } catch {
@@ -2749,11 +2760,12 @@ export default function App() {
           continue;
         }
         const request=liveRequestRef.current;
+        const {kind: _kind, ...sample} = item;
         if (!crownMode && crownOverride) {
           try {
             const res = await client.call<EditResult>('shell_brush', {
               live:request,
-              hit:item.hit, delta:item.delta, mode:item.mode, radius:item.radius, strength:item.strength,
+              ...sample,
             });
             if (epoch !== sculptEpochRef.current) return;
             setLive(prev=>liveOverlay(request,res.positions,res.live,prev));
@@ -2766,15 +2778,10 @@ export default function App() {
           continue;
         }
         if (crownMode) {
-          // 任务 8：导入牙冠的真实顶点编辑（拖动形变 / 平滑），撤销步数由算法返回
           try {
             const res = await client.call<EditResult>('crown_sculpt', {
               live:request,
-              hit: item.hit,
-              delta: item.delta,
-              radius: item.radius,
-              strength: item.strength,
-              smooth: brushKindRef.current === 'smooth',
+              ...sample,
             });
             if (epoch !== sculptEpochRef.current) return;
             setLive(prev=>liveOverlay(request,res.positions,res.live,prev));
@@ -2782,7 +2789,6 @@ export default function App() {
             setSculptStatus(null);
           } catch (err) {
             if (epoch !== sculptEpochRef.current) return;
-            sculptQueueRef.current.length = 0;
             setSculptStatus(err instanceof Error ? err.message : String(err));
           }
           continue;
@@ -2790,11 +2796,7 @@ export default function App() {
         try {
           const res = await client.call<SculptResult>('sculpt_crown', {
             live:request,
-            mode: item.mode,
-            hit: item.hit,
-            delta: item.delta,
-            radius: item.radius,
-            strength: item.strength,
+            ...sample,
           });
           if (epoch !== sculptEpochRef.current) return;
           setLive(prev=>liveOverlay(request,res.crownPositions,res.live,prev));
@@ -2817,11 +2819,7 @@ export default function App() {
           );
         } catch (err) {
           if (epoch !== sculptEpochRef.current) return;
-          if (strokeDirtyRef.current) {
-            strokeDirtyRef.current = false;
-            setSculptSteps((n) => n + 1);
-          }
-          sculptQueueRef.current.length = 0;
+          // Reject this dab only. The stroke end still commits earlier edits.
           setSculptStatus(err instanceof Error ? err.message : String(err));
         }
       }
@@ -2834,20 +2832,13 @@ export default function App() {
 
   const handleSculptStart = () => {
     setStrokeActive(true);
-    strokeDirtyRef.current = false;
+    strokeProfile.current = {mode:brushIndex, ...brushSettings[brushIndex]};
     sculptQueueRef.current.push({ kind: 'begin' });
     void drainSculptQueue();
   };
 
-  const handleSculpt = (hit: [number, number, number], delta: [number, number, number]) => {
-    sculptQueueRef.current.push({
-      kind: 'stroke',
-      mode: crownBrush,
-      hit,
-      delta,
-      radius: sculptRadiusRef.current,
-      strength: sculptStrengthRef.current,
-    });
+  const handleSculpt = (hit: [number, number, number], delta: [number, number, number], pick?:BrushPick) => {
+    sculptQueueRef.current.push({kind:'stroke', ...strokeProfile.current, hit, delta, pick});
     void drainSculptQueue();
   };
 
@@ -3733,7 +3724,29 @@ export default function App() {
     const next={...plan,...contactDraft};
     void runDesign(next);
   };
-  const sliders=<BrushControls radius={sculptRadius} strength={sculptStrength} setRadius={setSculptRadius} setStrength={setSculptStrength}/>;
+  const brushButtons = <div className="brush-grid" role="group" aria-label="牙冠笔刷">
+    {['添加','去除','平滑','压平'].map((label,i)=>
+      <button key={label} disabled={locked} data-testid={'brush-'+brushKinds[i+1]}
+        aria-pressed={brushIndex===i+1 && sculptMode}
+        onClick={()=>{
+          if (direct) setBrushKind(brushKinds[i+1]);
+          else setCrownBrush(i+1);
+          if (!sculptMode) toggleSculptMode();
+        }}>
+        <BrushIcon index={i}/>{label}
+      </button>)}
+  </div>;
+  const sliders = <>
+    <BrushControls radius={sculptRadius} strength={sculptStrength} setRadius={setSculptRadius} setStrength={setSculptStrength}/>
+    <label className="brush-field">硬度<input type="range" min="0" max="1" step="0.05"
+      aria-label="笔刷硬度" data-testid="sculpt-hardness" value={hardness} disabled={strokeActive}
+      onChange={e=>updateBrush({hardness:+e.target.value})}/>
+      <output>{Math.round(hardness*100)}%</output></label>
+    <div className="switch-row" role="group" aria-label="笔刷衰减">衰减
+      <button disabled={strokeActive} aria-pressed={falloff==='gaussian'} onClick={()=>updateBrush({falloff:'gaussian'})}>高斯</button>
+      <button disabled={strokeActive} aria-pressed={falloff==='smoothstep'} onClick={()=>updateBrush({falloff:'smoothstep'})}>平滑阶跃</button>
+    </div>
+  </>;
   const showMissing =
     tool !== 'export' && tool !== 'result' && (group === 0 ? needTarget : !crownBuffers);
   const status =
@@ -3980,7 +3993,9 @@ export default function App() {
               colorArch={!!design && !trimView && !inOverview && !inspectBoth}
               opposingSource={oppositeIndex}
               crownOuterOffset={editCrown?.outerOffset ?? crownOverride?.outerOffset ?? design?.innerVertexCount ?? 0}
-              brushStamp={!direct && crownBrush !== 0}
+              brushStamp={brushIndex !== 0}
+              sculptHardness={hardness}
+              sculptFalloff={falloff}
               deformBrush={brushIndex === 0}
               sculptStrength={sculptStrength}
               axisVector={tool === 'axis' ? axis : null}
@@ -4953,7 +4968,7 @@ export default function App() {
                     <>
                       {editCrown ? (
                         <div className="transform-box" data-testid="sculpt-panel">
-                          <h3>局部编辑（笔刷形变 / 平滑）</h3>
+                          <h3>局部编辑</h3>
                           <div className="mode-row">
                             <button
                               type="button"
@@ -4965,56 +4980,14 @@ export default function App() {
                               {sculptMode ? '编辑中（点击退出）' : '开启编辑笔刷'}
                             </button>
                           </div>
-                          <div className="mode-row" role="group" aria-label="笔刷类型">
-                            <button
-                              type="button"
-                              className={`btn mode${brushKind === 'drag' ? ' active' : ''}`}
-                              data-testid="brush-drag"
-                              onClick={() => setBrushKind('drag')}
-                            >
-                              拖动形变
-                            </button>
-                            <button
-                              type="button"
-                              className={`btn mode${brushKind === 'smooth' ? ' active' : ''}`}
-                              data-testid="brush-smooth"
-                              onClick={() => setBrushKind('smooth')}
-                            >
-                              平滑表面
-                            </button>
-                          </div>
-                          <label className="field">
-                            <span>笔刷半径 (mm)</span>
-                            <input
-                              type="number"
-                              step="0.1"
-                              min="0.3"
-                              max="6"
-                              data-testid="sculpt-radius"
-                              value={sculptRadius}
-                              onChange={(e) => {
-                                const v = Number(e.target.value);
-                                if (!Number.isFinite(v)) return;
-                                setSculptRadius(Math.min(6, Math.max(0.3, v)));
-                              }}
-                            />
-                          </label>
-                          <label className="field">
-                            <span>笔刷力度 (0.05–1)</span>
-                            <input
-                              type="number"
-                              step="0.05"
-                              min="0.05"
-                              max="1"
-                              data-testid="sculpt-strength"
-                              value={sculptStrength}
-                              onChange={(e) => {
-                                const v = Number(e.target.value);
-                                if (!Number.isFinite(v)) return;
-                                setSculptStrength(Math.min(1, Math.max(0.05, v)));
-                              }}
-                            />
-                          </label>
+                          {brushButtons}
+                          <button className="brush-state" data-testid="brush-drag" disabled={locked}
+                            aria-pressed={brushKind === 'drag' && sculptMode}
+                            onClick={()=>{setBrushKind('drag');if (!sculptMode) toggleSculptMode();}}>
+                            {brushKind === 'drag' && sculptMode ? '当前工具 · 拖动形变' : '拖动形变'}
+                          </button>
+                          {sliders}
+                          {!editCrown.outerOffset && <p className="hint">未识别内冠分区，仅按命中面限制范围。请避开内壁和颈缘，编辑后复核壁厚。</p>}
                           <div className="kv">
                             <span className="k">编辑状态</span>
                             <span className="v" data-testid="sculpt-state">
@@ -5053,20 +5026,13 @@ export default function App() {
                             </button>
                           </div>
                           <p className="hint">
-                            拖动形变：按住牙冠表面拖动即可推 / 拉顶点；平滑：在表面拖动抹平局部起伏。
-                            真实网格形变，按下→抬起为一笔，可逐笔撤销；导致网格折叠的幅度会被拒绝。
+                            添加和去除沿牙面法线调整材料。平滑减弱起伏，压平将选区移向局部拟合平面。
+                            每次按下到松开可撤销一次。检测到翻面或自交时会拦截该次采样。
                           </p>
                         </div>
                       ) : design ? (
                         <div className="transform-box" data-testid="sculpt-panel">
-                          <div className="brush-grid" role="group" aria-label="牙冠笔刷">
-                            {['添加','去除','光滑','平滑'].map((label,i)=>
-                              <button key={label} disabled={locked}
-                                aria-pressed={crownBrush===i+1 && sculptMode}
-                                onClick={()=>{setCrownBrush(i+1);if(!sculptMode) toggleSculptMode()}}>
-                                <BrushIcon index={i}/>{label}
-                              </button>)}
-                          </div>
+                          {brushButtons}
                           {sliders}
                           <Stepper label="邻接距离" value={+contactDraft.proximal} min={-0.5} max={1}
                             change={n=>setContactDraft(d=>({...d,proximal:n.toFixed(2)}))}/>

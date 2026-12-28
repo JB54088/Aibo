@@ -866,7 +866,7 @@ fn folds(old: DVec3, a: DVec3, b: DVec3, c: DVec3) -> bool {
 /// Thin triangles near a cusp can invert even for a small normal offset.
 /// Backtrack only vertices incident to an invalid face, then check the
 /// entire trial again. Never mutate the mesh or history during this search.
-fn limit_deformation(mesh: &TriMesh, moved: &mut Vec<(u32, DVec3, DVec3)>) {
+pub(super) fn limit_deformation(mesh: &TriMesh, moved: &mut Vec<(u32, DVec3, DVec3)>) {
     let mut trial = mesh.positions.clone();
     let mut active = vec![false; trial.len()];
     for &(i, _, target) in moved.iter() {
@@ -959,7 +959,7 @@ impl CrownEditor {
         locked
     }
 
-    pub(super) fn brush_moves(&mut self, stamp: super::brush::Stamp) -> Vec<(u32, DVec3, DVec3)> {
+    pub(super) fn ensure_brush_surface(&mut self) {
         if self.brush_surface.is_none() {
             if self.shell.is_none() {
                 self.imported_guard = self.imported_shell();
@@ -972,6 +972,10 @@ impl CrownEditor {
                 &self.anchors,
             ));
         }
+    }
+
+    pub(super) fn brush_moves(&mut self, stamp: super::brush::Stamp) -> Vec<(u32, DVec3, DVec3)> {
+        self.ensure_brush_surface();
         let surface = self.brush_surface.as_mut().unwrap();
         let mut moved = surface.proposals(&self.mesh, stamp);
         if let Some(g) = self.shell.as_ref().or(self.imported_guard.as_ref()) {
@@ -1578,31 +1582,10 @@ impl CrownEditor {
         radius: f64,
         strength: f64,
     ) -> Result<EditMeshResult, JsValue> {
-        let hit = DVec3::new(x, y, z);
-        let delta = DVec3::new(dx, dy, dz);
-        if self.shell.is_none()
-            || mode > 4
-            || !hit.is_finite()
-            || !delta.is_finite()
-            || delta.length() > 4.
-            || !(0.3..=6.).contains(&radius)
-            || !(0.05..=1.).contains(&strength)
-        {
-            return Err(JsValue::from_str("雕刻参数无效"));
+        if self.shell.is_none() {
+            return Err(JsValue::from_str("牙冠编辑已失效"));
         }
-        let mut moved = self.brush_moves(super::brush::Stamp {
-            hit,
-            delta,
-            radius,
-            strength,
-            mode,
-        });
-        limit_deformation(&self.mesh, &mut moved);
-        if moved.is_empty() {
-            return Err(JsValue::from_str("此处为受保护区域或没有有效位移"));
-        }
-        check_no_fold(&self.mesh, &moved)?;
-        Ok(self.commit_stroke(&moved))
+        self.brush_edit(mode,x,y,z,dx,dy,dz,radius,strength,&[],true)
     }
 
     /// 冠编辑：螺丝通道（种植上部结构螺丝就位通道）。

@@ -1,5 +1,5 @@
-//! Crown brushes share one local surface search. The BVH picks a triangle,
-//! then a bounded edge walk follows only that sheet of the mesh.
+//! Crown brushes share one local surface search. A ray hit (or a BVH
+//! closest point for XYZ-only clients) seeds a bounded edge walk.
 use super::{Bvh, DVec3, SCULPT_LOCK_DISTANCE_MM, TriMesh, point_polyline_distance};
 use dentcraft_mesh::VertexAdjacency;
 use std::cmp::Reverse;
@@ -11,7 +11,74 @@ pub(super) fn merge_undo(stroke: &mut Vec<(u32, DVec3)>, dab: Vec<(u32, DVec3)>)
     stroke.extend(dab.into_iter().filter(|m| recorded.insert(m.0)));
 }
 
+#[derive(Clone, Copy)]
+pub(super) struct Profile {
+    hardness: f64,
+    smoothstep: bool,
+    // Preserve the actual ray hit across asynchronous dabs. The closest
+    // sheet to the old XYZ can change once the previous dab is applied.
+    pick: Option<(u32, DVec3)>,
+}
+
+impl Default for Profile {
+    fn default() -> Self {
+        Self {
+            hardness: 0.5,
+            smoothstep: false,
+            pick: None,
+        }
+    }
+}
+
+impl Profile {
+    pub fn parse(args: &[f64]) -> Result<Self, &'static str> {
+        if args.is_empty() {
+            return Ok(Self::default());
+        }
+        if !matches!(args.len(), 2 | 6)
+            || !args.iter().all(|v| v.is_finite())
+            || !(0.0..=1.0).contains(&args[0])
+            || !matches!(args[1], 0.0 | 1.0)
+        {
+            return Err("笔刷硬度或衰减参数无效");
+        }
+        let pick = if args.len() == 6 {
+            let w = DVec3::from_slice(&args[3..]);
+            if args[2] != args[2] as u32 as f64
+                || w.min_element() < -1e-5
+                || (w.element_sum() - 1.).abs() > 1e-5
+            {
+                return Err("笔刷命中坐标无效");
+            }
+            let w = w.max(DVec3::ZERO);
+            Some((args[2] as u32, w / w.element_sum()))
+        } else {
+            None
+        };
+        Ok(Self {
+            hardness: args[0],
+            smoothstep: args[1] == 1.,
+            pick,
+        })
+    }
+
+    fn weight(self, t: f64) -> f64 {
+        // Neutral 50% is the original Gaussian. Compress its shoulder at
+        // high hardness; at low hardness narrow the core without a cusp.
+        let h = 2. * self.hardness - 1.;
+        let core = 0.7 * h.max(0.);
+        let u = ((t - core) / (1. - core)).clamp(0., 1.);
+        let u = u * (1. - h.min(0.) * (1. - u));
+        if self.smoothstep {
+            1. - smooth(u)
+        } else {
+            falloff(u)
+        }
+    }
+}
+
 pub(super) struct Stamp {
+    pub profile: Profile,
     pub mode: u8,
     pub hit: DVec3,
     pub delta: DVec3,
@@ -92,6 +159,9 @@ pub(super) struct Surface {
     adjacency: VertexAdjacency,
     walk: Walk,
     mask: Vec<f64>,
+    offset: usize,
+    positions: Vec<f32>,
+    normals: Vec<f32>,
     // Closest anatomical anchor and its protection in the reference mesh.
     landmarks: Vec<Option<(usize, f64)>>,
 }
@@ -133,16 +203,110 @@ impl Surface {
             walk,
             mask,
             landmarks,
+            offset,
+            positions: mesh
+                .positions
+                .iter()
+                .flat_map(|p| p.as_vec3().to_array())
+                .collect(),
+            normals: mesh
+                .vertex_normals()
+                .iter()
+                .flat_map(|n| n.as_vec3().to_array())
+                .collect(),
+        }
+    }
+
+    pub fn buffers(&self) -> (Vec<f32>, Vec<f32>) {
+        (self.positions.clone(), self.normals.clone())
+    }
+
+    fn incident(&self, moved: impl IntoIterator<Item = u32>) -> Vec<u32> {
+        let mut faces: Vec<_> = moved
+            .into_iter()
+            .flat_map(|v| self.adjacency.faces(v).iter().copied())
+            .collect();
+        faces.sort_unstable();
+        faces.dedup();
+        faces
+    }
+
+    fn update_buffers(&mut self, mesh: &TriMesh, faces: &[u32]) {
+        let mut ring: Vec<_> = faces
+            .iter()
+            .flat_map(|&f| mesh.triangles[f as usize])
+            .collect();
+        ring.sort_unstable();
+        ring.dedup();
+        for v in ring {
+            let k = 3 * v as usize;
+            let n = self.normal(mesh, v);
+            let n = if n == DVec3::ZERO { DVec3::Z } else { n };
+            self.positions[k..k + 3]
+                .copy_from_slice(&mesh.positions[v as usize].as_vec3().to_array());
+            self.normals[k..k + 3].copy_from_slice(&n.as_vec3().to_array());
         }
     }
 
     pub fn refit(&mut self, mesh: &TriMesh, moved: impl IntoIterator<Item = u32>) {
-        self.bvh.refit(
-            mesh,
-            moved
-                .into_iter()
-                .flat_map(|v| self.adjacency.faces(v).iter().copied()),
-        );
+        let faces = self.incident(moved);
+        self.bvh.refit(mesh, faces.iter().copied());
+        self.update_buffers(mesh, &faces);
+    }
+
+    // Test the final coordinates, including collisions between two moving
+    // faces. Restore geometry AND refitted nodes before reporting a failure.
+    pub fn apply_checked(
+        &mut self,
+        mesh: &mut TriMesh,
+        moves: &[(u32, DVec3, DVec3)],
+    ) -> Result<(), String> {
+        use crate::intersections::{bounds, collision, overlaps};
+        let faces = self.incident(moves.iter().map(|m| m.0));
+        let old: Vec<_> = faces
+            .iter()
+            .map(|&f| mesh.triangle_cross(f as usize))
+            .collect();
+        for &(i, _, q) in moves {
+            mesh.positions[i as usize] = q;
+        }
+        if faces.iter().zip(old).any(|(&f, n)| {
+            let next = mesh.triangle_cross(f as usize);
+            !next.is_finite() || next.length_squared() < 1e-24 || next.dot(n) <= 0.
+        }) {
+            for &(i, p, _) in moves {
+                mesh.positions[i as usize] = p;
+            }
+            return Err("雕刻会导致网格折叠，请减小力度或笔刷半径后重试".into());
+        }
+        self.bvh.refit(mesh, faces.iter().copied());
+        for &i in &faces {
+            let a = mesh.triangle(i as usize);
+            let region = bounds(a);
+            let mut other = None;
+            self.bvh.visit_aabb(&region, |j| {
+                if i == j || (j < i && faces.binary_search(&j).is_ok()) {
+                    return false;
+                }
+                let b = mesh.triangle(j as usize);
+                if overlaps(region, bounds(b)) && collision(a, b) {
+                    other = Some(j);
+                    return true;
+                }
+                false
+            });
+            if let Some(j) = other {
+                for &(v, p, _) in moves {
+                    mesh.positions[v as usize] = p;
+                }
+                self.bvh.refit(mesh, faces.iter().copied());
+                return Err(format!(
+                    "此操作会导致网格自交（面 {i} 与 {j}），未应用。请减小位移或笔刷力度"
+                ));
+            }
+        }
+        self.update_buffers(mesh, &faces);
+        Ok(())
     }
 
     pub fn normal(&self, mesh: &TriMesh, vertex: u32) -> DVec3 {
@@ -155,35 +319,46 @@ impl Surface {
     }
 
     pub fn proposals(&mut self, mesh: &TriMesh, stamp: Stamp) -> Vec<(u32, DVec3, DVec3)> {
-        let Some(hit) = self.bvh.closest_point(mesh, stamp.hit) else {
-            return Vec::new();
+        let (face, center) = if let Some((face, w)) = stamp.profile.pick {
+            if face as usize >= mesh.triangles.len() {
+                return Vec::new();
+            }
+            let [a, b, c] = mesh.triangle(face as usize);
+            (face, a * w.x + b * w.y + c * w.z)
+        } else {
+            let Some(hit) = self.bvh.closest_point(mesh, stamp.hit) else {
+                return Vec::new();
+            };
+            if hit.distance >= stamp.radius {
+                return Vec::new();
+            }
+            (hit.triangle, hit.point)
         };
-        if hit.distance >= stamp.radius {
+        let triangle = mesh.triangles[face as usize];
+        if triangle.iter().any(|&v| (v as usize) < self.offset) {
             return Vec::new();
         }
-        let triangle = mesh.triangles[hit.triangle as usize];
-        let seeds = triangle.map(|v| {
-            let i = v as usize;
-            (i, mesh.positions[i].distance(hit.point))
-        });
+        let axis = mesh.triangle_cross(face as usize).normalize_or_zero();
+        let seeds = triangle.map(|v| (v as usize, mesh.positions[v as usize].distance(center)));
+        let angle = |i: usize| {
+            let n = DVec3::from_slice(&[
+                self.normals[3 * i] as f64,
+                self.normals[3 * i + 1] as f64,
+                self.normals[3 * i + 2] as f64,
+            ]);
+            n.dot(axis)
+        };
+        // A back-facing vertex must not be a bridge to another surface.
         self.walk
             .run(mesh, &self.adjacency, seeds, stamp.radius, |i| {
-                self.mask[i] > 0.
+                self.mask[i] > 0. && angle(i) > 0.
             });
-        let plane = if stamp.mode == 4 {
-            let nearest = seeds
-                .into_iter()
-                .min_by(|a, b| a.1.total_cmp(&b.1))
-                .unwrap()
-                .0;
-            self.normal(mesh, nearest as u32)
-        } else {
-            DVec3::ZERO
-        };
         let mut active = Vec::new();
         for &i in &self.walk.reached {
-            let mut weight =
-                stamp.strength * self.mask[i] * falloff(self.walk.distance[i] / stamp.radius);
+            let mut weight = stamp.strength
+                * self.mask[i]
+                * smooth(angle(i) * 2.)
+                * stamp.profile.weight(self.walk.distance[i] / stamp.radius);
             if let Some((seed, protection)) = self.landmarks[i] {
                 // A stroke centred deliberately on a tip can still edit it.
                 // Neighbouring tips, fossae and contact landmarks stay anchored.
@@ -194,8 +369,13 @@ impl Surface {
                 active.push((i as u32, weight));
             }
         }
+        let plane = if stamp.mode == 4 {
+            fitted_plane(mesh, &active, center, axis)
+        } else {
+            (center, axis)
+        };
         let smoothed = (stamp.mode == 3).then(|| self.taubin(mesh, &active));
-        active
+        let mut moves: Vec<_> = active
             .into_iter()
             .enumerate()
             .filter_map(|(j, (v, weight))| {
@@ -204,13 +384,45 @@ impl Surface {
                     1 => self.normal(mesh, v) * 0.055,
                     2 => self.normal(mesh, v) * -0.055,
                     3 => smoothed.as_ref().unwrap()[j] - p,
-                    4 => plane * (hit.point - p).dot(plane).clamp(-0.08, 0.08),
+                    4 => plane.1 * (plane.0 - p).dot(plane.1).clamp(-0.08, 0.08),
                     _ => stamp.delta,
                 };
                 let target = p + motion * weight;
                 (target.distance(p) > 1e-7).then_some((v, p, target))
             })
-            .collect()
+            .collect();
+        if stamp.mode != 0 || (stamp.profile.pick.is_some() && stamp.delta.length() <= 0.201) {
+            self.limit_step(mesh, &mut moves);
+        }
+        moves
+    }
+
+    // Extremely narrow facets at a cusp can invert under normal displacement.
+    // Backtrack a whole dab uniformly to avoid a ridge along a clipped vertex.
+    // This precedes wall constraints. apply_checked still tests the final mesh.
+    fn limit_step(&self, mesh: &TriMesh, moves: &mut Vec<(u32, DVec3, DVec3)>) {
+        let faces = self.incident(moves.iter().map(|m| m.0));
+        let displacements: HashMap<_, _> = moves.iter().map(|&(i, p, q)| (i, q - p)).collect();
+        let mut scale = 1.;
+        for _ in 0..12 {
+            if faces.iter().all(|&f| {
+                let [a, b, c] = mesh.triangles[f as usize].map(|i| {
+                    let p = mesh.positions[i as usize];
+                    p + displacements.get(&i).copied().unwrap_or_default() * scale
+                });
+                let n = mesh.triangle_cross(f as usize);
+                (b - a).cross(c - a).dot(n) > 0.1 * n.length_squared()
+            }) {
+                break;
+            }
+            scale *= 0.5;
+        }
+        if scale < 1. {
+            for (_, p, q) in moves.iter_mut() {
+                *q = p.lerp(*q, scale);
+            }
+            moves.retain(|(_, p, q)| p.distance(*q) > 1e-7);
+        }
     }
 
     // Extract the touched one-rings. The locked halo gives every active vertex
@@ -247,6 +459,44 @@ impl Surface {
     }
 }
 
+// Weighted least-squares fit z = ax + by + c in the hit tangent frame.
+// Center first to avoid losing precision far from the scanner origin.
+fn fitted_plane(mesh: &TriMesh, active: &[(u32, f64)], center: DVec3, n: DVec3) -> (DVec3, DVec3) {
+    let mass: f64 = active.iter().map(|v| v.1).sum();
+    if active.len() < 3 || mass <= 1e-12 {
+        return (center, n);
+    }
+    let origin = center
+        + active
+            .iter()
+            .map(|&(i, w)| (mesh.positions[i as usize] - center) * w)
+            .sum::<DVec3>()
+            / mass;
+    let x = n.any_orthonormal_vector();
+    let y = n.cross(x);
+    let (mut xx, mut xy, mut yy, mut xz, mut yz) = (0., 0., 0., 0., 0.);
+    for &(i, w) in active {
+        let d = mesh.positions[i as usize] - origin;
+        let (u, v, z) = (d.dot(x), d.dot(y), d.dot(n));
+        xx += w * u * u;
+        xy += w * u * v;
+        yy += w * v * v;
+        xz += w * u * z;
+        yz += w * v * z;
+    }
+    let det = xx * yy - xy * xy;
+    if det <= 1e-10 * (xx + yy).powi(2) {
+        return (center, n);
+    }
+    (
+        origin,
+        (n - x * ((yy * xz - xy * yz) / det) - y * ((xx * yz - xy * xz) / det)).normalize(),
+    )
+}
+
+#[cfg(test)]
+mod bench;
+
 #[cfg(test)]
 mod tests {
     use super::super::{ImportedMesh, make_crown_editor};
@@ -254,12 +504,95 @@ mod tests {
 
     fn stamp(hit: DVec3, radius: f64) -> Stamp {
         Stamp {
+            profile: Profile::default(),
             mode: 0,
             hit,
             delta: DVec3::Z * 0.02,
             radius,
             strength: 1.,
         }
+    }
+
+    #[test]
+    fn profile_is_monotone_and_input_is_checked() {
+        for curve in [0., 1.] {
+            for h in [0., 0.25, 0.5, 0.75, 1.] {
+                let p = Profile::parse(&[h, curve]).unwrap();
+                assert_eq!(p.weight(0.), 1.);
+                assert_eq!(p.weight(1.), 0.);
+                for n in 1..=100 {
+                    let t = n as f64 / 100.;
+                    assert!(p.weight(t) <= p.weight(t - 0.01) + 1e-14);
+                }
+            }
+        }
+        assert!(Profile::parse(&[f64::NAN, 0.]).is_err());
+        assert!(Profile::parse(&[0.5, 0., 0.2, 0., 0., 1.]).is_err());
+        assert!(Profile::parse(&[0.5, 0., 1., 0.5, 0.5, 0.5]).is_err());
+    }
+
+    #[test]
+    fn local_intersection_rollback_restores_bvh_and_normal_cache() {
+        let mut mesh = TriMesh::new(
+            vec![
+                DVec3::ZERO,
+                DVec3::X,
+                DVec3::Y,
+                DVec3::new(-1., -1., 0.1),
+                DVec3::new(3., -1., 0.1),
+                DVec3::new(-1., 3., 0.1),
+            ],
+            vec![[0, 1, 2], [3, 4, 5]],
+        );
+        let mut surface = Surface::new(&mesh, 0, &[], &[]);
+        let initial = surface.buffers();
+        let original = mesh.clone();
+        for q in [DVec3::Z * 0.2, DVec3::X * 2.] {
+            assert!(
+                surface
+                    .apply_checked(&mut mesh, &[(0, DVec3::ZERO, q)])
+                    .is_err()
+            );
+            assert_eq!(mesh, original);
+            assert_eq!(surface.buffers(), initial);
+            assert_eq!(
+                surface
+                    .bvh
+                    .closest_point(&mesh, DVec3::ZERO)
+                    .unwrap()
+                    .distance,
+                0.
+            );
+        }
+        surface
+            .apply_checked(&mut mesh, &[(0, DVec3::ZERO, DVec3::Z * 0.05)])
+            .unwrap();
+        assert_eq!(
+            surface.buffers(),
+            Surface::new(&mesh, 0, &[], &[]).buffers()
+        );
+    }
+
+    #[test]
+    fn flatten_uses_a_translated_tilted_plane() {
+        let shift = DVec3::new(301., -88., 9.);
+        let mesh = TriMesh::new(
+            vec![
+                shift,
+                shift + DVec3::new(1., 0., 0.3),
+                shift + DVec3::new(0., 2., -0.4),
+                shift + DVec3::new(1., 2., -0.1),
+            ],
+            vec![[0, 1, 2], [2, 1, 3]],
+        );
+        let (p, n) = fitted_plane(
+            &mesh,
+            &[(0, 1.), (1, 0.4), (2, 0.7), (3, 0.5)],
+            shift,
+            DVec3::Z,
+        );
+        assert!(mesh.positions.iter().all(|q| (*q - p).dot(n).abs() < 1e-10));
+        assert!(n.dot(DVec3::Z) > 0.);
     }
 
     #[test]

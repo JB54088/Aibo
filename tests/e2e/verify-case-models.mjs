@@ -13,6 +13,9 @@ try {
   const page = await browser.newPage({ viewport:{ width:1440, height:900 }, acceptDownloads:true })
   const errors = []
   page.on('pageerror', e => errors.push(e.message))
+  page.on('console', msg => {
+    if (msg.type()==='error' && /shader|WebGL/i.test(msg.text())) errors.push(msg.text())
+  })
   await page.route('**/*', route =>
     new URL(route.request().url()).origin === host.origin ? route.continue() : route.abort())
   page.setDefaultTimeout(150000)
@@ -62,6 +65,44 @@ try {
     await button('应用设计需求').click()
     return waitForParts(die === '一体代型' ? 2 : 3)
   }
+
+  // Exercise actual picking and the production Worker on a narrow tooth cusp.
+  // Returning to the same point after undo catches stale normals and picks.
+  await page.goto(host.href)
+  await button('已有牙冠编辑').click()
+  await page.getByLabel('目标牙位',{exact:true}).selectOption('16')
+  await page.getByTestId('file-input').setInputFiles({
+    name:'crown.stl', mimeType:'application/octet-stream',
+    buffer:readFileSync(new URL('../../fixtures/crown-16.stl',import.meta.url)),
+  })
+  await button('进入编辑').click()
+  await page.waitForFunction(()=>window.__aierState?.().editCrown)
+  if (!await button('雕刻').isVisible()) await button('冠编辑').click()
+  if (!await page.getByTestId('brush-add').isVisible()) await button('雕刻').click()
+  await page.getByTestId('brush-add').waitFor()
+  const before = await page.evaluate(()=>window.__aierState().editCrown.checksum)
+  const [tipX,tipY] = await page.evaluate(()=>window.__aierViewport.crownExtremeScreenPoint([0,0,-1]))
+  for (const kind of ['add','remove','smooth','flatten','drag']) {
+    await page.getByTestId('brush-'+kind).click()
+    await page.getByTestId('sculpt-hardness').focus()
+    await page.keyboard.press('ArrowRight')
+    await button('平滑阶跃').click()
+    await page.mouse.move(tipX,tipY)
+    await page.mouse.down()
+    await page.mouse.move(tipX+6,tipY+3,{steps:5})
+    await page.mouse.up()
+    await page.waitForFunction(()=>{
+      const state=window.__aierState()
+      return !state.sculptBusy && (state.sculptSteps===1 || document.querySelector('[data-testid=sculpt-status]'))
+    },null,{timeout:20000})
+    const state=await page.evaluate(()=>window.__aierState())
+    assert.equal(state.sculptSteps,1,kind)
+    assert.notEqual(state.editCrown.checksum,before,kind)
+    assert.equal(await page.getByTestId('sculpt-status').count(),0,kind)
+    await page.getByTestId('sculpt-undo').click()
+    await page.waitForFunction(sum=>window.__aierState().editCrown.checksum===sum,before)
+  }
+  console.log('PASS imported crown, all four brushes, drag, hardness, smoothstep and undo')
 
   // An unrelated partial OBJ under 22 mm, with no tooth or registration.
   // Include a broken second jaw and a scanner screenshot to verify that an
