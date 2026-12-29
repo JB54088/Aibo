@@ -59,7 +59,7 @@ interface ViewportProps {
   marginSnap: boolean;
   marginPending: boolean;
   sampleArch: boolean;
-  onMarginEnd: (cancelled: boolean, reason?: string, endSample?: number) => void;
+  onMarginEnd: (cancelled: boolean, reason?: string, endSample?: number | null) => void;
   /** 任务 6：边缘线编辑模式——即使牙冠不透明也强制显示边缘线与控制点 */
   marginEditMode: boolean;
   /** 牙冠当前算法就位原点（模型坐标，毫米），作为变换手柄的旋转/缩放枢轴 */
@@ -516,7 +516,7 @@ export default function Viewport({
       pointerId: number; sample: number; start: THREE.Vector3; loop: Float32Array;
       origin: THREE.Vector2; offset: THREE.Vector2; moved: boolean;
       last: THREE.Vector2; pending: THREE.Vector2[]; dirty: boolean;
-      previous: THREE.Vector3; sampler?: StrokeSampler; focus: THREE.Mesh | null;
+      previous: THREE.Vector3; sampler?: StrokeSampler; focus: THREE.Mesh | null; touch:boolean;
     };
     const dragRef: { current: MarginDrag | null } = { current: null };
     const clickRef: { current: { x: number; y: number } | null } = { current: null };
@@ -571,14 +571,15 @@ export default function Viewport({
     function closeDrag(cancelled: boolean, reason?: string) {
       const drag = dragRef.current;
       if (!drag) return;
-      const anchor = !cancelled && drag.sampler && drag.moved ? probe.pick(drag.last) : null;
+      const anchor = !cancelled && drag.sampler && drag.moved
+        ? probe.pick(drag.last,drag.touch,drag.previous) : null;
       ink.reset();
       dragRef.current = null;
       controls.enabled = true;
       if (renderer.domElement.hasPointerCapture(drag.pointerId)) renderer.domElement.releasePointerCapture(drag.pointerId);
       if (cancelled || !lastPointer) hideHover();
       else queueHover();
-      live.onMarginEnd(cancelled, reason, anchor?.sample);
+      live.onMarginEnd(cancelled, reason, anchor?.sample ?? null);
       invalidate();
     }
     live.cancelMargin = () => closeDrag(true);
@@ -759,7 +760,7 @@ export default function Viewport({
           // cursor. Only a control handle keeps its original grab offset.
           dragRef.current = { sample: pick.sample, start: pick.point, offset: sampler ? new THREE.Vector2() : pick.offset,
             pointerId: e.pointerId, loop: st.marginPoints!, focus: st.focusObj,
-            sampler, last, pending: [], dirty: false, previous: pick.point.clone(),
+            sampler, touch, last, pending: [], dirty: false, previous: pick.point.clone(),
             origin: new THREE.Vector2(e.clientX, e.clientY), moved: false };
           probe.inspect(cursor, undefined, touch);
           invalidate();

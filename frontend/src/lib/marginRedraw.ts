@@ -3,6 +3,10 @@ import { marginHandles, moveMarginAt } from './margin.ts'
 
 type Point = [number,number,number]
 
+// Same maximum physical gap as between consecutive surface hits in the
+// viewport. A small tooth gets a shorter catchment along the original rim.
+export const MAX_MARGIN_JOIN_MM = 0.8
+
 function frame(source: Float32Array, axis: number[]) {
   if (source.length < 9 || source.length%3 || !source.every(Number.isFinite) ||
       axis.length !== 3 || !axis.every(Number.isFinite) || Math.hypot(...axis)<1e-8)
@@ -38,9 +42,11 @@ function smoothstep(x:number) {
 // Follow the pencil on the circular arclength coordinate of the original
 // loop. Endpoints alone cannot distinguish a short correction, a major arc
 // or a complete lap. Crossings with the OLD loop do not end the stroke.
-function followRing(ring:Vector3[], d:number[], start:number, stroke:Vector3[], endSample?:number) {
+function followRing(ring:Vector3[], d:number[], start:number, stroke:Vector3[], reach:number,
+  endSample?:number|null) {
   const n=ring.length, circumference=d[n]
   let last=start, progress=0
+  let closestReturn=-1, returnDistance=Infinity
   for (let j=1;j<stroke.length;j++) {
     const p=stroke[j]
     let next=last, best=p.distanceToSquared(ring[last])
@@ -48,54 +54,70 @@ function followRing(ring:Vector3[], d:number[], start:number, stroke:Vector3[], 
       const r=p.distanceToSquared(ring[i])
       if (r<best) { next=i; best=r }
     }
-    if (j===stroke.length-1 && endSample!==undefined &&
-        p.distanceTo(ring[endSample])<=0.35) next=endSample
+    if (j===stroke.length-1 && endSample!=null && p.distanceTo(ring[endSample])<=reach) {
+      // A nearby screen edge can belong to the opposite wall of a fold.
+      // Only let the visible anchor refine the same neighbourhood in 3D.
+      const separation=Math.abs(d[next]-d[endSample])
+      if (Math.min(separation,circumference-separation)<=reach) next=endSample
+    }
     const delta=d[next]-d[last]
     progress+=delta-Math.round(delta/circumference)*circumference
     last=next
-    if (Math.abs(progress)>circumference+0.35)
-      throw Error('这一笔超过一整圈，请在回到起笔处时松开。')
+    if (Math.abs(progress)>circumference+reach)
+      throw Error('这一笔超过一整圈，请在附近蓝线处松开，避免重复描画。')
+    if (Math.abs(progress)>=circumference-reach) {
+      const distance=p.distanceTo(ring[start])
+      if (distance<returnDistance) { closestReturn=j; returnDistance=distance }
+    }
   }
   const direction=progress<0?-1:1
-  let span=Math.abs(progress)
-  // Close at the start if the pointer returns there within the pick radius.
-  const closed=span>circumference/2 && (last===start ||
-    (Math.abs(span-circumference)<=0.35 && stroke.at(-1)!.distanceTo(ring[start])<=0.22))
-  if (closed) { last=start; span=circumference }
-  const count=closed?n:((last-start)*direction+n)%n
-  if (span>circumference+1e-6) throw Error('请回到起笔处收线，避免重复描画。')
-  return {target:last,direction,span,count}
+  const span=Math.abs(progress)
+  if (span>circumference+1e-6) {
+    // A short overshoot may have gone past the seam. Trim the trailing
+    // overlap at closest approach instead of joining backwards across it.
+    let tail=0
+    for (let j=stroke.length-1;j>closestReturn && j>0;j--) tail+=stroke[j].distanceTo(stroke[j-1])
+    if (endSample===null || returnDistance>reach || tail>reach)
+      throw Error('收笔处有重复描画，请在附近的蓝线旁松开。')
+    stroke.length=closestReturn+1
+    return {target:start,direction,span:circumference,count:n,trimmed:true}
+  }
+  // A near miss before the seam is a major arc, not a full lap. Keep
+  // the small undrawn part of the original boundary exactly as it was.
+  const count=last===start && span>circumference/2 ? n : ((last-start)*direction+n)%n
+  return {target:last,direction,span,count,trimmed:false}
 }
 
 /** Splice the open pencil stroke only on release. Keep the sample count for
  * project_margin_edit and keep the untouched complement byte-identical. */
 export function redrawMargin(source: Float32Array, start: number, path: readonly Point[], axis: number[],
-  endSample?:number): Float32Array {
+  endSample?:number|null): Float32Array {
   if (!path.length) return source
   const ring = frame(source,axis), n=ring.length
   if (!Number.isInteger(start) || start<0 || start>=n) throw Error('边缘线起点已变化，请重新描画。')
-  if (endSample!==undefined && (!Number.isInteger(endSample) || endSample<0 || endSample>=n))
+  if (endSample!=null && (!Number.isInteger(endSample) || endSample<0 || endSample>=n))
     throw Error('边缘线落点已变化，请重新描画。')
   const stroke = [ring[start]]
-  let travel = 0
   for (const p of path) {
     if (p.length!==3 || !p.every(Number.isFinite)) throw Error('描画离开了可见牙面，请重新描画。')
     const q = new Vector3(...p)
     const step = q.distanceTo(stroke[stroke.length-1])
     if (step>2.5) throw Error('描画跨越牙面，请沿牙颈连续描画。')
     if (step<1e-6) continue
-    travel += step
     stroke.push(q)
   }
-  if (travel<1e-5) return source
-  const end = stroke[stroke.length-1]
+  if (stroke.length<2) return source
   const d = lengths([...ring,ring[0]])
   const circumference = d[n]
   if (circumference<1e-5) throw Error('边缘线长度无效。')
   const pitch = circumference/n
-  const {target,span,direction,count}=followRing(ring,d,start,stroke,endSample)
+  const catchment=Math.min(MAX_MARGIN_JOIN_MM,circumference*0.03)
+  const {target,span,direction,count,trimmed}=followRing(ring,d,start,stroke,catchment,endSample)
+  const travel=lengths(stroke).at(-1)!
+  if (travel<1e-5) return source
+  const end=stroke[stroke.length-1]
   const offset = end.clone().sub(ring[target])
-  if (offset.length()>2.5) throw Error('落点离原边缘线过远，请接回蓝线后松开。')
+  if (offset.length()>2.5) throw Error('收笔离边缘线过远，请靠近可见蓝线后松开。')
   if (travel>2*span+2*offset.length()+0.75) throw Error('描画轨迹折返过多，请沿同一方向重描。')
 
   // A short drag normal to the margin remains a push/pull. As the user
@@ -103,11 +125,13 @@ export function redrawMargin(source: Float32Array, start: number, path: readonly
   if (count<3 || span<Math.max(0.28,0.6*offset.length()))
     return moveMarginAt(source,marginHandles(n),start,end.toArray(),'line')
 
-  const reconnect = offset.length()<=Math.max(pitch,0.10) ||
-    ((target===endSample || count===n) && offset.length()<=0.35)
-  if (!reconnect && circumference-span<=Math.max(0.5,1.6*offset.length())+pitch)
-    throw Error('请将细线接回蓝色边缘线，画整圈时在起点松开。')
-  if (reconnect) stroke[stroke.length-1]=ring[target]
+  // null means no safe visible join. Geometry-only callers omit the hint.
+  const gap=offset.length()
+  const nearSeam=circumference-span<=catchment+pitch
+  const reconnect = (gap<=Math.max(pitch,0.10) && endSample!==null) ||
+    (gap<=catchment && (trimmed || target===endSample || (nearSeam && endSample===undefined)))
+  if (!reconnect && (nearSeam || circumference-span<=Math.max(0.5,1.6*gap)+pitch))
+    throw Error('收笔处无法安全接线，请在附近可见的蓝线旁松开。')
   const index = (i:number)=>(start+direction*i+n)%n
   const step = Math.min(0.1,Math.max(0.035,pitch*0.75))
   const samples = resample(stroke, Math.max(3,Math.ceil(travel/step)))
@@ -130,9 +154,12 @@ export function redrawMargin(source: Float32Array, start: number, path: readonly
   })
   const curve = resample(filtered,count)
   const join = Math.min(0.4,span/3)
+  // Distribute the terminal correction along the final part of the stroke.
+  // Replacing just its last vertex creates a spike when released off the rim.
+  const exit = Math.min(span/3, Math.max(join,2*gap+pitch))
   for (let i=1;i<=count;i++) {
     const s=span*i/count
-    const weight=smoothstep(s/join)*(reconnect ? smoothstep((span-s)/join) : 1)
+    const weight=smoothstep(s/join)*(reconnect ? smoothstep((span-s)/exit) : 1)
     curve[i]=ring[index(i)].clone().lerp(curve[i],weight)
   }
   // Releasing off the old margin keeps the final cursor hit. Ease its

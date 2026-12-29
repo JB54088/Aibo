@@ -3143,7 +3143,7 @@ export default function App() {
     // loop intact until the pointer is released, including at crossings.
   };
 
-  const finishMarginDrag = async (cancelled: boolean, reason?: string, endSample?: number) => {
+  const finishMarginDrag = async (cancelled: boolean, reason?: string, endSample?: number | null) => {
     const stroke = marginStroke.current;
     if (cancelled && reason) setMarginStatus(reason);
     if (!stroke) return;
@@ -5112,7 +5112,7 @@ export default function App() {
                             点模式
                           </button>
                           <button type="button" aria-pressed={marginTool === 'line'}
-                            title="从蓝线起笔，沿牙面画出细线，接回蓝线后松开。可画整圈。" data-testid="margin-mode-line"
+                            title="从蓝线起笔，画到附近任意一段蓝线旁松开，即可自动接线。" data-testid="margin-mode-line"
                             onClick={() => { setMarginExtras(false); setMarginTool('line'); }}>
                             <Icon name="curve" size={18} />
                             线模式

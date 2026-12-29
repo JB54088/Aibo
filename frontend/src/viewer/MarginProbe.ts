@@ -1,5 +1,6 @@
 import * as THREE from 'three';
 import { getSurface, sectionFrame, snapShoulder } from '../lib/marginSection.ts';
+import { MAX_MARGIN_JOIN_MM } from '../lib/marginRedraw.ts';
 
 export type MarginScene = {
   focusObj: THREE.Mesh | null;
@@ -81,10 +82,13 @@ export class MarginProbe {
   /** Pick handles in point mode, or the closest position on each projected
    * edge in line mode. A magnified edge can span much more than the grab radius.
    * Test occlusion at that position, including on the last-to-first edge. */
-  pick(cursor: THREE.Vector2, touch = false) {
+  pick(cursor: THREE.Vector2, touch = false, releaseHit?: THREE.Vector3) {
     if (!this.enabled) return null;
     const st = this.state, points = st.marginPoints!;
     const line = st.marginTool === 'line';
+    // A forgiving release should never make it harder to orbit or grab a
+    // single control point. Only the pencil tip gets the larger search area.
+    const radius = line && releaseHit ? (touch ? 32 : 26) : touch ? 19 : line ? 10 : 12;
     const candidates = [];
     const width = this.canvas.clientWidth, height = this.canvas.clientHeight;
     if (!width || !height) return null;
@@ -119,10 +123,11 @@ export class MarginProbe {
       }
       const distance = Math.hypot(x,y);
       const visibleRadius = line ? 0 : (st.handles[i]?.userData.radius ?? 0) * scale / b.depth;
-      if (distance > Math.max(touch ? 19 : line ? 10 : 12, visibleRadius + 3)) continue;
+      if (distance > Math.max(radius, visibleRadius + 3)) continue;
       const point = new THREE.Vector3().fromArray(points,index*3);
       const before = (i+count-1)%count;
       if (t<1) point.lerp(previous.fromArray(points,before*3),1-t);
+      if (releaseHit && point.distanceTo(releaseHit)>MAX_MARGIN_JOIN_MM) continue;
       const sample = t<0.5 ? before : index;
       candidates.push({sample, point, distance, offset: new THREE.Vector2(2*x/width,2*y/height)});
     }
@@ -131,9 +136,28 @@ export class MarginProbe {
       const ray = this.modelRay(cursor.clone().add(candidate.offset));
       const front = ray.origin.distanceTo(candidate.point) - 0.075;
       if (this.surface(st.focusObj!).hit(ray, undefined, front) || this.blocked(ray, front)) continue;
+      if (releaseHit && !this.visibleJoin(cursor,releaseHit,candidate)) continue;
       return candidate;
     }
     return null;
+  }
+
+  // Two points close on screen may straddle a scan hole or a neighbouring
+  // wall. Trace the short gap on the visible mesh before accepting a join.
+  private visibleJoin(cursor:THREE.Vector2, tip:THREE.Vector3,
+    anchor:{point:THREE.Vector3;offset:THREE.Vector2;distance:number}) {
+    const steps=Math.ceil(anchor.distance/4);
+    const surface=this.surface(this.state.focusObj!);
+    let previous=tip, length=0;
+    for (let i=1;i<steps;i++) {
+      const ray=this.modelRay(cursor.clone().addScaledVector(anchor.offset,i/steps));
+      const p=surface.hit(ray);
+      if (!p || this.blocked(ray,p.distanceTo(ray.origin)-0.02)) return false;
+      length+=previous.distanceTo(p);
+      if (length>MAX_MARGIN_JOIN_MM) return false;
+      previous=p;
+    }
+    return length+previous.distanceTo(anchor.point)<=MAX_MARGIN_JOIN_MM;
   }
 
   private highlight(sample: number) {

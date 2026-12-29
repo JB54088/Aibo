@@ -92,6 +92,16 @@ checkLayout(1275,548,264,300);
 checkLayout(462,520,0,0);
 scene.marginTool='line';
 scene.marginSnap=false;
+// Release 17 px short of a visible edge. Picking on mouse-down remains
+// narrow and a point behind the wall must never snap just because it is near in 2D.
+canvas.clientWidth=1280;
+canvas.clientHeight=640;
+camera.aspect=2;
+camera.updateProjectionMatrix();
+const beside=cursor(2.59);
+assert.equal(probe.pick(beside),null);
+assert.equal(probe.pick(beside,false,new Vector3(7.59,3,1))?.sample,0);
+assert.equal(probe.pick(beside,false,new Vector3(7.59,3,-1)),null);
 const start=new Vector3(7.94,3,1);
 const pencil=probe.inspect(cursor(2.55),{sample:0,start,loop:scene.marginPoints});
 assert.ok(probe.sectionVisible && strokes.includes('#171d25') && strokes.includes('#ffdf19'));

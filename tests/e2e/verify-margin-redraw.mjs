@@ -72,14 +72,16 @@ function diff(a,b){
  return {count:d.filter(x=>x>0).length,peak:Math.max(...d)}
 }
 
-// Replay the long stroke in the reference: the pencil crosses the old
-// contour, runs past the halfway point, then comes back to the very start.
-async function verifyLoop(tooth,before) {
+// Test exact closure, a release short of the seam and a slight overshoot.
+async function verifyLoop(tooth,before,miss=0) {
  const pts=await screen(), n=pts.length, first=17
+ const label=miss>0?'near':miss<0?'overlap':'loop'
  const center=[0,1].map(k=>pts.reduce((s,p)=>s+p[k],0)/n)
  const path=Array.from({length:81},(_,i)=>{
-   const t=i/80, p=pts[(first+Math.round(t*n))%n]
-   const delta=Math.sin(t*Math.PI)*(tooth===46 ? -0.045 : 0.065*Math.cos(3*Math.PI*t))
+   const t=i/80, p=pts[(first+Math.round(t*(n-miss)))%n]
+   const delta=miss
+     ? -.022*Math.sin(Math.PI*t) - (miss>0?14:5)*t**9/Math.hypot(p[0]-center[0],p[1]-center[1])
+     : Math.sin(t*Math.PI)*(tooth===46 ? -0.045 : 0.065*Math.cos(3*Math.PI*t))
    return p.map((v,k)=>v+(v-center[k])*delta)
  })
  await page.mouse.move(...path[0])
@@ -96,7 +98,13 @@ async function verifyLoop(tooth,before) {
    segments=v.inkSegments
    assert.deepEqual(await points(),before)
    assert.ok(await id('margin-undo').isDisabled())
-   await snap(tooth+'-loop-'+i)
+   await snap(tooth+'-'+label+'-'+i)
+ }
+ if(miss){
+   const end=path.at(-1)
+   assert.ok(Math.hypot(end[0]-path[0][0],end[1]-path[0][1])>10)
+   await waitFrame()
+   await snap(tooth+'-'+label+'-release')
  }
  await page.mouse.up()
  await page.waitForFunction(()=>document.querySelector('[data-testid=margin-undo]:enabled, [data-testid=margin-status]'),undefined,{timeout:5000})
@@ -105,12 +113,16 @@ async function verifyLoop(tooth,before) {
  const {count}=diff(before,edited)
  assert.ok(count>n*0.9 && edited.every(Number.isFinite),'full stroke did not commit: '+await id('margin-status').allTextContents())
  assert.deepEqual(edited.slice(first*3,first*3+3),before.slice(first*3,first*3+3))
- await snap(tooth+'-loop-result')
+ if(miss>0){
+   for(let i=first-miss+1;i<first;i++)
+     assert.deepEqual(edited.slice(3*i,3*i+3),before.slice(3*i,3*i+3),'preserve undrawn arc')
+ }
+ await snap(tooth+'-'+label+'-result')
  await id('margin-undo').click()
  await waitFrame()
  assert.deepEqual(await points(),before)
  assert.ok(await id('margin-undo').isDisabled())
- console.log('PASS',tooth,'open pencil, sections and full loop',count,'changed samples, single undo')
+ console.log('PASS',tooth,'open pencil, sections and',label,count,'changed samples, single undo')
 }
 
 async function verifyPointMode(tooth,before) {
@@ -198,7 +210,7 @@ try{
    await page.keyboard.press('f')
    await page.waitForFunction(()=>window.__aierViewport.visibility().marginVisible)
    await snap(tooth+'-base')
-   if(tooth>=40) await verifyLoop(tooth,before)
+   if(tooth>=40) for(const miss of [0,4,-4]) await verifyLoop(tooth,before,miss)
    // Hover must acquire a visible arc before pressing. Hidden arcs may only
    // become editable after rotation and a blocked path must keep the old rim.
    let completed=false

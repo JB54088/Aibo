@@ -76,6 +76,38 @@ test('自由笔保留跨过原线的轨迹，支持正反向半圈、大弧和�
   assert.throws(()=>redrawMargin(ring,0,arc(0,40),z,n),/落点/)
 })
 
+test('未碰到原线时平滑接到附近的可见落点，剩余短弧逐点不变',()=>{
+  for (const sign of [-1,1]) for (const count of [49,n-5,n-1,n]) {
+    const start=sign===1?2:n-2
+    const index=i=>(start+sign*i+n)%n
+    const path=Array.from({length:count},(_,j)=>point(index(j+1),sign*.43*Math.min(1,(j+1)/10)))
+    const next=redrawMargin(ring,start,path,z,index(count))
+    validateRedraw(ring,next,z)
+    for (let i=count;i<=n;i++) assert.deepEqual(at(next,index(i)),at(ring,index(i)))
+    const radius=i=>Math.hypot(...at(next,index(i)).slice(0,2))
+    assert.ok((radius(count-15)-4)*sign>.35,'preserve pencil away from the join')
+    assert.ok(Math.abs(radius(count-1)-4)<.10,'blend before reaching the old boundary')
+    if(count>n-6){
+      assert.deepEqual(redrawMargin(ring,start,path,z),next)
+      assert.throws(()=>redrawMargin(ring,start,path,z,null),/无法安全接线/)
+    }
+  }
+})
+
+test('双向略过起点时裁掉重叠尾段，过远或多圈仍不允许自动闭合',()=>{
+  for (const sign of [-1,1]) {
+    const start=3
+    const trace=arc(start,n,sign)
+    const overshoot=[...trace,...Array.from({length:5},(_,i)=>point(start+sign*(i+1),.04))]
+    const result=redrawMargin(ring,start,overshoot,z,(start+sign*5+n)%n)
+    validateRedraw(ring,result,z)
+    assert.deepEqual(result,redrawMargin(ring,start,trace,z))
+    assert.throws(()=>redrawMargin(ring,start,overshoot,z,null),/重复描画/)
+    const distant=trace.map((q,i)=>i<n-12?q:point(start+sign*(i+1),(i-n+13)*.09))
+    assert.throws(()=>redrawMargin(ring,start,distant,z,start),/无法安全接线/)
+  }
+})
+
 test('拒绝跳到另一侧、非有限命中点、局部塌陷及新增交叉，旧异常不阻断另一侧重描',()=>{
   assert.throws(()=>redrawMargin(ring,0,[point(n/2)],z),/跨越/)
   assert.throws(()=>redrawMargin(ring,0,[[NaN,0,0]],z),/牙面/)
