@@ -3,6 +3,7 @@ import assert from 'node:assert/strict'
 import Module from 'manifold-3d'
 import { dieProfile, grooveCutter } from '../src/features/model-builder/geometry/dieProfile.ts'
 import { auditGroove } from '../src/features/model-builder/geometry/grooveAudit.ts'
+import { cutGroove } from '../src/features/model-builder/geometry/grooveFragments.ts'
 
 const lib = await Module()
 lib.setup()
@@ -105,4 +106,51 @@ test('射线复核区分已切通、未切到、刀具区残留及上方悬盖',
   assert.equal(hidden.samples,hidden.cutSamples)
   assert.ok(Math.abs(hidden.maxRoof-0.8)<1e-5)
   assert.equal(hidden.roofPoint[2],11)
+})
+
+function warpedGroove(t, n, x) {
+  const parts = []
+  const own = p => { parts.push(p); return p }
+  t.after(() => parts.reverse().forEach(p=>p.delete()))
+  const rim = Array.from({length:n},(_,i) => {
+    const a = i*2*Math.PI/n
+    const r = 4+0.03*(0.3*Math.sin(10*a)+0.14*Math.sin(29*a))
+    return [x+r*Math.cos(a),r*Math.sin(a),10+0.14*Math.sin(7*a)+0.08*Math.sin(24*a)+0.018*Math.cos(23*a)]
+  })
+  const p = dieProfile(lib,rim.flat())
+  const g = {width:0.70,gingival:0.50,top:0.25}
+  const stock = own(own(lib.Manifold.cube([18,18,10])).translate([x-9,-9,0]))
+  const cutter = grooveCutter(lib,own,p,g)
+  return {own,p,g,stock,cutter}
+}
+
+test('宽浅沟槽的共边射线按实际三角面复核，仍能检出 0.00003 mm 残留', t => {
+  const {own,p,g,stock,cutter} = warpedGroove(t,72,25)
+  const inspect = tool => auditGroove(stock,own(stock.subtract(tool)),cutter,p.rim,g)
+  const cut = inspect(cutter)
+  assert.ok(cut.samples>1000)
+  assert.equal(cut.residual,0)
+  assert.equal(cut.cutSamples,cut.samples)
+  // Keep the exact same probes. Move the physical cutter up by 30 nm.
+  const shallow = inspect(own(cutter.translate([0,0,0.00003])))
+  assert.equal(shallow.samples,cut.samples)
+  assert.equal(shallow.residual,cut.samples)
+  assert.equal(shallow.cutSamples,0)
+})
+
+test('真实微量残留从原始毛坯精细重切，原位置不可漏查', t => {
+  const {own,p,g,stock,cutter} = warpedGroove(t,480,25)
+  const failed = []
+  const before = auditGroove(stock,own(stock.subtract(cutter)),cutter,p.rim,g,undefined,{required:[],failed})
+  assert.ok(failed.length>0)
+  assert.equal(failed.length,before.residual)
+  const {vertProperties:positions,triVerts:indices} = stock.getMesh()
+  const report = {}
+  const result = cutGroove(lib,own,{stock,profile:p,groove:g,refine:false,seat:0},report,{positions,indices})
+  assert.equal(report.grooveRefined,true)
+  assert.equal(report.grooveAudit.residual,0)
+  const refined = grooveCutter(lib,own,p,g,true)
+  const verify = required => auditGroove(stock,result,refined,p.rim,g,undefined,{required,failed:[]})
+  assert.equal(verify(failed).residual,0)
+  assert.throws(()=>verify([...failed,p.center]),/复测/)
 })

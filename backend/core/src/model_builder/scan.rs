@@ -189,12 +189,59 @@ pub(super) fn rim(m: &mut TriMesh, importing: bool) -> Result<Rim, String> {
     })
 }
 
+// A scanner may export every face inward. Edge parity cannot detect that:
+// DentCraft's principal axis is still correct, but its sign can then point
+// through the gingival opening. Correct it only on a deep arch with both a
+// high outer rim and a broad low surface. Projected lengths and areas avoid
+// counting vertical walls or giving denser patches a larger vote.
+fn inverted_open_arch(m: &TriMesh, rim: &[u32], axis: DVec3) -> bool {
+    if rim.len() < 32 {
+        return false;
+    }
+    let (lo, hi) = m
+        .positions
+        .iter()
+        .map(|p| p.dot(axis))
+        .fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), h| {
+            (lo.min(h), hi.max(h))
+        });
+    let depth = hi - lo;
+    if depth < 5. {
+        return false;
+    }
+    let mut length = 0.;
+    let mut high = 0.;
+    for (i, &id) in rim.iter().enumerate() {
+        let a = m.positions[id as usize];
+        let b = m.positions[rim[(i + 1) % rim.len()] as usize];
+        let span = (b - a).cross(axis).length();
+        length += span;
+        if a.dot(axis).min(b.dot(axis)) > hi - depth * 0.25 {
+            high += span;
+        }
+    }
+    if length <= 0. || high < 0.72 * length {
+        return false;
+    }
+    let mut area = 0.;
+    let mut low = 0.;
+    for i in 0..m.triangles.len() {
+        let [a, b, c] = m.triangle(i);
+        let projected = (b - a).cross(c - a).dot(axis).abs();
+        area += projected;
+        if (a + b + c).dot(axis) / 3. < lo + depth * 0.45 {
+            low += projected;
+        }
+    }
+    area > 0. && low >= 0.65 * area
+}
+
 // RANSAC on the highest point in each 3 mm cell. Limit the search around
 // DentCraft's PCA normal so the vertical gingival walls cannot win the vote.
-pub(super) fn frame(m: &TriMesh, closed: bool) -> Result<(DQuat, usize), String> {
+pub(super) fn frame(m: &TriMesh, rim: &[u32]) -> Result<(DQuat, usize), String> {
     // Closed re-imports already have a datum. Use a dominant flat supporting
     // plane when it exists, independent of how the STL was rotated.
-    if closed {
+    if rim.is_empty() {
         let mut areas = HashMap::new();
         let mut total = 0.;
         for i in 0..m.triangles.len() {
@@ -224,8 +271,11 @@ pub(super) fn frame(m: &TriMesh, closed: bool) -> Result<(DQuat, usize), String>
             }
         }
     }
-    let normal = dentcraft_design::occlusal_direction(m)
+    let mut normal = dentcraft_design::occlusal_direction(m)
         .map_err(|_| "无法可靠识别咬合方向，请检查法线方向及牙颌范围")?;
+    if inverted_open_arch(m, rim, normal) {
+        normal = -normal;
+    }
     let q = DQuat::from_rotation_arc(normal, DVec3::Z);
     let mut cells = BTreeMap::new();
     for &v in &m.positions {

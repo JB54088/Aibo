@@ -1,10 +1,10 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
 import { reconcileJob, type Job } from '../archJob'
+import { partFilename, resolveBuild, type BuildAttempt, type BuiltArch } from '../builderRecovery'
 import { sampleCell } from '../geometry/sample'
-import { defaults, type Arch, type Geometry, type Options, type Reply, type Report, type Request, type Scan } from '../types'
+import { defaults, type Arch, type Geometry, type Options, type Reply, type Request, type Scan } from '../types'
 
 type Source = { geometry: Geometry; info: Scan }
-type Output = { geometry: Geometry; report: Report; settings: Options; die?: Geometry }
 
 export type Builder = ReturnType<typeof useBuilder>
 
@@ -49,13 +49,12 @@ export function useBuilder(arch: Arch, files: File[], request?: Job) {
     if (job) setManual({ job, options })
   }
   const [source, setSource] = useState<Source>()
-  const [output, setOutput] = useState<Output>()
+  const [output, setOutput] = useState<BuiltArch>()
   const [busy, setBusy] = useState('')
   const [failure, setFailure] = useState<{ settings?: Options; message: string }>()
-  const active = useRef<Options | undefined>(undefined)
+  const active = useRef<BuildAttempt | { requested: Options; download: string } | undefined>(undefined)
   const latest = useRef(settings)
   latest.current = settings
-  const filename = useRef('')
   const file = job?.file
   const preparation = job?.preparation
   const focus = (item?: Job) => item?.sample && (item.tooth < 30 ? 'upper' : 'lower') === arch
@@ -65,8 +64,9 @@ export function useBuilder(arch: Arch, files: File[], request?: Job) {
   const cell = focusKey(sampleFocus)
   const current = !!file && loaded?.file === file && loaded.preparation === preparation &&
     loaded.sample === job?.sample && focusKey(focus(loaded)) === cell
-  const valid = current && output && output.settings === settings ? output : undefined
   const error = failure && (!failure.settings || failure.settings === settings) ? failure.message : ''
+  const valid = current && !error && output?.requested === settings &&
+    (!active.current || 'download' in active.current) ? output : undefined
   const sample = job?.sample
   const [revision, retry] = useState(0)
   useEffect(() => {
@@ -84,6 +84,17 @@ export function useBuilder(arch: Arch, files: File[], request?: Job) {
       worker.current = null
     }
   }, [file, sample, cell, revision, preparation])
+
+  function build(w: Worker, attempt: BuildAttempt) {
+    const options = attempt.recovery?.settings ?? attempt.requested
+    active.current = attempt
+    setFailure(undefined)
+    setBusy(attempt.recovery ? '重新检查未切分的一体牙模' :
+      options.finish.mode === 'honeycomb' ? '生成贯穿蜂窝并检查壁厚' :
+      options.finish.mode === 'hollow' ? '计算内腔、壁厚和排液孔' :
+      options.finish.mode === 'die' ? '分割代型并检查配合' : '缝合底座并检查网格')
+    w.postMessage({ action: 'build', settings: options, id: ++sequence.current } satisfies Request)
+  }
 
   async function open(file: File) {
     const id = ++sequence.current
@@ -110,17 +121,34 @@ export function useBuilder(arch: Arch, files: File[], request?: Job) {
       }
       w.onmessage = ({ data }: MessageEvent<Reply>) => {
         if (w !== worker.current || data.id !== sequence.current) return
+        const request = active.current
+        active.current = undefined
         setBusy('')
+        if (request && request.requested !== latest.current) {
+          // A slider or plan changed during a calculation. The worker's STL
+          // no longer matches an older preview and must not be downloaded.
+          if (!('download' in request)) setOutput(undefined)
+          return
+        }
+        if (request && !('download' in request) && (data.action === 'build' || data.action === 'error')) {
+          const result = resolveBuild(request, data)
+          if ('retry' in result) build(w, result.retry)
+          else if ('error' in result) {
+            setOutput(undefined)
+            setFailure({ settings: request.requested, message: result.error })
+          }
+          else setOutput(result.output)
+          return
+        }
         switch (data.action) {
-          case 'error': setFailure({ settings: active.current, message: data.error }); break
+          case 'error': setFailure({ settings: request?.requested, message: data.error }); break
           case 'open': setSource(data); break
-          case 'build': setOutput({ ...data, settings: active.current! }); break
           case 'export': {
-            if (active.current !== latest.current) return
+            if (!request || !('download' in request)) return
             const url = URL.createObjectURL(new Blob([data.bytes], { type: 'model/stl' }))
             const link = document.createElement('a')
             link.href = url
-            link.download = filename.current
+            link.download = request.download
             link.click()
             setTimeout(() => URL.revokeObjectURL(url), 30000)
           }
@@ -138,19 +166,17 @@ export function useBuilder(arch: Arch, files: File[], request?: Job) {
     if (!job || !current || !source || busy || valid || error) return
     const handle = window.setTimeout(() => {
       if (!worker.current) return
-      active.current = settings
       setLoaded(job)
-      setBusy(settings.finish.mode === 'honeycomb' ? '生成贯穿蜂窝并检查壁厚' :
-        settings.finish.mode === 'hollow' ? '计算内腔、壁厚和排液孔' :
-        settings.finish.mode === 'die' ? '分割代型并检查配合' : '缝合底座并检查网格')
-      worker.current.postMessage({ action: 'build', settings, id: ++sequence.current } satisfies Request)
+      build(worker.current, { requested: settings })
     }, 260)
     return () => clearTimeout(handle)
   }, [job, current, settings, busy, source, valid, error])
 
   function download(die = false) {
-    if (busy || !valid || error || !worker.current) return
-    filename.current = 'Aibo-' + arch + '-' + (die ? 'insert' : settings.finish.mode === 'die' ? 'socket' : settings.finish.mode) + '.stl'
+    if (busy || active.current || !valid || error || !worker.current) return
+    const filename = partFilename(arch, valid, die)
+    if (!filename) return
+    active.current = { requested: settings, download: filename }
     setBusy('导出毫米 STL')
     worker.current.postMessage({ action: 'export', die, id: ++sequence.current } satisfies Request)
   }

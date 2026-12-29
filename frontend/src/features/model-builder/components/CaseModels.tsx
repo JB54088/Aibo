@@ -32,6 +32,7 @@ function DieSummary({ report }: { report?: Report }) {
       : '无确认边缘线 · 矩形分区，未开沟，请复核'}
     {report.contour && <> · 自适应轮廓</>}
     {report.grooveWidths && <> · 可变沟宽 {report.grooveWidths.min.toFixed(2)}–{report.grooveWidths.max.toFixed(2)} mm</>}
+    {!!report.grooveChips && <span><br/>开沟时已分离 {report.grooveChips} 块外侧游离料，已复核主体连通性。</span>}
     {report.dieTravel != null && <> · 拔出检查通过</>}
     {report.relief && <span><br/>按就位道修整代型外肩，保留 {report.relief.protectedVertices} 个预备体核心点。
       保护轮廓外高差 {report.dieRiskRise?.toFixed(2)} mm，请复核。</span>}
@@ -57,12 +58,34 @@ export function ModelLayers({ models, row, adjust, edit, fit, overview, locked }
       {overview && job.valid && row(printKey(arch), names[arch]+'牙模','arch')}
       {overview && job.valid?.die && row(dieKey(arch), plan.die,'cube',plan.die === '额外代型' ? 0 : 100)}
       <div className="model-title" role="status">
-        <span>{names[arch]} · {job.error ? '检查未通过' : job.valid ?
+        <span>{names[arch]} · {job.error ? '检查未通过' : job.valid?.report.baseNotice ? '备用实心牙模已封闭' :
+          job.valid?.report.dieError ? '一体牙模已封闭' : job.valid ?
           (job.valid.report.cells ? job.valid.report.cells+' 个蜂窝孔' : '已封闭') : job.busy || '待计算'}</span>
         {job.source && <button onClick={() => adjust(arch)} disabled={locked}>调整</button>}
-        {job.error && <button onClick={job.retry}>重试</button>}
+        {job.error && <button disabled={locked} onClick={job.retry}>重试</button>}
+        {job.valid?.report.dieError && <button disabled={locked || !!job.busy}
+          onClick={() => job.setSettings({ ...job.settings })}>重试代型</button>}
       </div>
-      {(job.error || job.valid?.report.dieError) && <p className="warn-box">{job.error || job.valid?.report.dieError}</p>}
+      {job.error && <p className="warn-box">{job.error}</p>}
+      {job.valid?.report.baseNotice && <>
+        <p role="status" className="die-warning">{job.valid.report.baseNotice}</p>
+        <button className="fit-models" disabled={locked || !!job.busy}
+          onClick={() => job.setSettings({ ...job.settings })}>重试原方案</button>
+        <button className="fit-models" disabled={locked || !!job.busy} onClick={() => job.download()}>
+          单独导出{names[arch]}备用实心牙模 STL</button>
+      </>}
+      {job.valid?.report.dieError && <>
+        <p className="die-warning" role="status" data-testid={'arch-only-'+arch}>
+          {job.valid.report.dieError} 可在「调整」中复核代型参数。</p>
+        {job.settings.finish.groove && !job.settings.finish.variableGroove && /开沟|沟槽/.test(job.valid.report.dieError) &&
+          <button type="button" className="fit-models" disabled={locked || !!job.busy}
+            data-testid={'retry-variable-'+arch}
+            onClick={()=>job.setSettings({...job.settings,finish:{...job.settings.finish,variableGroove:true}})}>
+            以 {job.settings.finish.groove.width.toFixed(2)} mm 为上限，按局部可变沟宽重算
+          </button>}
+        <button className="fit-models" disabled={locked || !!job.busy} onClick={() => job.download()}>
+          单独导出{names[arch]}牙模 STL</button>
+      </>}
       {!!job.valid?.report.preparationVertices &&
         <small data-testid="preparation-sync">已同步预备体修整 · {job.valid.report.preparationVertices} 个顶点</small>}
       <DieSummary report={job.valid?.report} />
@@ -84,13 +107,16 @@ export function ModelDownloads({ models }: { models: CaseModels }) {
     <h3>配套牙模 · {models.plan.model}</h3>
     <p>{models.plan.printer} · 毫米 STL，未做设备补偿。各颌已平放至打印平面。</p>
     {models.parts.map(({ arch, job }) => <div key={arch}>
+      {job.valid?.report.dieError && <p className="die-warning" role="status">
+        {names[arch]}仅提供一体牙模。{job.valid.report.dieError}</p>}
+      {job.valid?.report.baseNotice && <p className="die-warning" role="status">{job.valid.report.baseNotice}</p>}
       <button className="btn" data-testid={'stl-'+arch} disabled={!job.valid || !!job.busy || !!job.error}
-        onClick={() => job.download()}>导出{names[arch]}牙模 STL</button>
+        onClick={() => job.download()}>{job.valid?.report.dieError && '单独'}导出{names[arch]}{job.valid?.report.baseNotice && '备用实心'}牙模 STL</button>
       {job.valid?.die && <button className="btn" data-testid="stl-die" disabled={!!job.busy || !!job.error}
         onClick={() => job.download(true)}>导出{models.plan.die} STL</button>}
       <DieSummary report={job.valid?.report} />
       {arch === models.arch && <FitSummary fit={models.fit} />}
-      <p>{job.error || job.busy || job.valid?.report.dieError ||
+      <p>{job.error || job.busy ||
         (job.valid && job.valid.report.size.map(n => n.toFixed(2)).join(' × ')+' mm')}</p>
     </div>)}
   </div>

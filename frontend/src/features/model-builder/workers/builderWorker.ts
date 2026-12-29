@@ -72,6 +72,7 @@ function read(builder: ModelBuilder): Geometry {
 }
 self.onmessage = async ({ data }: MessageEvent<Request>) => {
   const { id, action } = data
+  let baseReady = false
   if (action !== 'export') {
     approved = false
     baseBytes = dieBytes = undefined
@@ -110,6 +111,9 @@ self.onmessage = async ({ data }: MessageEvent<Request>) => {
       }
       const report: Report = JSON.parse(cachedReport)
       const geometry = read(builder)
+      // True only after the current scan, orientation and trim have passed
+      // the Rust solid audit. Never recover using an older worker result.
+      baseReady = true
       if (preparationVertices) report.preparationVertices = preparationVertices
       const settings = options && registeredFinish(options, report.toScan)
       if (settings && (settings.mode !== 'solid' || settings.extra || settings.planes?.length)) {
@@ -130,6 +134,6 @@ self.onmessage = async ({ data }: MessageEvent<Request>) => {
       send({ id, action, bytes: bytes.buffer instanceof ArrayBuffer ? bytes as Uint8Array<ArrayBuffer> : bytes.slice() })
     }
   } catch (e) {
-    send({ id, action: 'error', error: String(e) })
+    send({ id, action: 'error', error: String(e), baseReady })
   }
 }

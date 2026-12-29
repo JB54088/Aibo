@@ -174,7 +174,7 @@ impl ModelBuilder {
         if rim.is_empty() && m.signed_volume() < 0. {
             m.flip_orientation()
         }
-        let (q, votes) = scan::frame(&m, rim.is_empty())?;
+        let (q, votes) = scan::frame(&m, &rim)?;
         let center = m.bounds().unwrap().center();
         for p in m.positions.iter_mut().chain(&mut edited) {
             *p = q * (*p - center)
@@ -323,33 +323,63 @@ impl ModelBuilder {
             let scan_faces = m.triangles.len();
             let points: Vec<_> = rim.iter().map(|&v| m.positions[v as usize]).collect();
             let vertex_count = m.positions.len();
-            let mut short = false;
-            let (join, conflicts) = loop {
-                let join_pts = base::shoulder(&points, band, short);
-                let join = base::ring(&mut m, &join_pts);
-                base::stitch(&mut m, &rim, &join);
-                let wall_end = m.triangles.len();
-                let skirt = base::ring(
-                    &mut m,
-                    &join_pts
-                        .iter()
-                        .map(|p| p.truncate().extend(cfg.skirt_floor()))
-                        .collect::<Vec<_>>(),
-                );
-                base::stitch(&mut m, &join, &skirt);
-                let conflicts = crossings(&m, scan_faces);
-                m.positions.truncate(skirt[0] as usize);
-                m.triangles.truncate(wall_end);
-                if conflicts.is_empty() || !band || short {
-                    break (join, conflicts);
+            // Index smoothing spans very different physical distances on
+            // sparse and dense scans. If it folds the wall, first try the
+            // same, unmodified rim with a short shoulder or direct skirt.
+            // The latter also avoids inverted bridges at curled edges.
+            let mut conflicts = Vec::new();
+            let mut failure = None;
+            let mut sidewall = None;
+            for style in ["standard", "short", "vertical"] {
+                if style != "standard" && !cfg.automatic {
+                    break;
                 }
-                // Retry the same border with a different wall, before
-                // increasing the local trim. Never change a source vertex.
+                if style == "short" && points.len() < 64 {
+                    continue;
+                }
                 m.positions.truncate(vertex_count);
                 m.triangles.truncate(scan_faces);
-                short = true;
-            };
-            if !conflicts.is_empty() {
+                let join_pts;
+                let (join, wall) = if style == "vertical" {
+                    (rim.as_slice(), points.as_slice())
+                } else {
+                    let shoulder = base::shoulder(&points, band, style == "short");
+                    join_pts = base::ring(&mut m, &shoulder);
+                    base::stitch(&mut m, &rim, &join_pts);
+                    (&join_pts[..], &m.positions[vertex_count..])
+                };
+                let wall_end = m.triangles.len();
+                let floor: Vec<_> = wall
+                    .iter()
+                    .map(|p| p.truncate().extend(cfg.skirt_floor()))
+                    .collect();
+                let skirt = base::ring(&mut m, &floor);
+                base::stitch(&mut m, join, &skirt);
+                let pairs = crossings(&m, scan_faces);
+                m.positions.truncate(skirt[0] as usize);
+                m.triangles.truncate(wall_end);
+                if !pairs.is_empty() {
+                    // Use the original style's collision sites for the next
+                    // local trim. Never combine unrelated candidate walls.
+                    if conflicts.is_empty() || (band && style == "short") {
+                        conflicts = pairs;
+                    }
+                    continue;
+                }
+                match base::finish(&mut m, join, cfg).and_then(|_| audit(&m)) {
+                    Ok(()) => {
+                        sidewall = Some(style);
+                        break;
+                    }
+                    Err(reason) => {
+                        failure.get_or_insert(reason);
+                    }
+                }
+            }
+            let Some(sidewall) = sidewall else {
+                if let Some(reason) = failure {
+                    return Err(reason);
+                }
                 if !cfg.automatic || pass == 6 || self.field.handles.is_empty() {
                     return Err("侧壁会与口扫或自身相交，请调整方向、局部裁剪或启用自动修边".into());
                 }
@@ -368,9 +398,7 @@ impl ModelBuilder {
                     relief[i] += 0.22 * (1. - d / 9.).max(0.).powi(2);
                 }
                 continue;
-            }
-            base::finish(&mut m, &join, cfg)?;
-            audit(&m)?;
+            };
             self.scan_faces = scan_faces;
             self.markers = self
                 .field
@@ -400,7 +428,7 @@ impl ModelBuilder {
                 "size":m.bounds().unwrap().size().to_array(), "volume":m.signed_volume(),
                 "faces":m.triangles.len(), "scanFaces":self.scan_faces, "patched":patched,
                 "boundary":rim.len(), "adjustment":adjustment,
-                "bandDepth":band_depth, "retained":retained
+                "bandDepth":band_depth, "retained":retained, "sidewall":sidewall
             });
             self.result = Some(m);
             return Ok(report.to_string());

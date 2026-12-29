@@ -1,5 +1,5 @@
 import { patchColors, readReference, scanColors, type CaseReference } from './lib/scanCase';
-import { scanBundle, selectJawScans } from './lib/scanSelection';
+import { scanBundle, selectJawScans, selectPreparationScans } from './lib/scanSelection';
 import { locatePreparation, preparationAxes } from './lib/preparationAxis';
 import { lazy, Suspense, useEffect, useMemo, useRef, useState } from 'react';
 import { MarginStroke, marginHandles, moveMarginAt, rememberMargin, restoreMargin, type MarginHistory } from './lib/margin';
@@ -285,7 +285,7 @@ export default function App() {
   const [caseFiles, setCaseFiles] = useState<File[]>([]);
   const [adjustArch, setAdjustArch] = useState<Arch>();
   const [pendingCase, setPendingCase] = useState<{
-    reference?:CaseReference; referenceIssue?:string; images:File[]; crown?:File; bites?:number; skipped?:number
+    reference?:CaseReference; referenceIssue?:string; images:File[]; crown?:File; bites?:number; skipped?:number; cadResults?:number
   }>({images:[]});
   const [caseRef,setCaseRef] = useState<CaseReference>();
   const [textureWarning,setTextureWarning] = useState('');
@@ -3297,9 +3297,10 @@ export default function App() {
   const fileLabel = useDemo
     ? '双颌示例 · ' + (draftTooth || '待选牙号')
     : changingFile
-      ? pendingCase.reference || pendingCase.images.length || pendingCase.crown || pendingCase.bites || pendingCase.skipped ?
+      ? pendingCase.reference || pendingCase.images.length || pendingCase.crown || pendingCase.bites || pendingCase.skipped || pendingCase.cadResults ?
         [pendingCase.crown ? '已有单冠' : '', files.length+' 份扫描', pendingCase.reference ? pendingCase.reference.tooth+' 号病例参数' : '',
           pendingCase.images.length ? '纹理' : '', pendingCase.bites ? `已排除 ${pendingCase.bites} 份咬合记录` : '',
+          pendingCase.cadResults ? `已跳过 ${pendingCase.cadResults} 份已有 CAD 结果` : '',
           pendingCase.skipped ? `已略过 ${pendingCase.skipped} 份附件` : ''].filter(Boolean).join(' · ') : files.map((f) => f.name).join(' + ')
       : draftMode === importMode
         ? (fileInfo?.name ?? '')
@@ -3325,7 +3326,9 @@ export default function App() {
       }
       if(id!==choiceId.current) return;
       const crown=draftMode==='crown' && models.length===3 ? models.find(f=>/[.]stl$/i.test(f.name)) : undefined;
-      const { scans, bites } = selectJawScans(models.filter(f=>f!==crown));
+      const { scans, bites, ignored } = draftMode==='prep'
+        ? selectPreparationScans(models)
+        : { ...selectJawScans(models.filter(f=>f!==crown)), ignored:[] };
       if (draftMode==='crown' && models.length>1 && (!crown || !scans.every(f=>/[.]ply$/i.test(f.name))))
         throw Error('请单独选择牙冠，或选择一个单冠 STL 和已配准的上下颌 PLY');
       if (reference) {
@@ -3333,7 +3336,7 @@ export default function App() {
         if(draftMode==='prep') setDraft(d=>({...d,...reference.parameters}));
       }
       const textures=images.filter(img=>!bites.some(f=>f.name+'.png'===img.name));
-      setPendingCase({reference,referenceIssue,images:textures,crown,bites:bites.length,skipped});
+      setPendingCase({reference,referenceIssue,images:textures,crown,bites:bites.length,skipped,cadResults:ignored.length});
       setFiles(scans);
     } catch (e) {
       if(id===choiceId.current){
@@ -3716,8 +3719,12 @@ export default function App() {
   const targetPoint = useMemo(() => {
     if (!mesh || !multiTooth) return;
     if (direct) return pairedCrown ? editPivot ?? undefined : undefined;
-    if ((hasDesign || pendingModels || archOnly) && selected) return centerOfMargin(marginPoints);
-  }, [mesh, multiTooth, direct, pairedCrown, editPivot, hasDesign, pendingModels, selected, marginPoints, archOnly]);
+    if ((hasDesign || pendingModels || archOnly) && selected) {
+      // A raw local print only needs the clicked crop centre. Never reuse
+      // this as a preparation margin or for a die or socket.
+      return centerOfMargin(marginPoints) ?? (archOnly ? toothRegion?.pick : undefined);
+    }
+  }, [mesh, multiTooth, direct, pairedCrown, editPivot, hasDesign, pendingModels, selected, marginPoints, archOnly, toothRegion]);
   // Compare the actual positions, including reset/undo after the undo stack
   // has been truncated. A crown-only edit must not change the preparation.
   const prep = useMemo(() => {
@@ -3734,6 +3741,20 @@ export default function App() {
   // Only the assembly hides duplicate scans by default. Editing, contact
   // analysis and jaw motion retain their existing original-mesh inputs.
   const assembly = inOverview && !detection;
+  // Showing a separate die hides the matching arch. If the next revision
+  // only has a validated arch, clear that exclusive selection once, without
+  // overriding later opacity edits or affecting the opposing jaw.
+  const soloArch = models.parts.find(p => p.arch === models.arch)?.job.valid;
+  useEffect(() => {
+    if (!soloArch || soloArch.die) return;
+    const jaw = printKey(models.arch), insert = dieKey(models.arch);
+    setAlpha(prev => {
+      if (prev[jaw] !== 0 || !(prev[insert] > 0)) return prev;
+      const next = { ...prev, [jaw]: 100 };
+      delete next[insert];
+      return next;
+    });
+  }, [soloArch, models.arch]);
   const visibleAlpha = useMemo(() => {
     if (!assembly) return alpha;
     const defaults: Record<string,number> = {};
@@ -4501,9 +4522,10 @@ export default function App() {
               )}
               {canBuildArch && <div>
                 <button type="button" className="btn" data-testid="build-arch-only"
-                  disabled={locked || !!pendingEdit || (plan.range !== '全颌' && !marginPoints)}
+                  disabled={locked || !!pendingEdit || (plan.range !== '全颌' && !marginPoints && !(selected && toothRegion))}
                   onClick={()=>setAdjustArch(models.arch)}>先生成牙模</button>
-                <p className="hint">{plan.range !== '全颌' && !marginPoints ? '半颌或局部需先定位目标牙' :
+                <p className="hint">{plan.range !== '全颌' && !marginPoints ? (selected && toothRegion
+                  ? '按当前选点裁剪一体牙模，请核对范围。' : '半颌或局部需先点选目标牙，无需先生成牙冠。') :
                   '仅生成一体牙模。分离代型随牙冠设计生成。'}</p>
               </div>}
               {archOnly && models.issue ? <p className="warn-box">{models.issue}

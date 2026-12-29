@@ -527,6 +527,17 @@ export default function Requirements({
                         </button>
                       </div>
                       <div className="plan-scroll" key={String(modelTab)}>
+                        {modelTab && plan.die==='可拆卸代型' && plan.model!=='实心' && (
+                          <div className="scan-preflight" role="status">
+                            定位孔需要实心座面。请选择要保留的结构。
+                            <div>
+                              <button type="button" className="link" onClick={()=>change({...plan,model:'实心'})}>
+                                保留可拆卸代型，改用实心</button>
+                              <button type="button" className="link" onClick={()=>change({...plan,die:'额外代型'})}>
+                                保留{plan.model}，另做额外代型</button>
+                            </div>
+                          </div>
+                        )}
                         {modelTab && (
                           <div className="plan-builder">
                             <Icon name="cube" size={20} />

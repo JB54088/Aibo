@@ -3,6 +3,8 @@
 import assert from 'node:assert/strict'
 import { readFileSync, readdirSync, writeFileSync } from 'node:fs'
 import { join, extname } from 'node:path'
+import { resolveBuild } from '../../frontend/src/features/model-builder/builderRecovery.ts'
+import { defaults } from '../../frontend/src/features/model-builder/types.ts'
 
 const dist = new URL('../../frontend/dist/assets/', import.meta.url)
 const workers = readdirSync(dist).filter(name => /^builderWorker-.*\.js$/.test(name))
@@ -182,6 +184,10 @@ for (const [i, file] of (scans.length ? scans : [null]).entries()) {
       // A symmetric preparation on a flat collar. Both loops have the same
       // centroid. Only the full outline distinguishes their STL footprints.
       await call('open', { kind:'obj', bytes: example(true).buffer })
+      // The uncut worker path exports directly from Rust. A separate die
+      // passes the arch through Manifold which can reorder STL triangles.
+      await call('build',{settings:{}})
+      const intact = Buffer.from((await call('export')).bytes)
       const ellipse = (a,b) => Array.from({length:64},(_,i) => {
         const t = 2*Math.PI*i/64
         return [10+a*Math.cos(t),8+b*Math.sin(t),0]
@@ -246,19 +252,32 @@ for (const [i, file] of (scans.length ? scans : [null]).entries()) {
       assert(!rejected.die && /自交/.test(rejected.report.dieError))
       await call('export',{die:true},'error')
       assert(first.jaw.equals(Buffer.from((await call('export')).bytes)))
-      await advanced({...split,target:bad},{},'error')
+      const failed = await advanced({...split,target:bad},{},'error')
       await call('export',{},'error')
       await call('export',{die:true},'error')
+      const { retry } = resolveBuild({ requested:{ ...defaults(),finish:{...split,target:bad} } },failed)
+      const recovered = resolveBuild(retry,await advanced(retry.recovery.settings.finish))
+      assert.match(recovered.output.report.dieError,/未开定位孔/)
+      await call('export',{die:true},'error')
+      assert(intact.equals(Buffer.from((await call('export')).bytes)))
       console.log('Margin profiles, draft, ditch volume, intact summit, socket and stale export checks passed')
     }
   }
   if (!file) {
     const invalid = { mode: 'hollow', wall: 2, drains: [[1000,1000]], diameter: 3 }
-    await call('build', { settings: { finish: invalid } }, 'error')
+    const failed = await call('build', { settings: { finish: invalid } }, 'error')
     await call('export', {}, 'error')
     await call('export', { die: true }, 'error')
+    const { retry } = resolveBuild({requested:{...defaults(),finish:invalid}},failed)
+    const checked = await call('build',{settings:retry.recovery.settings})
+    const actual = resolveBuild(retry,checked).output
+    assert.match(actual.report.baseNotice,/实心牙模/)
+    assert.equal(actual.settings.finish.mode,'solid')
+    assert.equal((await call('export')).bytes.length,84+50*actual.report.faces)
+    await call('export',{die:true},'error')
   }
-  await call('build', { settings: { height: -2 } }, 'error')
+  const invalidBase = await call('build', { settings: { height: -2 } }, 'error')
+  assert.equal(invalidBase.baseReady,false)
   await call('export', {}, 'error')
 }
 await call('open', { kind: 'stl', bytes: new ArrayBuffer(4) }, 'error')

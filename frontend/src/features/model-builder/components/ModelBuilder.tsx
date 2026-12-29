@@ -102,6 +102,7 @@ function Jaw({ job, visible, fit, raw }: { job: Builder; visible: boolean; fit?:
       <section>
         <h3>{names[arch]}口扫 · 当前病例</h3>
         <div className="mb-name" title={name}>{name || '未选择文件'}</div>
+        {report?.baseNotice && <p role="status"><strong>{report.baseNotice}</strong></p>}
         {info && <p>原始 {info.original.toLocaleString()} 面 · 移除 {info.removed} 面 · 补 {info.patched} 面
           {info.repaired > 0 && <strong>已局部修复 {info.repaired} 个自交顶点，位移 ≤ 0.10 mm，请复核。</strong>}</p>}
       </section>
@@ -144,7 +145,8 @@ function Jaw({ job, visible, fit, raw }: { job: Builder; visible: boolean; fit?:
               change={v => update({ profile: s.profile.map((n, k) => k === active ? v : n) })} />
             <p>选中模型上的蓝点，再调节局部偏移。正值向牙列方向裁剪。</p>
           </>}
-          {info && s.automatic && !info.closed && <p>侧壁碰撞时可局部加裁最多 1.32 mm。外缘缺口或常规裁剪失败时尝试分层裁剪。</p>}
+          {info && s.automatic && !info.closed && <p>侧壁碰撞时先调整侧壁，再尝试局部加裁最多 1.32 mm。外缘缺口或常规裁剪失败时尝试分层裁剪。</p>}
+          {report?.sidewall && report.sidewall!=='standard' && <p>当前侧壁采用{report.sidewall==='short' ? '短肩过渡' : '沿边界直降'}，请复核牙龈边界。</p>}
           {info?.peripheralOpening && <p>外缘有 {info.peripheralCount ?? 1} 处缺口，将沿牙龈裁去缺口，不填补牙面。</p>}
           {report?.bandDepth && report.retained != null && <p><strong>已分层裁剪，参考面下 {report.bandDepth.toFixed(2)} mm，
             保留约 {(report.retained*100).toFixed(1)}% 扫描面积。请对照口扫复核牙列和牙龈。</strong></p>}
@@ -179,6 +181,7 @@ function Jaw({ job, visible, fit, raw }: { job: Builder; visible: boolean; fit?:
           </>}
           {(f.mode === 'die' || f.extra) && <>
             <h3>{f.extra ? '额外代型' : '可拆卸代型'}</h3>
+            {report?.dieError && <strong role="status">{report.dieError} 调整下方参数后会自动重算。</strong>}
             {byMargin ? <>
               <p>沿预备体边缘线分割。勾选「查看代型」可核对蓝色边缘线与实际切口。</p>
               {report?.relief && <p>打印方向分割前高差 {report.relief.originalRise.toFixed(3)} mm。
@@ -220,6 +223,7 @@ function Jaw({ job, visible, fit, raw }: { job: Builder; visible: boolean; fit?:
                   <p><strong>沟宽超过局部外扩量，可能切至代型外沿。请复核或启用可变宽度开沟。</strong></p>}
                 {valid?.die && report?.grooveVolume != null && <p>实际开沟去除 {report.grooveVolume.toFixed(3)} mm³</p>}
                 {report?.grooveRefined && valid?.die && <p>已加密沟槽网格并重新通过实体检查。</p>}
+                {!!report?.grooveChips && valid?.die && <p>已分离 {report.grooveChips} 块外侧游离料，已复核主体连通性。</p>}
                 {audit && <div data-testid="groove-audit">
                   <p>沟内抽查 {audit.samples} 条射线，{audit.cutSamples} 条切到材料，槽内残留 {audit.residual} 条。</p>
                   {audit.roof > 0 && <strong>另有 {audit.roof} 条射线上方有遮挡，最高超出沟顶 {audit.maxRoof.toFixed(3)} mm。请查看代型定位。</strong>}
@@ -249,12 +253,15 @@ function Jaw({ job, visible, fit, raw }: { job: Builder; visible: boolean; fit?:
         <span>{report.size.map(n => n.toFixed(2)).join(' × ')} mm　{(report.volume / 1000).toFixed(2)} cm³　{report.faces.toLocaleString()} 面</span>
         {report.adjustment > 0 && <strong>局部额外裁剪最大 {report.adjustment.toFixed(2)} mm，请复核</strong>}
         {report.wall != null && <span>　内腔最小间距 {report.wall.toFixed(2)} mm（排液孔除外）</span>}
-        {report.dieError && <strong>{report.dieError}</strong>}
+        {report.dieError && <strong>仅一体牙模通过检查，未生成代型。请复核右侧代型参数。</strong>}
+        {report.baseNotice && <strong>当前为备用实心牙模，请先复核实际范围和结构。</strong>}
         {report.dieFaces != null && <span>　独立代型 {report.dieFaces.toLocaleString()} 面</span>}
       </> : <span>{error ? '检查未通过，已禁止导出' : message}</span>}</div>
       <button disabled={!source} onClick={() => update({})}>重新计算</button>
       {valid?.die && <button disabled={!!busy || !!error || placing != null} onClick={() => download(true)}>导出代型 STL</button>}
-      <button className="mb-primary" disabled={!valid || !!busy || !!error || placing != null} onClick={() => download()}>导出{names[arch]} STL</button>
+      <button className="mb-primary" disabled={!valid || !!busy || !!error || placing != null} onClick={() => download()}>
+        {report?.baseNotice ? '导出'+names[arch]+'备用实心牙模' :
+          report?.dieError ? '单独导出'+names[arch]+'一体牙模' : '导出'+names[arch]} STL</button>
     </footer>
   </section>
 }

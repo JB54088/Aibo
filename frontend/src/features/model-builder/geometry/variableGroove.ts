@@ -33,7 +33,7 @@ function distance(path: XY[], x: number, y: number) {
 // Construct nested bands from a single width field in millimetres
 // along the local outward normals.
 export function variableGroove(lib: ManifoldToplevel, rim: Vec3[], contour: XY[],
-  width: number, gingival: number, taper: number, reference?: Vec3[]) {
+  width: number, gingival: number, taper: number, reference?: Vec3[], avoid?: XY[][]) {
   const polygon: XY[] = rim.map(([x,y])=>[x,y])
   // The protected prep silhouette may extend beyond the margin. Start all
   // nested tool bands on this silhouette, but budget and measure the
@@ -59,7 +59,11 @@ export function variableGroove(lib: ManifoldToplevel, rim: Vec3[], contour: XY[]
     const n = Math.ceil(length/0.08)
     for (let j=0; j<n; j++) {
       const px = x+dx*j/n, py = y+dy*j/n
-      const available = distance(contour,px,py)-inset
+      let available = distance(contour,px,py)-inset
+      // On a second pass treat a detached crest like a local wall. Keep a
+      // support strip under it and leave the far side at the original width.
+      if (avoid) for (const bank of avoid)
+        available = Math.min(available,distance(bank,px,py)-inset)
       const setback = reference ? distance(nominal,px,py) : 0
       samples.push({ p:[px,py], nx:dy/length, ny:-dx/length,
         length:length/n, limit:Math.min(width-setback,available) })
@@ -154,7 +158,8 @@ export function variableGroove(lib: ManifoldToplevel, rim: Vec3[], contour: XY[]
       const count = Math.ceil(Math.hypot(u-x,v-y)/0.05)
       for (let j=0; j<count; j++) {
         const px=x+(u-x)*j/count, py=y+(v-y)*j/count
-        if (distance(contour,px,py) < reserve-1e-5)
+        if (distance(contour,px,py) < reserve-1e-5 ||
+            avoid?.some(bank=>distance(bank,px,py) < reserve-1e-5))
           throw Error('开沟外侧支承空间不足，请增加代型外扩或减小锥度')
         const d = distance(nominal,px,py)
         low = Math.min(low,d)

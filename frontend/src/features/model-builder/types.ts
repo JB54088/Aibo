@@ -57,6 +57,8 @@ export type Report = {
   retained?: number | null
   cells?: number
   dieError?: string
+  baseNotice?: string
+  sidewall?: 'standard' | 'short' | 'vertical'
   excludedOverhangs?: number
   dieMethod?: 'margin' | 'manual'
   dieOffset?: number
@@ -64,6 +66,7 @@ export type Report = {
   contour?: { min:number; max:number; originalRise:number; adjusted:boolean; path:XY[] }
   grooveWidths?: { min:number; max:number; limited:number; samples:number; path:XY[] }
   grooveVolume?: number
+  grooveChips?: number
   grooveRefined?: boolean
   dieClearance?: number
   dieTravel?: number
@@ -99,5 +102,5 @@ export type Reply = { id: number } & (
   | { action: 'open'; info: Scan; geometry: Geometry }
   | { action: 'build'; report: Report; geometry: Geometry; die?: Geometry }
   | { action: 'export'; bytes: Uint8Array<ArrayBuffer> }
-  | { action: 'error'; error: string }
+  | { action: 'error'; error: string; baseReady?: boolean }
 )

@@ -58,11 +58,18 @@ export function useCaseModels(files: File[], sources: { bounds: number[] }[], to
     return list
   }, [inputs, upper.valid, lower.valid, prebuilding])
   const ticket = parts.map(({arch: side,job}) => ({
-    牙颌: names[side], 状态: job.error || job.valid?.report.dieError || (job.valid ? '牙模已生成' : '计算中'),
+    牙颌: names[side], 状态: job.error || job.valid?.report.baseNotice || (job.valid?.report.dieError
+      ? '仅生成一体牙模。' + job.valid.report.dieError : job.valid ? '牙模已生成' : '计算中'),
     几何核查: job.valid?.report, 构建参数: job.valid?.settings,
+    原请求参数: job.valid?.report.dieError || job.valid?.report.baseNotice ? job.valid.requested : undefined,
     当前牙冠装配: side === arch ? fitSummary(fit) : undefined,
   }))
   const warnings = fitWarnings(fit)
+  for (const {arch: side,job} of parts) {
+    if (job.error) warnings.push(names[side] + '牙模未通过检查')
+    else if (job.valid?.report.baseNotice) warnings.push(names[side] + '仅有备用实心牙模，请复核结构与范围')
+    else if (job.valid?.report.dieError) warnings.push(names[side] + '仅生成一体牙模，' + plan.die + '未生成')
+  }
   if (crown && !fit && parts.length) warnings.push('预备颌牙模尚未完成装配核查')
   return { parts, layers, ticket, issue:prebuilding ? undefined : issue, arch, plan, sample, fit, warnings, archOnly }
 }

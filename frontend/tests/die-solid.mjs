@@ -66,6 +66,33 @@ test('三角面贴合检测覆盖三角形内部、超差、裁剪和邻牙风�
   assert.throws(() => build({},true,own(base.add(island))),/独立碎片/)
 })
 
+test('沟槽外侧窄脊分离后仍保留完整座面、原始边缘和可装配的定位销', t => {
+  const { build, own, base } = fixture(t)
+  const ridge = own(own(lib.Manifold.cube([0.14,1,1.05])).translate([19.25,10,11.8]))
+  const scan = own(base.add(ridge))
+  for (const copy of [true,false]) {
+    const ref = build({ groove },copy)
+    const { die, model, report } = build({ groove },copy,scan)
+    assert.equal(report.grooveChips,1)
+    const adaptive = build({ groove, variableGroove:true },copy,scan)
+    assert.equal(adaptive.report.grooveChips,undefined)
+    assert.ok(adaptive.report.grooveWidths.min > 0.1 && adaptive.report.grooveWidths.min < 0.15)
+    assert.ok(adaptive.report.grooveWidths.max > 0.49 && adaptive.report.grooveWidths.max <= groove.width+1e-6)
+    assert.equal(adaptive.report.grooveAudit.residual,0)
+    assert.ok(adaptive.die.rayCast([19.32,10.5,15],[19.32,10.5,0])[0].position[2] > 12.8)
+    assert.equal(report.grooveAudit.residual,0)
+    assert.equal(report.marginDeviation,0)
+    assert.ok(Math.abs(die.volume()-ref.die.volume()) < 1e-5)
+    assert.deepEqual(die.rayCast([15,11,15],[15,11,0]).map(hit=>hit.position),
+      ref.die.rayCast([15,11,15],[15,11,0]).map(hit=>hit.position))
+    if (copy) assert.equal(model,scan)
+    else {
+      const { dieGap } = auditDie(surface(model),surface(die),5.25,0.12)
+      assert.ok(Math.abs(dieGap-0.12)<5e-6)
+    }
+  }
+})
+
 test('仅额外代型可排除来自同一牙弓、远离边缘线的悬空邻牙分区', t => {
   const { build, own, base } = fixture(t)
   const box = (size, origin) => own(own(lib.Manifold.cube(size)).translate(origin))

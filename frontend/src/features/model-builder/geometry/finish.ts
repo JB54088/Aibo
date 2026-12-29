@@ -167,14 +167,17 @@ export async function finish(builder: ModelBuilder, source: Geometry, s: Finish,
     // retry a rejected insert, with a finer tool at identical dimensions.
     // Always start from uncut stock and recheck the complete new result.
     function partition(copy: boolean, refine = false): { model: Manifold; insert: ReturnType<typeof check> } {
+      const mark = parts.length
       const trial = { ...report }
       const { model, die } = separate(lib,own,outer,s,height,trial,source,copy,refine)
       let insert: ReturnType<typeof check>
       try {
         insert = check(die,source,false)
       } catch (e) {
-        if (!refine && s.margin && s.groove && String(e).startsWith('网格自交，'))
+        if (!refine && !trial.grooveRefined && s.margin && s.groove && String(e).startsWith('网格自交，')) {
+          while (parts.length>mark) parts.pop()!.delete()
           return partition(copy,true)
+        }
         throw e
       }
       if (refine) trial.grooveRefined = true

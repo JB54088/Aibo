@@ -4,7 +4,7 @@ import { dieProfile, grooveCutter, heightAt } from './dieProfile.ts'
 import { checkCollar } from './dieCollar.ts'
 import { adaptiveContour } from './adaptiveContour.ts'
 import { marginDeviation } from './dieRegistration.ts'
-import { auditGroove } from './grooveAudit.ts'
+import { cutGroove } from './grooveFragments.ts'
 import { dieFrame, protectPreparation, verifyPreparation } from './dieRelief.ts'
 
 type Own = (part: Manifold) => Manifold
@@ -135,19 +135,10 @@ export function separate(lib: ManifoldToplevel, own: Own, outer: Manifold, s: Fi
       report.excludedOverhangs=pieces.length-1
     }
     report.dieTaper = taper
-    const cutter = grooveCutter(lib,own,local,s.groove,refine,s.variableGroove ? outline[0] : undefined,report,undefined,safe.rim)
-    let part = own(stock.subtract(cutter))
-    // At binary32 precision an intersection on a scan vertex can fold an
-    // extremely thin boolean sliver. Only after a rejected export, collapse
-    // 1 nm slivers then recheck the complete preparation and the actual cut.
-    if(refine)part=own(part.simplify(1e-6))
-    attached(part)
+    const part = cutGroove(lib,own,{stock,profile:local,groove:s.groove,refine,
+      contour:s.variableGroove ? outline[0] : undefined,protectedRim:safe.rim,
+      seat:0,toBed:p=>own(p.transform(frame.back))},report,source)
     verifyPreparation(part,vertices)
-    report.grooveVolume=stock.volume()-part.volume()
-    if (!(report.grooveVolume>1e-6))throw Error('开沟未切到代型，请复核边缘线、模型方向和开沟距离')
-    report.grooveAudit=auditGroove(stock,part,cutter,local.rim,s.groove,report.grooveWidths?.path)
-    if(report.grooveAudit.residual)throw Error('开沟后刀具范围内仍有残留材料，请复核沟槽尺寸和边缘线')
-    if(part.decompose().map(own).length!==1)throw Error('代型包含独立碎片，请复核边缘线与邻牙')
     // Rigid rotations may leave roundoff below the print bed (about 1e-14 mm).
     // Snap only those floor points before checking the final STL.
     const die = own(own(part.transform(frame.back)).warp(v=>{if(Math.abs(v[2])<1e-9)v[2]=0}))
@@ -170,7 +161,7 @@ export function separate(lib: ManifoldToplevel, own: Own, outer: Manifold, s: Fi
       report.dieRiskPoint=frame.bed(report.dieRiskPoint)
       report.dieWarning='就位方向分割后高出保护轮廓 '+report.dieRiskRise!.toFixed(2)+' mm，请复核邻牙'
     }
-    if(report.grooveAudit.roofPoint)report.grooveAudit.roofPoint=frame.bed(report.grooveAudit.roofPoint)
+    if(report.grooveAudit?.roofPoint)report.grooveAudit.roofPoint=frame.bed(report.grooveAudit.roofPoint)
     // Both overlays are rendered with the unmodified bed-space margin.
     const bedXY=([x,y]:XY):XY=>{
       const [u,v]=frame.bed([x,y,heightAt(local.rim,[x,y])])
@@ -215,18 +206,8 @@ export function separate(lib: ManifoldToplevel, own: Own, outer: Manifold, s: Fi
   }
   if (profile && s.groove) {
     report.dieTaper = taper
-    const cutter = grooveCutter(lib,own,profile,s.groove,refine,s.variableGroove ? paths[0] : undefined,report)
-    const relieved = own(die.subtract(cutter))
-    attached(relieved)
-    if (relieved.decompose().map(own).length !== 1)
-      throw Error('开沟后代型出现独立碎片，请复核沟宽、向颌面距离及轮廓外扩')
-    const removed = die.volume()-relieved.volume()
-    if (!(removed > 1e-6)) throw Error('开沟未切到代型，请复核边缘线、模型方向和开沟距离')
-    report.grooveVolume = removed
-    report.grooveAudit = auditGroove(die, relieved, cutter, profile.rim, s.groove, report.grooveWidths?.path)
-    if (report.grooveAudit.residual)
-      throw Error('开沟后刀具范围内仍有残留材料，请复核沟槽尺寸和边缘线')
-    die = relieved
+    die = cutGroove(lib,own,{stock:die,profile,groove:s.groove,refine,
+      contour:s.variableGroove ? paths[0] : undefined,seat:copy ? 0 : seat},report,source)
   }
   report.dieMethod = profile ? 'margin' : 'manual'
   if (profile) { report.dieOffset = offset; report.dieTaper = taper }

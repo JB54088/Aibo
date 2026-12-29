@@ -28,6 +28,36 @@ export function selectJawScans(files: File[]) {
   return { scans: files, bites: [] }
 }
 
+// A CAD project may contain its own tooth scan alongside the patient's
+// registered arches. Only recognise complete output names; a generic
+// "scan.stl", "crown.stl" or any other unclassified mesh needs review.
+function isCadOutput(file: File) {
+  const stem = file.name.replace(/(?: \(\d+\))?\.stl$/i, '')
+  if (stem === file.name) return false
+  return /^牙齿[-_ .]+[1-4][1-8][-_ .]+解剖牙冠[-_ .]+(?:代型|全冠|最小厚度|牙齿扫描)$/.test(stem) ||
+    /^(?:.+[-_ .])?[1-4][1-8][-_ .]+crown[-_ .]+cad$/i.test(stem) ||
+    /^aier-crown-[1-4][1-8](?:-draft)?$/i.test(stem) ||
+    /^Aibo-(?:upper|lower)-(?:insert|socket|solid|hollow|honeycomb)(?:-arch-only|-(?:full-)?alternative)?$/i.test(stem)
+}
+
+// Only preparation imports may set aside previous CAD results. Standalone
+// printing and direct crown editing still need the original selection.
+export function selectPreparationScans(files: File[]): { scans: File[]; bites: File[]; ignored: File[] } {
+  const ignored: File[] = [], sources: File[] = []
+  for (const file of files) (isCadOutput(file) ? ignored : sources).push(file)
+  if (ignored.length) {
+    const { scans, bites } = selectJawScans(sources)
+    if (scans.length === 2) {
+      const [a,b] = scans.map(scanRole)
+      const dir = scanDirectory(scans[0])
+      if (a && b && a.group === b.group && a.role !== 'bite' && b.role !== 'bite' &&
+          a.role !== b.role && ignored.every(file => scanDirectory(file) === dir))
+        return { scans, bites, ignored }
+    }
+  }
+  return { ...selectJawScans(files), ignored: [] }
+}
+
 export function scanBundle(entries: File[]) {
   const models = entries.filter(f => /\.(stl|ply|obj)$/i.test(f.name))
   if (!models.length) throw Error('没有找到 STL、PLY 或 OBJ 网格，请选择口扫模型或包含模型的文件夹。')
