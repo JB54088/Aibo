@@ -21,7 +21,8 @@
  * OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
  * SOFTWARE.
  */
-import { Box3, MathUtils, Matrix4, PerspectiveCamera, Quaternion, Vector2, Vector3 } from 'three';
+import { Box3, MathUtils, Matrix4, Quaternion, Vector2, Vector3 } from 'three';
+import type { ViewCamera } from './DentalCamera.ts';
 import type { Mesh } from 'three';
 import type { CrownPlacementData } from '../workers/worker';
 
@@ -41,7 +42,7 @@ export class DentalCameraControls {
   readonly target = new Vector3();
   minDistance = 0.01;
   maxDistance = Infinity;
-  private readonly camera: PerspectiveCamera;
+  private readonly camera: ViewCamera;
   private readonly canvas: HTMLCanvasElement;
   private readonly pointers = new Map<number, Vector2>();
   private readonly listeners = new AbortController();
@@ -53,7 +54,7 @@ export class DentalCameraControls {
   private zoomGoal?: number;
   private lastFrameTime = 0;
 
-  constructor(camera: PerspectiveCamera, canvas: HTMLCanvasElement) {
+  constructor(camera: ViewCamera, canvas: HTMLCanvasElement) {
     this.camera = camera;
     this.canvas = canvas;
     this.aim();
@@ -75,6 +76,11 @@ export class DentalCameraControls {
 
   get enabled() {
     return this.active;
+  }
+
+  /** Framing scale and camera standoff are independent in parallel projection. */
+  get distance() {
+    return 'frameDistance' in this.camera ? this.camera.frameDistance : this.camera.position.distanceTo(this.target);
   }
 
   get isNavigating() {
@@ -141,7 +147,8 @@ export class DentalCameraControls {
   /** 双击时保留命中点的视深和朝向。聚焦按钮可指定完整取景距离。 */
   focusAt(point: Vector3, distance?: number) {
     const forward = this.camera.getWorldDirection(new Vector3());
-    const depth = distance ?? point.clone().sub(this.camera.position).dot(forward);
+    const depth = distance ?? ('frameDistance' in this.camera ? this.distance :
+      point.clone().sub(this.camera.position).dot(forward));
     if (depth > 0) this.transitionPose(point, depth);
   }
 
@@ -150,7 +157,7 @@ export class DentalCameraControls {
     this.pointers.clear();
     const cam = this.camera;
     const origin = this.target.clone(), end = target.clone();
-    const startDistance = cam.position.distanceTo(origin);
+    const startDistance = this.distance;
     const endDistance = MathUtils.clamp(distance, this.minDistance, this.maxDistance);
     const from = cam.quaternion.clone();
     const apply = (progress: number) => {
@@ -194,7 +201,7 @@ export class DentalCameraControls {
     const size = bounds.getSize(point);
     // Leave room for adjacent teeth and the moving section on the right.
     const span = Math.max(size.y / 0.51, size.x / (0.7 * cam.aspect));
-    const distance = span / (2 * Math.tan(MathUtils.degToRad(cam.fov / 2))) + size.z / 2;
+    const distance = span / (2 * Math.tan(MathUtils.degToRad(cam.fov / 2))) + ('frameDistance' in cam ? 0 : size.z / 2);
     this.place(MathUtils.clamp(distance, this.minDistance, this.maxDistance));
   }
 
@@ -234,7 +241,7 @@ export class DentalCameraControls {
     const tangent = Math.tan(MathUtils.degToRad(cam.fov / 2));
     // 高度约占视口的 45%，窄屏同时限制宽度，保留两侧邻牙作为参照。
     const distance = Math.max(size.y / 0.45, size.x / (0.68 * cam.aspect)) / (2 * tangent);
-    this.place(MathUtils.clamp(distance + size.z / 2, this.minDistance, this.maxDistance));
+    this.place(MathUtils.clamp(distance + ('frameDistance' in cam ? 0 : size.z / 2), this.minDistance, this.maxDistance));
   }
 
   /** 聚焦、平移和缩放只改变距离或中心，保留翻转后的朝向。 */
@@ -246,14 +253,17 @@ export class DentalCameraControls {
   private applyDistance(distance: number) {
     const cam = this.camera;
     cam.up.set(0, 1, 0).applyQuaternion(cam.quaternion);
-    cam.position.set(0, 0, distance).applyQuaternion(cam.quaternion).add(this.target);
-    cam.updateMatrixWorld();
+    if ('frameDistance' in cam) cam.frame(this.target, distance);
+    else {
+      cam.position.set(0, 0, distance).applyQuaternion(cam.quaternion).add(this.target);
+      cam.updateMatrixWorld();
+    }
     this.onChange?.();
   }
 
   private orbit(dx: number, dy: number) {
     const cam = this.camera;
-    const distance = cam.position.distanceTo(this.target);
+    const distance = this.distance;
     // At the occlusal pole a jaw-axis spin can't reveal either wall of the
     // preparation. In local editing tilt around both screen axes instead.
     const sensitivity = radiansPerPixel * this.rotationSpeed;
@@ -272,14 +282,14 @@ export class DentalCameraControls {
   }
 
   private pan(dx: number, dy: number) {
-    const distance = this.camera.position.distanceTo(this.target);
+    const distance = this.distance;
     this.target.sub(this.screenOffset(dx, dy, distance));
     this.applyDistance(distance);
   }
 
   private zoomAt(x: number, y: number, factor: number, smooth = false) {
     const rect = this.canvas.getBoundingClientRect();
-    const distance = this.camera.position.distanceTo(this.target);
+    const distance = this.distance;
     const next = MathUtils.clamp((this.zoomGoal ?? distance) * factor, this.minDistance, this.maxDistance);
     // 高频滚轮在相邻帧之间累加目标距离，避免反复重置起点使动画停住。
     const start = this.zoomGoal === undefined ? performance.now() : this.lastFrameTime;

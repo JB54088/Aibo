@@ -1,4 +1,5 @@
-import { Box3, MathUtils, Vector3, type BufferAttribute, type Mesh, type PerspectiveCamera } from 'three';
+import { Box3, MathUtils, Vector3, type BufferAttribute, type Mesh } from 'three';
+import type { ViewCamera } from './DentalCamera.ts';
 
 // Scan groups share one position buffer. Recompute only when the scan or its
 // masked index changes. The selected tooth is drawn separately as the focus.
@@ -44,12 +45,12 @@ export const standardDirections = [
   [0, -1, 0], [0, 1, 0], [0, 0, 1], [0, 0, -1], [-1, 0, 0], [1, 0, 0],
 ] as const;
 
-export function standardDistance(box: Box3, camera: PerspectiveCamera) {
+export function standardDistance(box: Box3, camera: ViewCamera) {
   const size = box.getSize(new Vector3());
   // Keep the scale when comparing views. Fit the nearest face in each
   // orientation, including the horizontal constraint on narrow canvases.
   const scale = 0.62 / Math.tan(MathUtils.degToRad(camera.fov / 2));
   const fit = (width: number, height: number, depth: number) =>
-    depth / 2 + Math.max(width / camera.aspect, height, 1) * scale;
+    ('frameDistance' in camera ? 0 : depth / 2) + Math.max(width / camera.aspect, height, 1) * scale;
   return Math.max(fit(size.x, size.z, size.y), fit(size.x, size.y, size.z), fit(size.y, size.z, size.x));
 }

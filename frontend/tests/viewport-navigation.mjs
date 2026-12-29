@@ -360,8 +360,40 @@ function pickedPoint(crown,[face,...weights]) {
   geometry.setIndex([0,1,2,3,3,3]);
   assert.equal(visibleBounds([scan]).max.x,3,'masked faces must no longer contribute to the bounds');
 }
+// Preserve user opacity, but never cull the back side of an open scan or prep.
+for (const alpha of [100,45,0]) {
+  const mesh=box(14), focus=box(5), patchFaces=new Uint32Array([0]);
+  const {unmount,api}=mount({mesh,focus,showModel:true,sourceCounts:[6,6],patchFaces,
+    alpha:{source0:alpha,source1:100,focus:alpha}});
+  let scan, prep;
+  renderer.scene.traverse(obj=>{
+    const pos=obj.geometry?.attributes?.position?.array;
+    if (pos===mesh.positions) scan=obj;
+    if (pos===focus.positions) prep=obj;
+  });
+  assert(api.projectionInfo().parallel);
+  assert.deepEqual(api.projectionInfo().scanSides,[THREE.DoubleSide,THREE.DoubleSide]);
+  assert.equal(scan.geometry.index.getX(1),mesh.indices[0]);
+  assert(scan.material[1].depthWrite && scan.material[1].visible);
+  for(const m of [scan.material[0],prep.material]) {
+    assert.equal(m.side,THREE.DoubleSide);
+    assert.equal(m.visible,alpha>0);
+    assert.equal(m.depthWrite,alpha===100);
+    assert.equal(m.transparent,alpha<100);
+    assert.equal(m.opacity,alpha/100);
+  }
+  unmount();
+}
+{
+  const mesh=box(14);
+  const {unmount}=mount({mesh,showModel:true,patchFaces:new Uint32Array([0,1])});
+  const scan=renderer.scene.getObjectsByProperty('isMesh',true)
+    .find(o=>o.geometry.attributes.position?.array===mesh.positions);
+  assert.deepEqual(scan.geometry.index.array,mesh.indices,'no hole before the preparation has arrived');
+  unmount();
+}
 const directions = [[0,-1,0],[0,1,0],[0,0,1],[0,0,-1],[-1,0,0],[1,0,0]];
-let presetDistance;
+let presetHeight;
 for(const [id,expected] of directions.entries()) {
   const crown=box(6);
   for(let i=0;i<crown.positions.length;i+=3) crown.positions[i]+=4;
@@ -371,9 +403,10 @@ for(const [id,expected] of directions.entries()) {
   const [x,y]=api.modelScreenPoint([4,0,0]);
   assert(Math.hypot(x-500,y-300)<1e-6,'hidden scan should not contribute to framing');
   const camera=renderer.scene.children.find(obj=>obj.isCamera);
-  const distance=camera.position.distanceTo(new THREE.Vector3(4,0,0));
-  presetDistance ??= distance;
-  assert(Math.abs(distance-presetDistance)<1e-6,'presets should share a scale');
+  assert(camera.isOrthographicCamera);
+  const height=camera.top-camera.bottom;
+  presetHeight ??= height;
+  assert(Math.abs(height-presetHeight)<1e-6,'presets should share a scale');
   for(let i=0;i<crown.positions.length;i+=3) {
     const [sx,sy]=api.modelScreenPoint(crown.positions.subarray(i,i+3));
     assert(sx>1 && sx<999 && sy>1 && sy<599,'fit the entire visible model');

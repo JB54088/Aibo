@@ -1,4 +1,4 @@
-import { Vector2, type Vector3, type PerspectiveCamera, type Intersection } from 'three';
+import { Vector2, type Vector3, type OrthographicCamera, type PerspectiveCamera, type Intersection } from 'three';
 
 export type BrushPick = [face: number, a: number, b: number, c: number];
 
@@ -14,8 +14,8 @@ export function strokeSpacing(radius: number) {
 
 // A perspective view projects a plane parallel to the screen affinely.
 // Freeze that metric at press time so changes in relief never add dabs.
-export function strokeMetric(camera: PerspectiveCamera, hit: Vector3): Vector2 {
-  const depth = -hit.clone().applyMatrix4(camera.matrixWorldInverse).z;
+export function strokeMetric(camera: PerspectiveCamera | OrthographicCamera, hit: Vector3): Vector2 {
+  const depth = 'isOrthographicCamera' in camera ? 1 : -hit.clone().applyMatrix4(camera.matrixWorldInverse).z;
   const m = camera.projectionMatrix.elements;
   return new Vector2(depth / m[0], depth / m[5]);
 }

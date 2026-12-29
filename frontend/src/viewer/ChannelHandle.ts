@@ -1,5 +1,5 @@
 import { CylinderGeometry, Group, Mesh, MeshBasicMaterial, MeshStandardMaterial, Plane,
-  SphereGeometry, Vector3, type PerspectiveCamera, type Raycaster } from 'three';
+  SphereGeometry, Vector3, type Camera, type Raycaster } from 'three';
 import type { ChannelPreview, Tilt } from '../lib/channel.ts';
 
 const up = new Vector3(0, 1, 0);
@@ -33,7 +33,7 @@ export class ChannelHandle extends Group {
     this.updateWorldMatrix(true, true);
   }
 
-  begin(id: number, raycaster: Raycaster, camera: PerspectiveCamera) {
+  begin(id: number, raycaster: Raycaster, camera: Camera) {
     if (!this.preview || this.drag || !raycaster.intersectObject(this, true).length) return false;
     const plane = new Plane().setFromNormalAndCoplanarPoint(
       camera.getWorldDirection(new Vector3()), this.tip.getWorldPosition(new Vector3()));

@@ -1,5 +1,6 @@
 import * as T from 'three';
 import { DentalCameraControls } from './DentalCameraControls';
+import { DentalCamera } from './DentalCamera';
 import type { CrownPlacementData, MeshBuffers, OpenStlResult } from '../workers/worker';
 
 export type JawCase = {
@@ -27,7 +28,7 @@ function lightScene() {
 function view(canvas:HTMLCanvasElement) {
   const renderer=new T.WebGLRenderer({canvas,antialias:true,alpha:true});
   renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1,1.6));
-  const camera=new T.PerspectiveCamera(33,1,0.1,2000);
+  const camera=new DentalCamera(33);
   camera.position.set(0,-100,0);
   const scene=lightScene();
   const resize=()=>{
@@ -66,9 +67,9 @@ export function jawScene(main:HTMLCanvasElement, detail:HTMLCanvasElement, marke
     for(let i=0;i<scan.labels.length;i++) (scan.labels[i]%17===0?gum:enamel).toArray(tissues,i*3);
   }
   const draw=scan.indices.slice();
-  if(patch) {
+  if(focus && patch) {
     for(const f of patch) draw[3*f+1]=draw[3*f+2]=draw[3*f];
-  } else if(scan.labels && part!==undefined) {
+  } else if(focus && scan.labels && part!==undefined) {
     for(let i=0;i<draw.length;i+=3) if(scan.labels[draw[i]]===part) draw[i+1]=draw[i+2]=draw[i];
   }
   for(const lower of [false,true]) {
@@ -86,6 +87,10 @@ export function jawScene(main:HTMLCanvasElement, detail:HTMLCanvasElement, marke
   const target=new T.Box3().setFromArray(crown.positions).getCenter(new T.Vector3());
   const b=scan.bounds;
   const center=new T.Vector3((b[0]+b[3])/2,(b[1]+b[4])/2,(b[2]+b[5])/2);
+  const bounds=new T.Box3(new T.Vector3().fromArray(b),new T.Vector3().fromArray(b,3))
+    .expandByPoint(target).expandByScalar(30);
+  full.camera.cover(bounds,controls.target);
+  inset.camera.cover(bounds,zoom.target);
   let angle:ViewAngle='front', reversed=false;
   let raf=0;
   function paint() {
@@ -103,9 +108,8 @@ export function jawScene(main:HTMLCanvasElement, detail:HTMLCanvasElement, marke
     controls.target.copy(next==='close'?target:center);
     controls.target.z-=next==='close'?2:3;
     const width=next==='front'?b[3]-b[0]:b[4]-b[1];
-    const depth=next==='front'?b[4]-b[1]:b[3]-b[0];
     const span=next==='close'?Math.max(28,37/camera.aspect):Math.max((width+9)/camera.aspect,b[5]-b[2]+22);
-    const dist=span/(2*Math.tan(T.MathUtils.degToRad(camera.fov)/2))+(next==='close'?4:depth*0.39);
+    const dist=span/(2*Math.tan(T.MathUtils.degToRad(camera.fov)/2));
     camera.position.copy(controls.target).addScaledVector(direction.normalize(),dist);
     controls.minDistance=5;
     controls.maxDistance=Math.max(450,dist*3);
@@ -125,7 +129,7 @@ export function jawScene(main:HTMLCanvasElement, detail:HTMLCanvasElement, marke
     full.resize(); inset.resize();
     frame(angle,reversed);
     zoom.frameCrown(fixed,tooth,upper?-1:1,placement);
-    zoom.place(inset.camera.position.distanceTo(zoom.target)*0.63);
+    zoom.place(zoom.distance*0.63);
     placeMarker();
     inset.draw();
   });

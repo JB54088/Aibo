@@ -190,6 +190,50 @@ async function verifyRegeneration(tooth, before) {
   console.log('PASS',tooth,'crown, both print arches and reopened margin',edited.length/3,'samples unchanged')
 }
 
+// A single-sided view may report a visible scan but render almost no pixels
+// from below. Compare the two actual silhouettes, excluding the side panels.
+async function verifyScanViews(tooth) {
+ const original=await points()
+ const info=()=>page.evaluate(()=>window.__aierViewport.projectionInfo())
+ const first=await info()
+ assert.ok(first.parallel && first.scanSides.length)
+ const pts=await screen()
+ const center=[0,1].map(k=>pts.reduce((s,p)=>s+p[k],0)/pts.length)
+ await page.emulateMedia({reducedMotion:'reduce'})
+ try {
+   await page.mouse.move(...center)
+   await page.mouse.wheel(0,-4700)
+   await waitFrame()
+   const zoom=await info()
+   assert.ok(zoom.heightMm<first.heightMm*.5 && zoom.standoff>zoom.heightMm)
+   await snap(tooth+'-zoom')
+   const counts=[]
+   for (const [index,name] of ['顶视图','低视图'].entries()) {
+     await btn(name).click()
+     await waitFrame()
+     await snap(tooth+'-view-'+index)
+     const png=await page.screenshot({clip:{x:350,y:95,width:1220,height:660}})
+     counts.push(await page.evaluate(async data=>{
+       const image=new Image()
+       image.src='data:image/png;base64,'+data
+       await image.decode()
+       const ctx=document.createElement('canvas').getContext('2d')
+       ctx.drawImage(image,0,0,300,150)
+       const pixels=ctx.getImageData(0,0,300,150).data
+       let count=0
+       for(let i=0;i<pixels.length;i+=4) {
+         if(Math.max(Math.abs(pixels[i]-245),Math.abs(pixels[i+1]-247),Math.abs(pixels[i+2]-250))>20) count++
+       }
+       return count
+     },png.toString('base64')))
+   }
+   assert.ok(Math.min(...counts)>500 && Math.min(...counts)>.85*Math.max(...counts),
+     'opposing views lost the scan silhouette '+counts)
+   assert.deepEqual(await points(),original)
+   console.log('PASS',tooth,'parallel zoom and opposite scan silhouettes',counts)
+ } finally { await page.emulateMedia({reducedMotion:'no-preference'}) }
+}
+
 try{
  for(const tooth of process.env.AIBO_ARCH_47?[47,26]:[46,26]){
    await loadCase(tooth)
@@ -252,6 +296,7 @@ try{
    await btn('快捷操作说明').click()
    await btn('关闭说明').click()
    if(tooth>=40 && process.argv.includes('--regenerate')) await verifyRegeneration(tooth,before)
+   await verifyScanViews(tooth)
  }
  assert.deepEqual(errors,[])
 } catch(e){

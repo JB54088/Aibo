@@ -1,6 +1,7 @@
 import { useEffect, useRef } from 'react'
 import * as T from 'three'
 import { DentalCameraControls } from '../../../viewer/DentalCameraControls'
+import { DentalCamera } from '../../../viewer/DentalCamera'
 import { standardDirections, standardDistance } from '../../../viewer/standardView'
 import type { Geometry, XY } from '../types'
 import type { Overlap, SeatingPreview } from '../geometry/crownFit'
@@ -10,7 +11,7 @@ function sceneFor(canvas: HTMLCanvasElement, select: (i: number) => void, locate
   const renderer = new T.WebGLRenderer({ canvas, antialias: true, alpha: true })
   renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2))
   const scene = new T.Scene()
-  const camera = new T.PerspectiveCamera(32, 1, 0.05, 2000)
+  const camera = new DentalCamera(32)
   camera.position.set(0, -100, 75)
   const controls = new DentalCameraControls(camera, canvas)
   controls.smoothZoom = true
@@ -108,6 +109,9 @@ function sceneFor(canvas: HTMLCanvasElement, select: (i: number) => void, locate
         g.setIndex(new T.BufferAttribute(data.indices, 1))
         g.computeVertexNormals()
         g.computeBoundingBox()
+        camera.cover(g.boundingBox!.clone().expandByScalar(30),controls.target)
+        controls.minDistance = 0.5
+        controls.maxDistance = Math.max(100,standardDistance(g.boundingBox!,camera)*8)
         g.addGroup(0, scanFaces * 3, 0)
         if (scanFaces * 3 < data.indices.length) g.addGroup(scanFaces * 3, data.indices.length - scanFaces * 3, 1)
         model.geometry.dispose()

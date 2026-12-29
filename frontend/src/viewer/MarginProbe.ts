@@ -24,12 +24,12 @@ export class MarginProbe {
   private readonly ctx: CanvasRenderingContext2D;
   private readonly state: MarginScene;
   private readonly content: THREE.Group;
-  private readonly camera: THREE.PerspectiveCamera;
+  private readonly camera: THREE.PerspectiveCamera | THREE.OrthographicCamera;
   private readonly canvas: HTMLCanvasElement;
   private active = -1;
   private profileSide = 1;
 
-  constructor(state: MarginScene, content: THREE.Group, camera: THREE.PerspectiveCamera,
+  constructor(state: MarginScene, content: THREE.Group, camera: THREE.PerspectiveCamera | THREE.OrthographicCamera,
               canvas: HTMLCanvasElement) {
     this.state = state;
     this.content = content;
@@ -62,6 +62,11 @@ export class MarginProbe {
     return getSurface(object.geometry);
   }
 
+  private doubleSided(object:THREE.Mesh) {
+    const mat = object.material;
+    return (Array.isArray(mat) ? mat[0] : mat)?.side === THREE.DoubleSide;
+  }
+
   private modelRay(cursor: THREE.Vector2) {
     this.raycaster.setFromCamera(cursor, this.camera);
     const ray = this.raycaster.ray;
@@ -76,7 +81,7 @@ export class MarginProbe {
     return !!this.surface(scan).hit(ray, i => {
       const m = Array.isArray(materials) ? materials[i] : materials;
       return !!m?.visible && m.depthWrite;
-    }, distance);
+    }, distance, this.doubleSided(scan));
   }
 
   /** Pick handles in point mode, or the closest position on each projected
@@ -92,7 +97,8 @@ export class MarginProbe {
     const candidates = [];
     const width = this.canvas.clientWidth, height = this.canvas.clientHeight;
     if (!width || !height) return null;
-    const scale = height / (2 * Math.tan(THREE.MathUtils.degToRad(this.camera.fov / 2)));
+    const parallel = 'isOrthographicCamera' in this.camera;
+    const scale = height * this.camera.projectionMatrix.elements[5] / 2;
     const count = line ? points.length / 3 : st.marginHandles.length;
     const projected = new THREE.Vector3();
     const project = (sample: number) => {
@@ -118,11 +124,11 @@ export class MarginProbe {
           x = a.x+fraction*dx;
           y = a.y+fraction*dy;
           // Screen-space interpolation is not affine for a perspective camera.
-          t = fraction*a.depth / ((1-fraction)*b.depth+fraction*a.depth);
+          t = parallel ? fraction : fraction*a.depth / ((1-fraction)*b.depth+fraction*a.depth);
         }
       }
       const distance = Math.hypot(x,y);
-      const visibleRadius = line ? 0 : (st.handles[i]?.userData.radius ?? 0) * scale / b.depth;
+      const visibleRadius = line ? 0 : (st.handles[i]?.userData.radius ?? 0) * scale / (parallel ? 1 : b.depth);
       if (distance > Math.max(radius, visibleRadius + 3)) continue;
       const point = new THREE.Vector3().fromArray(points,index*3);
       const before = (i+count-1)%count;
@@ -135,7 +141,7 @@ export class MarginProbe {
     for (const candidate of candidates) {
       const ray = this.modelRay(cursor.clone().add(candidate.offset));
       const front = ray.origin.distanceTo(candidate.point) - 0.075;
-      if (this.surface(st.focusObj!).hit(ray, undefined, front) || this.blocked(ray, front)) continue;
+      if (this.surface(st.focusObj!).hit(ray, undefined, front, this.doubleSided(st.focusObj!)) || this.blocked(ray, front)) continue;
       if (releaseHit && !this.visibleJoin(cursor,releaseHit,candidate)) continue;
       return candidate;
     }
@@ -151,7 +157,7 @@ export class MarginProbe {
     let previous=tip, length=0;
     for (let i=1;i<steps;i++) {
       const ray=this.modelRay(cursor.clone().addScaledVector(anchor.offset,i/steps));
-      const p=surface.hit(ray);
+      const p=surface.hit(ray,undefined,Infinity,this.doubleSided(this.state.focusObj!));
       if (!p || this.blocked(ray,p.distanceTo(ray.origin)-0.02)) return false;
       length+=previous.distanceTo(p);
       if (length>MAX_MARGIN_JOIN_MM) return false;
@@ -183,7 +189,7 @@ export class MarginProbe {
     const target = pick ? cursor.clone().add(pick.offset) : cursor;
     const ray = this.modelRay(target);
     const surface = this.surface(st.focusObj!);
-    const hit = surface.hit(ray);
+    const hit = surface.hit(ray, undefined, Infinity, this.doubleSided(st.focusObj!));
     if (!hit || this.blocked(ray, hit.distanceTo(ray.origin) - 0.02) ||
         (drag && st.marginTool === 'point' && hit.distanceTo(drag.start) > 6)) return this.hide();
     if (!display && !st.marginSnap) return hit;
@@ -192,7 +198,9 @@ export class MarginProbe {
     // where the pencil is now, on the original loop, never on the preview.
     const sectionAt = drag && st.marginTool === 'point' ? drag.start : hit;
     const { outward, normal } = sectionFrame(drag?.loop ?? st.marginPoints!, sectionAt, axis);
-    const worldHeight = 2 * ray.origin.distanceTo(hit) * Math.tan(THREE.MathUtils.degToRad(this.camera.fov / 2));
+    const depth = 'isOrthographicCamera' in this.camera ? 1 : -hit.clone().add(this.content.position)
+      .applyMatrix4(this.camera.matrixWorldInverse).z;
+    const worldHeight = 2 * depth / this.camera.projectionMatrix.elements[5];
     const mmPerPixel = worldHeight / this.canvas.clientHeight;
     const tolerance = Math.min(0.15, mmPerPixel * 7);
     const profile = surface.section(hit, normal, display ? 1.6 : tolerance + 0.11);

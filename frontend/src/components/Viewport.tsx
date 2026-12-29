@@ -4,6 +4,7 @@ import { MarginProbe, type MarginScene } from '../viewer/MarginProbe';
 import { MarginTube } from '../viewer/MarginTube';
 import { MarginInk } from '../viewer/MarginInk';
 import { DentalCameraControls } from '../viewer/DentalCameraControls';
+import { DentalCamera } from '../viewer/DentalCamera';
 import { SurfacePicker } from '../viewer/SurfacePicker';
 import { PrintAssembly, type PrintLayer } from '../viewer/PrintAssembly';
 import { standardDirections, standardDistance, visibleBounds } from '../viewer/standardView';
@@ -113,7 +114,7 @@ interface Live extends MarginScene {
   readings: ViewportProps['readings'];
   marginView: boolean;
   marginPending: boolean;
-  camera: THREE.PerspectiveCamera | null;
+  camera: DentalCamera | null;
   renderer: THREE.WebGLRenderer | null;
   controls: DentalCameraControls | null;
   transformControls: TransformControls | null;
@@ -356,7 +357,7 @@ export default function Viewport({
     const scene = new THREE.Scene();
     scene.background = new THREE.Color(0xf5f7fa);
 
-    const camera = new THREE.PerspectiveCamera(38, 1, 0.1, 10000);
+    const camera = new DentalCamera();
     camera.up.set(0, 0, 1);
     camera.position.set(0, -120, 90);
 
@@ -991,6 +992,11 @@ export default function Viewport({
     renderer.domElement.addEventListener('lostpointercapture', cancelDrag);
 
     (window as unknown as Record<string, unknown>).__aierViewport = {
+      projectionInfo: () => ({
+        parallel:camera.isOrthographicCamera, heightMm:camera.top-camera.bottom,
+        near:camera.near, far:camera.far, standoff:camera.position.distanceTo(controls.target),
+        scanSides: Array.isArray(live.meshObj?.material) ? live.meshObj.material.map(m=>m.side) : [],
+      }),
       printInfo: () => Array.from(live.print.parts, ([key, part]) => ({
         key, visible: part.visible, opacity: part.material.opacity,
         faces: part.geometry.index!.count / 3, toScan: part.matrix.toArray(),
@@ -1286,6 +1292,9 @@ export default function Viewport({
 
     const material = new THREE.MeshStandardMaterial({
       color: 0xc4c4c8,
+      // Intraoral scans are often open sheets. The reverse side must still
+      // cover the farther arch without adding geometry to the source data.
+      side: THREE.DoubleSide,
       roughness: 0.62,
       metalness: 0.04,
     });
@@ -1310,9 +1319,6 @@ export default function Viewport({
     const distance = (radius / Math.sin(fov / 2)) * 1.15;
     camera.up.set(0, 0, 1);
     camera.position.set(0, -0.62, 0.78).normalize().multiplyScalar(distance);
-    camera.near = Math.max(distance / 300, 0.01);
-    camera.far = distance * 40;
-    camera.updateProjectionMatrix();
     controls.target.set(0, 0, 0);
     controls.minDistance = radius * 0.05;
     controls.maxDistance = distance * 6;
@@ -1636,6 +1642,7 @@ export default function Viewport({
     const colored = !!focusColors && focusColors.length === focus.positions.length;
     const material = new THREE.MeshStandardMaterial({
       color: colored ? 0xffffff : 0xc4c4c8,
+      side: THREE.DoubleSide,
       roughness: 0.55,
       metalness: 0.04,
       polygonOffset: true,
@@ -1670,9 +1677,6 @@ export default function Viewport({
       camera.position
         .copy(target)
         .add(new THREE.Vector3(0, -0.72, 0.55).normalize().multiplyScalar(dist));
-      camera.near = Math.max(dist / 400, 0.01);
-      camera.far = dist * 60;
-      camera.updateProjectionMatrix();
       controls.aim();
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -1797,15 +1801,15 @@ export default function Viewport({
     if (!obj || !mesh || !Array.isArray(obj.material)) return;
     const { labels, indices } = mesh;
     const draw = indices.slice();
-    if (patchFaces) {
+    if (focus && patchFaces) {
       for (const f of patchFaces) draw[3 * f + 2] = draw[3 * f + 1] = draw[3 * f];
-    } else if (selectedPart !== undefined && labels) {
+    } else if (focus && selectedPart !== undefined && labels) {
       for (let i = 0; i < draw.length; i += 3) {
         if (labels[draw[i]] === selectedPart) draw[i + 2] = draw[i + 1] = draw[i];
       }
     }
     obj.geometry.setIndex(new THREE.BufferAttribute(draw, 1));
-  }, [mesh, selectedPart, patchFaces]);
+  }, [mesh, !!focus, selectedPart, patchFaces]);
 
   useEffect(() => {
     const obj = liveRef.current.meshObj;
@@ -1871,11 +1875,30 @@ export default function Viewport({
       savedMarginView.current = {
         target: controls.target.clone(),
         orientation: camera.quaternion.clone(),
-        distance: camera.position.distanceTo(controls.target),
+        distance: controls.distance,
       };
     }
     lastViewWasMargin.current = marginView;
   }, [marginView, showCrown, crown, mesh, tooth, selectedPart, focus]);
+
+  // Fit depth separately from magnification. Include the whole scan and
+  // registered parts even if a layer is temporarily hidden. A camera gesture
+  // never walks the source vertices or rebuilds the picking index.
+  useEffect(() => {
+    const live=liveRef.current;
+    if (!mesh || !live.camera || !live.controls || !live.content) return;
+    const bounds=new THREE.Box3(new THREE.Vector3().fromArray(mesh.bounds),
+      new THREE.Vector3().fromArray(mesh.bounds,3)).translate(live.content.position);
+    for (const obj of [live.focusObj,live.crownObj,live.innerObj,...live.print.parts.values()]) {
+      if (!obj) continue;
+      obj.updateWorldMatrix(true,false);
+      const geo=obj.geometry;
+      if (!geo.boundingSphere) geo.computeBoundingSphere();
+      if (geo.boundingSphere) bounds.union(geo.boundingSphere.clone().applyMatrix4(obj.matrixWorld)
+        .getBoundingBox(new THREE.Box3()));
+    }
+    live.camera.cover(bounds,live.controls.target);
+  }, [mesh,focus,crown,crownPivot,crownTransform,inner,printLayers]);
 
   useEffect(() => {
     const { camera, controls, content, meshObj } = liveRef.current;
@@ -1908,7 +1931,7 @@ export default function Viewport({
     }
     const poleUp = id === 3 ? new THREE.Vector3(0, -1, 0) : undefined;
     let dir = camera.position.clone().sub(controls.target).normalize();
-    let distance = camera.position.distanceTo(controls.target);
+    let distance = controls.distance;
     const center = controls.target.clone();
     if (id === 9 && focusRef.current) {
       const box = marginPoints && marginPoints.length > 6
@@ -1921,8 +1944,7 @@ export default function Viewport({
       distance =
         (height * 0.5) /
           Math.tan(THREE.MathUtils.degToRad(camera.fov / 2)) /
-          Math.min(1.12, camera.aspect) +
-        span.z * 0.37;
+          Math.min(1.12, camera.aspect);
       dir = new THREE.Vector3(-0.07, -0.012, workingSide).normalize();
     } else if (id === 10 && mesh) {
       center.set(0, 0, 0);
@@ -1930,15 +1952,14 @@ export default function Viewport({
       distance =
         ((mesh.bounds[3] - mesh.bounds[0]) * 0.69) /
           Math.tan(THREE.MathUtils.degToRad(camera.fov / 2)) /
-          Math.min(1.55, camera.aspect) +
-        (mesh.bounds[4] - mesh.bounds[1]) * 0.45;
+          Math.min(1.55, camera.aspect);
     } else if (id === 8 && mesh) {
       const [x, y, z, X, Y, Z] = mesh.bounds;
       center.set(0, 0, 0);
       const extent = Math.max((X - x) / camera.aspect, Y - y, 1);
       const multi = mesh.componentCount > 1;
       distance = multi
-        ? (extent * 0.57) / Math.tan(THREE.MathUtils.degToRad(camera.fov / 2)) + (Z - z) * 0.42
+        ? (extent * 0.57) / Math.tan(THREE.MathUtils.degToRad(camera.fov / 2))
         : Math.max(extent, Z - z) * 2.1;
       dir = multi
         ? new THREE.Vector3(0, -0.08, workingSide).normalize()
@@ -1961,13 +1982,11 @@ export default function Viewport({
           // Frame the assembly on explicit request. Receiving worker results
           // or changing layer visibility must never reset a user's camera.
           const size = box.getSize(new THREE.Vector3());
-          distance = size.y / 2 + Math.max(size.x / camera.aspect, size.z, 1) *
+          distance = Math.max(size.x / camera.aspect, size.z, 1) *
             0.63 / Math.tan(THREE.MathUtils.degToRad(camera.fov / 2));
         } else distance = standardDistance(box, camera);
         if (parts.size) {
           controls.maxDistance = Math.max(controls.maxDistance, distance * 3);
-          camera.far = Math.max(camera.far, controls.maxDistance + box.getSize(new THREE.Vector3()).length());
-          camera.updateProjectionMatrix();
         }
       }
     } else {
@@ -2050,13 +2069,13 @@ export default function Viewport({
     const {camera,renderer,content} = liveRef.current;
     if (!camera || !renderer || !content || Math.hypot(start.x-event.clientX,start.y-event.clientY)<6) return;
     const rect=renderer.domElement.getBoundingClientRect();
-    const direction=(x:number,y:number) => new THREE.Vector3((x-rect.left)*2/rect.width-1,1-(y-rect.top)*2/rect.height,0.5)
-      .unproject(camera).sub(camera.position).normalize();
-    const a=direction(start.x,start.y), b=direction(event.clientX,event.clientY);
-    const n=new THREE.Vector3().crossVectors(a,b).normalize();
+    const unproject=(x:number,y:number) => new THREE.Vector3((x-rect.left)*2/rect.width-1,1-(y-rect.top)*2/rect.height,0)
+      .unproject(camera);
+    const a=unproject(start.x,start.y), b=unproject(event.clientX,event.clientY);
     const along=new THREE.Vector3().subVectors(b,a).normalize();
-    // The section passes through the camera and both pointer rays in mesh coordinates.
-    onSection?.({normal:n.toArray(), origin:content.worldToLocal(camera.position.clone()).toArray(), along:along.toArray()});
+    // Parallel rays share a direction, not an origin. Anchor on the drawn line.
+    const n=camera.getWorldDirection(new THREE.Vector3()).cross(along).normalize();
+    onSection?.({normal:n.toArray(), origin:content.worldToLocal(a).toArray(), along:along.toArray()});
   };
 
   return (

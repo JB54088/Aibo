@@ -90,7 +90,7 @@ export class MarginSurface {
     this.positionVersion = this.positions.version;
   }
 
-  hit(ray: Ray, visible?: (material: number) => boolean, maxDistance = Infinity) {
+  hit(ray: Ray, visible?: (material: number) => boolean, maxDistance = Infinity, doubleSided = false) {
     const closest = new Vector3();
     let found = false;
     let distance = maxDistance ** 2;
@@ -102,13 +102,13 @@ export class MarginSurface {
         distance = d;
       }
       return false;
-    }, visible);
+    }, visible, doubleSided);
     return found ? closest : null;
   }
 
-  /** Local front-facing hits in index order. The point is reused. Return true to stop at a blocker. */
+  /** Respect the rendered surface side. The point is reused. Return true to stop at a blocker. */
   visitHits(ray: Ray, visit: (point: Vector3, offset: number, material: number) => boolean,
-            visible?: (material: number) => boolean) {
+            visible?: (material: number) => boolean, doubleSided = false) {
     this.buildNext();
     const a = new Vector3(), b = new Vector3(), c = new Vector3(), intersection = new Vector3();
     for (const block of this.blocks) {
@@ -117,7 +117,7 @@ export class MarginSurface {
         a.fromBufferAttribute(this.positions, this.indices.getX(i));
         b.fromBufferAttribute(this.positions, this.indices.getX(i+1));
         c.fromBufferAttribute(this.positions, this.indices.getX(i+2));
-        if (ray.intersectTriangle(a, b, c, true, intersection) && visit(intersection, i, block.material)) return;
+        if (ray.intersectTriangle(a, b, c, !doubleSided, intersection) && visit(intersection, i, block.material)) return;
       }
     }
   }

@@ -95,6 +95,25 @@ sheets.setDrawRange(0,Infinity);
 scan.material[1].side = T.BackSide;
 assert.equal(compare(scan).distance,10);
 scan.material[1].side = T.FrontSide;
+// A scan is an open sheet. From below, the first visible back face must
+// also be the first picked face and block interactions with the far arch.
+ray.ray.origin.z = -10;
+ray.ray.direction.z = 1;
+assert.equal(compare(scan), undefined);
+for (const m of scan.material) m.side = T.DoubleSide;
+assert.equal(compare(scan).faceIndex,0);
+assert(!picker.blocked(scan,ray,10));
+assert(picker.blocked(scan,ray,10.01));
+const sheetsIndex = getSurface(sheets);
+assert(!sheetsIndex.hit(ray.ray));
+assert.equal(sheetsIndex.hit(ray.ray,undefined,10.01,true).z,0);
+scan.material[0].visible = false;
+assert.equal(compare(scan).faceIndex,1);
+assert(!picker.blocked(scan,ray,10.01));
+scan.material[0].visible = true;
+for (const m of scan.material) m.side = T.FrontSide;
+ray.ray.origin.z = 10;
+ray.ray.direction.z = -1;
 scan.layers.set(1);
 compare(scan);
 scan.layers.set(0);

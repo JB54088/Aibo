@@ -19,11 +19,14 @@ export class SurfacePicker {
     const visible = (i: number) => Array.isArray(material) ? !!material[i]?.visible : material.visible;
     const surface = cachedSurface(geometry);
     // Three ignores geometry groups for a single material and requires groups for arrays.
-    // Leave custom raycasts, clipping and non-front-facing materials on its native path.
+    // Keep two-sided scans on the cached path. Mixed sides and custom raycasts
+    // use the native implementation so each group's visibility stays correct.
+    const side = Array.isArray(material) ? material[0]?.side : material.side;
     if (!surface || obj.raycast !== THREE.Mesh.prototype.raycast || obj.morphTargetInfluences?.length ||
         geometry.drawRange.start || geometry.drawRange.count < surface.indices.count ||
-        (Array.isArray(material) ? !geometry.groups.length || material.some(m => m.side !== THREE.FrontSide)
-          : geometry.groups.length || material.side !== THREE.FrontSide)) {
+        side === THREE.BackSide ||
+        (Array.isArray(material) ? !geometry.groups.length || material.some(m => m.side !== side)
+          : geometry.groups.length)) {
       return raycaster.intersectObject(obj, false).find(hit =>
         (limit === undefined || hit.distance < limit) && visible(hit.face?.materialIndex ?? 0)) ?? null;
     }
@@ -40,7 +43,7 @@ export class SurfacePicker {
       materialIndex = group;
       localPoint.copy(hit);
       return limit !== undefined;
-    }, visible);
+    }, visible, side === THREE.DoubleSide);
     if (offset < 0) return null;
     const result: THREE.Intersection = { object: obj, point: point.copy(localPoint).applyMatrix4(obj.matrixWorld), distance };
     if (limit !== undefined) return result;
