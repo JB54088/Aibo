@@ -16,6 +16,7 @@ export function useCaseModels(files: File[], sources: { bounds: number[] }[], to
   const arch: Arch = tooth < 30 ? 'upper' : 'lower'
   const { range, base, die, model, wall, groove, width, gingival, top } = plan
   const [x,y,z] = target ?? []
+  const [ax,ay,az] = axis ?? []
   const { inputs, jobs, issue } = useMemo(() => {
     const jobs: Partial<Record<Arch, Job>> = {}
     const bounds = sources.map(s => s.bounds)
@@ -30,13 +31,15 @@ export function useCaseModels(files: File[], sources: { bounds: number[] }[], to
     const b = bounds[source]
     const mid = [0,1,2].map(i => (b[i]+b[3+i])/2)
     for (const { arch: side, index } of inputs) {
-      jobs[side] = { file: files[index], sample, tooth, preparation:side === arch ? prep : undefined,
-        initial: printOptions({ range, base, die, model, wall, groove, width, gingival, top },
-          side === arch, target ? [x,y,z] : undefined, mid, margin) }
+      const initial = printOptions({ range, base, die, model, wall, groove, width, gingival, top },
+        side === arch, target ? [x,y,z] : undefined, mid, margin)
+      if (initial.finish.extra && initial.finish.groove && initial.finish.target?.margin && az != null)
+        initial.finish.removalAxis = [ax,ay,az]
+      jobs[side] = { file: files[index], sample, tooth, preparation:side === arch ? prep : undefined, initial }
     }
     return { inputs, jobs }
   }, [files, sources, arch, tooth, sample, range, base, die, model, wall, x, y, z,
-    margin, groove, width, gingival, top, prep, archOnly])
+    margin, groove, width, gingival, top, prep, archOnly, ax,ay,az])
   const upper = useBuilder('upper', files, jobs.upper)
   const lower = useBuilder('lower', files, jobs.lower)
   const byArch = { upper, lower }

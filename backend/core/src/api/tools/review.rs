@@ -6,6 +6,8 @@ use super::{
 use glam::DVec3;
 use wasm_bindgen::prelude::*;
 
+mod dynamic;
+
 // A normal ray must *exit* material. An entry through a nearby fold on the
 // source side is not the opposite wall. Never impose a minimum wall as a filter.
 pub(super) fn wall_exit(

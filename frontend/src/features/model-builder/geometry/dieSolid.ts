@@ -1,10 +1,11 @@
 import type { Manifold, ManifoldToplevel } from 'manifold-3d'
 import type { Finish, Geometry, Report, XY } from '../types'
-import { dieProfile, grooveCutter } from './dieProfile.ts'
+import { dieProfile, grooveCutter, heightAt } from './dieProfile.ts'
 import { checkCollar } from './dieCollar.ts'
 import { adaptiveContour } from './adaptiveContour.ts'
 import { marginDeviation } from './dieRegistration.ts'
 import { auditGroove } from './grooveAudit.ts'
+import { dieFrame, protectPreparation, verifyPreparation } from './dieRelief.ts'
 
 type Own = (part: Manifold) => Manifold
 const facets = 64
@@ -95,12 +96,90 @@ export function separate(lib: ManifoldToplevel, own: Own, outer: Manifold, s: Fi
     return copy ? [path] : [path, expanded(lib,path,gap)]
   }
   const fixed = contours(offset)
-  const paths = profile ? checkCollar(outer,profile.rim,fixed,offset,contours,report,s.adaptive ? avoid => {
+  const orientCopy = !!(copy && s.removalAxis && s.groove)
+  const paths = profile ? checkCollar(outer,profile.rim,fixed,offset,contours,report,s.adaptive && !orientCopy ? avoid => {
     const {path,min,max} = adaptiveContour(lib,profile.rim,fixed[0],offset,copy ? 0 : gap,avoid)
     return {paths:copy ? [path] : [path,expanded(lib,path,gap)],min,max}
-  } : undefined) : fixed
+  } : undefined,!orientCopy) : fixed
   const body = (path: XY[]) => profile ? drafted(lib,own,path,bottom,knee,top,slope) :
     transform(path,bottom,top-bottom)
+  if (orientCopy && profile && s.removalAxis && s.groove && report.dieWarning) {
+    const frame = dieFrame(s.removalAxis,report.toScan,profile.rim)
+    const aligned = own(outer.transform(frame.to))
+    const local = dieProfile(lib,profile.rim.flatMap(frame.point))
+    const {safe,vertices,projection} = protectPreparation(lib,source,report.scanFaces,frame,local)
+    const localPaths = (width:number):XY[][]=>[local.offset(width).map(([x,y])=>[Math.fround(x),Math.fround(y)])]
+    const limits = localPaths(offset)
+    const localSurvey={...report}
+    const outline = s.adaptive ? checkCollar(aligned,local.rim,limits,offset,localPaths,localSurvey,avoid=>{
+      const {path,min,max}=adaptiveContour(lib,local.rim,limits[0],offset,0,avoid)
+      return {paths:[path],min,max}
+    }) : limits
+    const end = aligned.boundingBox().max[2]+1
+    const start = aligned.boundingBox().min[2]-1
+    const wall = drafted(lib,own,outline[0],start,local.minZ,end,slope)
+    const blank = own(aligned.intersect(wall))
+    attached(blank)
+    const shoulder = grooveCutter(lib,own,local,{...s.groove,width:offset+0.12},refine,undefined,undefined,
+      {lip:Math.min(0.15,s.groove.top/2),end},safe.rim)
+    let stock = own(blank.subtract(shoulder))
+    attached(stock)
+    const pieces=stock.decompose().map(own)
+    if(pieces.length!==1) {
+      const onBed=pieces.filter(p=>Math.abs(own(p.transform(frame.back)).boundingBox().min[2])<1e-5)
+      const [x,y]=local.center
+      if(onBed.length!==1 || outer.decompose().map(own).length!==1 || pieces.some(p=>p!==onBed[0] &&
+        (p.boundingBox().min[2]<=local.maxZ+Math.max(0.35,s.groove!.top) || p.rayCast([x,y,start],[x,y,end]).length)))
+        throw Error('代型包含独立碎片，请复核边缘线与邻牙')
+      stock=onBed[0]
+      report.excludedOverhangs=pieces.length-1
+    }
+    report.dieTaper = taper
+    const cutter = grooveCutter(lib,own,local,s.groove,refine,s.variableGroove ? outline[0] : undefined,report,undefined,safe.rim)
+    let part = own(stock.subtract(cutter))
+    // At binary32 precision an intersection on a scan vertex can fold an
+    // extremely thin boolean sliver. Only after a rejected export, collapse
+    // 1 nm slivers then recheck the complete preparation and the actual cut.
+    if(refine)part=own(part.simplify(1e-6))
+    attached(part)
+    verifyPreparation(part,vertices)
+    report.grooveVolume=stock.volume()-part.volume()
+    if (!(report.grooveVolume>1e-6))throw Error('开沟未切到代型，请复核边缘线、模型方向和开沟距离')
+    report.grooveAudit=auditGroove(stock,part,cutter,local.rim,s.groove,report.grooveWidths?.path)
+    if(report.grooveAudit.residual)throw Error('开沟后刀具范围内仍有残留材料，请复核沟槽尺寸和边缘线')
+    if(part.decompose().map(own).length!==1)throw Error('代型包含独立碎片，请复核边缘线与邻牙')
+    // Rigid rotations may leave roundoff below the print bed (about 1e-14 mm).
+    // Snap only those floor points before checking the final STL.
+    const die = own(own(part.transform(frame.back)).warp(v=>{if(Math.abs(v[2])<1e-9)v[2]=0}))
+    attached(die)
+    if (die.volume()<20 || Math.abs(die.boundingBox().min[2])>1e-5)
+      throw Error('额外代型未延伸到平底或体积过小，请调整分区')
+    const mesh=die.getMesh()
+    const deviation=marginDeviation({...source,positions:mesh.vertProperties,indices:mesh.triVerts},mesh.triVerts.length/3,profile.rim)
+    if(deviation>report.marginDeviation!+1e-5)throw Error('开沟破坏代型边缘线，已停止切削')
+    report.relief={axis:s.removalAxis,originalRise:report.dieRiskRise!,shoulderVolume:blank.volume()-stock.volume(),
+      protectedVertices:vertices.length,projection}
+    report.dieMethod='margin'
+    report.dieOffset=offset
+    delete report.dieWarning
+    delete report.dieSuggestedOffset
+    delete report.dieSuggestedRise
+    delete report.dieRiskPoint
+    checkCollar(part,safe.rim,outline,offset,localPaths,report,undefined,false)
+    if(report.dieWarning && report.dieRiskPoint) {
+      report.dieRiskPoint=frame.bed(report.dieRiskPoint)
+      report.dieWarning='就位方向分割后高出保护轮廓 '+report.dieRiskRise!.toFixed(2)+' mm，请复核邻牙'
+    }
+    if(report.grooveAudit.roofPoint)report.grooveAudit.roofPoint=frame.bed(report.grooveAudit.roofPoint)
+    // Both overlays are rendered with the unmodified bed-space margin.
+    const bedXY=([x,y]:XY):XY=>{
+      const [u,v]=frame.bed([x,y,heightAt(local.rim,[x,y])])
+      return [u,v]
+    }
+    if(localSurvey.contour)report.contour={...localSurvey.contour,path:outline[0].map(bedXY)}
+    if(report.grooveWidths)report.grooveWidths.path=report.grooveWidths.path.map(bedXY)
+    return {model:outer,die}
+  }
   let die = own(outer.intersect(body(paths[0])))
   attached(die)
   if (profile) {

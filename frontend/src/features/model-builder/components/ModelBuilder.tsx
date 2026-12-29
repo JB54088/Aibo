@@ -181,6 +181,10 @@ function Jaw({ job, visible, fit, raw }: { job: Builder; visible: boolean; fit?:
             <h3>{f.extra ? '额外代型' : '可拆卸代型'}</h3>
             {byMargin ? <>
               <p>沿预备体边缘线分割。勾选「查看代型」可核对蓝色边缘线与实际切口。</p>
+              {report?.relief && <p>打印方向分割前高差 {report.relief.originalRise.toFixed(3)} mm。
+                沿就位道修整独立代型外肩，去除 {report.relief.shoulderVolume.toFixed(3)} mm³。
+                已复核 {report.relief.protectedVertices} 个预备体核心点，保护轮廓外高差 {report.dieRiskRise?.toFixed(3)} mm。
+                请检查边缘贴合与沟顶通路。</p>}
               {report?.marginDeviation != null && <p>边缘点距口扫表面最大 {report.marginDeviation < 0.001
                 ? '< 0.001' : report.marginDeviation.toFixed(3)} mm</p>}
               <label><input type="checkbox" checked={!!f.adaptive}

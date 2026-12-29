@@ -33,8 +33,12 @@ function distance(path: XY[], x: number, y: number) {
 // Construct nested bands from a single width field in millimetres
 // along the local outward normals.
 export function variableGroove(lib: ManifoldToplevel, rim: Vec3[], contour: XY[],
-  width: number, gingival: number, taper: number) {
+  width: number, gingival: number, taper: number, reference?: Vec3[]) {
   const polygon: XY[] = rim.map(([x,y])=>[x,y])
+  // The protected prep silhouette may extend beyond the margin. Start all
+  // nested tool bands on this silhouette, but budget and measure the
+  // prescription from the actual margin so the outer bank never expands.
+  const nominal: XY[] = reference?.map(([x,y])=>[x,y]) ?? polygon
   const samples: Sample[] = []
   // The wall tapers below the lowest margin. Reserve 0.10 mm of support
   // even at the deepest cut, plus a small budget for polygon discretisation.
@@ -56,8 +60,9 @@ export function variableGroove(lib: ManifoldToplevel, rim: Vec3[], contour: XY[]
     for (let j=0; j<n; j++) {
       const px = x+dx*j/n, py = y+dy*j/n
       const available = distance(contour,px,py)-inset
+      const setback = reference ? distance(nominal,px,py) : 0
       samples.push({ p:[px,py], nx:dy/length, ny:-dx/length,
-        length:length/n, limit:Math.min(width,available) })
+        length:length/n, limit:Math.min(width-setback,available) })
     }
   }
   const n = samples.length
@@ -107,7 +112,10 @@ export function variableGroove(lib: ManifoldToplevel, rim: Vec3[], contour: XY[]
   // Budget the simplifier's 0.5 µm chord tolerance and STL rounding
   // inside the prescribed cap, only when a variable field is needed.
   const variable = min < width-1e-8
-  if (variable) for (const sample of samples) sample.limit = Math.min(sample.limit,width-0.0006)
+  if (variable) for (const sample of samples) sample.limit = reference
+    ? sample.limit-0.0006 : Math.min(sample.limit,width-0.0006)
+  if (reference && samples.some(s=>s.limit<0.01))
+    throw Error('保护轮廓外的有效沟宽不足 0.01 mm，请检查边缘线与轮廓外扩')
   function ring(fraction: number) {
     // Join the tapered strips with round sectors on convex turns.
     // Positive winding resolves overlapping strips at concave corners.
@@ -148,7 +156,7 @@ export function variableGroove(lib: ManifoldToplevel, rim: Vec3[], contour: XY[]
         const px=x+(u-x)*j/count, py=y+(v-y)*j/count
         if (distance(contour,px,py) < reserve-1e-5)
           throw Error('开沟外侧支承空间不足，请增加代型外扩或减小锥度')
-        const d = distance(polygon,px,py)
+        const d = distance(nominal,px,py)
         low = Math.min(low,d)
         high = Math.max(high,d)
         total++

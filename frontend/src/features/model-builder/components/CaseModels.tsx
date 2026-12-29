@@ -33,6 +33,8 @@ function DieSummary({ report }: { report?: Report }) {
     {report.contour && <> · 自适应轮廓</>}
     {report.grooveWidths && <> · 可变沟宽 {report.grooveWidths.min.toFixed(2)}–{report.grooveWidths.max.toFixed(2)} mm</>}
     {report.dieTravel != null && <> · 拔出检查通过</>}
+    {report.relief && <span><br/>按就位道修整代型外肩，保留 {report.relief.protectedVertices} 个预备体核心点。
+      保护轮廓外高差 {report.dieRiskRise?.toFixed(2)} mm，请复核。</span>}
     {!!report.grooveAudit?.roof && <strong className="die-warning">沟顶有遮挡，最高 {report.grooveAudit.maxRoof.toFixed(2)} mm，请复核。</strong>}
     {report.grooveAudit?.cutSamples === 0 && <strong className="die-warning">抽查未覆盖去料区域，请复核沟槽。</strong>}
     {report.excludedOverhangs && <strong className="die-warning">

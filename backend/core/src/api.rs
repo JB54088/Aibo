@@ -863,10 +863,17 @@ impl Prescription {
         } else {
             first
         };
-        if candidate.is_err() && self.local {
-            // A partial ridge can give an unreliable tangent. Fall back only if the
-            // arch-oriented design could not be certified.
-            return build(auto_placement(inner, template, cervical, inner.axis, None));
+        if candidate.is_err() && self.local && let Some(x) = self.patch_axis {
+            // A world-X fallback turns posterior teeth across the arch. Keep
+            // the occlusal axis and search narrowly about the measured tangent.
+            for angle in [3.0_f64, -3., 6., -6., 10., -10.] {
+                let tangent = DQuat::from_axis_angle(inner.axis,angle.to_radians()) * x;
+                let mut next = auto_placement(inner, template, cervical, inner.axis, Some(tangent));
+                next.scale.z *= pose.scale.z / base.scale.z;
+                if let Ok(result) = build(next) {
+                    return Ok(result);
+                }
+            }
         }
         candidate
     }

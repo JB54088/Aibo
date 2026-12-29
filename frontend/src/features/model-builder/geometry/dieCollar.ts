@@ -103,7 +103,7 @@ type Adapt = (avoid: XY[]) => {paths: XY[][]; min:number; max:number}
 // Fixed mode keeps the original and only suggests a trial. Adaptive mode
 // remeasures the actual contour and its matching socket before cutting.
 export function checkCollar(arch: Manifold, rim: Vec3[], current: XY[][], offset: number,
-  contours: (offset: number) => XY[][], report: Report, adapt?: Adapt) {
+  contours: (offset: number) => XY[][], report: Report, adapt?: Adapt, suggest = true) {
   const measure = collarSurvey(arch,rim,current[current.length-1])
   const avoid: XY[] = []
   let peak = measure(current,adapt ? avoid : undefined)
@@ -132,7 +132,7 @@ export function checkCollar(arch: Manifold, rim: Vec3[], current: XY[][], offset
   report.dieRiskPoint = peak.point
   report.dieWarning = '分区内或切口处高出局部边缘线 ' + peak.rise.toFixed(2) + ' mm（打印坐标 XYZ ' +
     peak.point.map(v => v.toFixed(2)).join(', ') + ' mm），请复核是否切到邻牙，必要时试用较小外扩或调整方向'
-  if (adapt) return paths
+  if (adapt || !suggest) return paths
   let best = peak.rise
   for (let step=Math.ceil(offset*20)-1; step>=4; step--) {
     const trial = step/20

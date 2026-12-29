@@ -10,6 +10,9 @@ export type Finish = {
   // the top-level margin, after registration in the current print frame.
   target?: { point: number[]; range: '全颌' | '半颌' | '局部'; mid: number[]; axis: number[]; margin?: number[] }
   margin?: number[]
+  // Crown removal vector in scanner coordinates. Only an independent,
+  // grooved duplicate may tilt its collar. A keyed socket stays bed-normal.
+  removalAxis?: number[]
   groove?: { width: number; gingival: number; top: number } | null
   // Opt in per tooth. The prescribed offset and groove width are upper limits.
   adaptive?: boolean
@@ -68,6 +71,7 @@ export type Report = {
   marginDeviation?: number
   dieWarning?: string
   dieRiskRise?: number
+  relief?: { axis: number[]; originalRise: number; shoulderVolume: number; protectedVertices: number; projection: number }
   dieSuggestedOffset?: number
   dieSuggestedRise?: number
   grooveAudit?: {

@@ -2,6 +2,7 @@
 // 所有对 aier-core（wasm-bindgen 产物）的调用都在 Worker 内进行，避免阻塞 UI。
 
 import {reviewCrown, type ReviewRequest, type Feature} from '../lib/crownReview';
+import {adaptDynamic, type DynamicRequest} from '../lib/dynamicAdapt';
 import type {LiveRequest, LiveSamples} from '../lib/liveContacts';
 import { crownGeometryKey, crownInputs, grooveInputs, validate, type Plan } from '../lib/prescription';
 import init, {
@@ -31,6 +32,7 @@ import init, {
 } from '../../generated/wasm/aier_core.js';
 
 import { encodeArap, type ArapCommand } from '../lib/arap';
+import { plateauSeeds, consensusSeed, type Point3, type TracedSeed } from '../lib/prepConsensus';
 
 type BrushOptions = {
   arap?: ArapCommand;
@@ -203,6 +205,7 @@ export interface SculptResult {
 
 /// 导入牙冠模型（直接编辑）的结果：打开 / 雕刻 / 变换 / 撤销 / 重置共用。
 export interface EditResult {
+  dynamicStatus?: string;
   live?: LiveSamples;
   outerOffset?: number;
   positions: Float32Array;
@@ -303,6 +306,64 @@ function activeMesh(): ImportedMesh | null {
 function isUpperTooth(code: number): boolean {
   const tens = Math.floor(code / 10);
   return tens === 1 || tens === 2;
+}
+
+// Probe on temporary handles only. No proposal installs a mesh, margin,
+// insertion direction or undo state. Uncertain detections stay manual.
+const recentProposal=new WeakMap<ImportedMesh,{key:string; point:Point3|null}>();
+function locatePreparation(scan: ImportedMesh, tooth: number, pick?: Point3) {
+  const upper=isUpperTooth(tooth);
+  if(sources.length!==2 && !(sources.length===1 && pick)) return null;
+  const mid=sources.map(s=>{const b=s.bounds();return (b[2]+b[5])/2;});
+  if(mid.length===2 && Math.abs(mid[1]-mid[0])<=3)return null;
+  const side=mid.length===1 || (mid[0]>mid[1])===upper?0:1;
+  const jaw=sources[side], first=side?sources[0].triangle_count:0;
+  const seeds=plateauSeeds({positions:jaw.positions(),indices:jaw.indices(),bounds:jaw.bounds()},tooth,pick);
+  if(!seeds.length)return null;
+  const component=scan.pick_component(...seeds[0]);
+  if(component<0 || (pick && scan.pick_component(...pick)!==component))return null;
+  const key=JSON.stringify([tooth,component,seeds]);
+  const answer=(point:Point3|null)=>point && (!pick || Math.hypot(...pick.map((p,i)=>p-point[i]))<=2.25)
+    ? {point,component} : null;
+  const prior=recentProposal.get(scan);
+  if(prior?.key===key)return answer(prior.point);
+  const traces:TracedSeed[]=[];
+  const sign=upper?-1:1;
+  for(const point of seeds){
+    if(scan.pick_component(...point)!==component)continue;
+    try {
+      const faces=scan.patch_faces(...point,tooth%10>=6?9:7.5);
+      if(faces.some(f=>f<first || f>=first+jaw.triangle_count))continue;
+      const part=scan.extract_patch(faces);
+      try {
+        const probe=make_margin_tracer(part);
+        try {
+          const margin=probe.propose_margin(...point,0,0,sign);
+          try {
+            if(margin.axis()[2]*sign>0) {
+              const curve=margin.points();
+              const trace:TracedSeed={point,curve};
+              traces.push(trace);
+              // Same kernel, initial axis and cone as the user-facing search.
+              // This probe is disposable and never commits a new insertion axis.
+              const seat=probe.survey_margin(Float64Array.from(curve),0,0,sign,15);
+              try {
+                const depth=seat.overhang()[0];
+                if(Number.isFinite(depth) && seat.region_faces && !seat.obstructions().length)
+                  trace.seat={depth,limit:seat.margin_limit,tilt:seat.tilt_deg};
+              } finally {seat.free();}
+            }
+          } finally {margin.free();}
+        } finally {probe.free();}
+      } finally {part.free();}
+    } catch (error) {
+      if(error instanceof WebAssembly.RuntimeError) throw error;
+      // Rejected or incomplete projections cannot vote in the consensus.
+    }
+  }
+  const point=consensusSeed(traces);
+  recentProposal.set(scan,{key,point});
+  return answer(point);
 }
 
 function sourceInfos(): SourceInfo[] {
@@ -613,6 +674,7 @@ export type CoreRequest =
   | { id: number; method: 'sources_info' }
   | { id: number; method: 'demo_arch'; args: { tooth: number } }
   | { id: number; method: 'analyze_dentition'; args: { tooth: number } }
+  | { id: number; method: 'locate_preparation'; args: {tooth: number; point?: Point3} }
   | {
       id: number;
       method: 'extract_component';
@@ -765,6 +827,7 @@ export type CoreRequest =
   | { id:number; method:'crown_review'; args:ReviewRequest }
   | { id:number; method:'edit_feature'; args:{index:number;radius:number;amount:number} }
   | { id:number; method:'adapt_current'; args:{proximal:number;occlusal:number} }
+  | { id:number; method:'adapt_dynamic'; args:DynamicRequest }
   | { id: number; method: 'export_crown'; args: { format: string; revision?:number } };
 
 export type CoreResponse =
@@ -775,7 +838,7 @@ self.onmessage = async (event: MessageEvent<CoreRequest>) => {
   const req = event.data;
   const firstFreeEdit = !crownEditor && !crownEdit9 &&
     (req.method === 'crown_deform' || req.method === 'crown_screw_channel' || req.method === 'refine_patch'
-      || req.method === 'edit_feature' || req.method === 'adapt_current');
+      || req.method === 'edit_feature' || req.method === 'adapt_current' || req.method === 'adapt_dynamic');
   try {
     await ensureReady();
     let result: unknown;
@@ -835,6 +898,11 @@ self.onmessage = async (event: MessageEvent<CoreRequest>) => {
       case 'analyze_dentition': {
         if (!importedMesh) throw new Error('请先导入模型文件');
         result = importedMesh.analyze_for_tooth(req.args.tooth);
+        break;
+      }
+      case 'locate_preparation': {
+        if (!importedMesh) throw new Error('请先导入模型文件');
+        result=locatePreparation(importedMesh,req.args.tooth,req.args.point);
         break;
       }
       case 'extract_component': {
@@ -995,6 +1063,21 @@ self.onmessage = async (event: MessageEvent<CoreRequest>) => {
           result=review;
           for(const side of [review.mesial,review.distal])if(side)transfer.push(side.values.buffer);
         } finally {temporary?.free()}
+        break;
+      }
+      case 'adapt_dynamic': {
+        ensureToothFresh();
+        if(!marginTracer||crownEditor)throw Error('请先生成带有分区的牙冠');
+        if(generated.get(marginTracer)?.tooth!==req.args.tooth)throw Error('牙位已变化，请先重新生成');
+        const ed=ensureCrownEdit9();
+        const started=performance.now();
+        const relief=adaptDynamic(ed,marginTracer,sources,req.args);
+        const packed=packEditResult(relief.result,performance.now()-started,false);
+        packed.out.dynamicStatus=relief.status;
+        packed.out.outerOffset=ed.outer_offset;
+        clearLiveProbe();
+        result=packed.out;
+        transfer=packed.transfer;
         break;
       }
       case 'edit_feature':
@@ -1614,7 +1697,7 @@ self.onmessage = async (event: MessageEvent<CoreRequest>) => {
     }
     if (['open_stl','open_mesh','append_mesh','select_tooth','extract_component','design_crown',
       'shape_crown','transform_crown','crown_editor_open','crown_transform','crown_deform',
-      'crown_screw_channel','edit_feature','adapt_current','shell_brush','crown_sculpt',
+      'crown_screw_channel','edit_feature','adapt_current','adapt_dynamic','shell_brush','crown_sculpt',
       'sculpt_crown','undo_sculpt','reset_sculpt','crown_undo','crown_reset','refine_patch','restore_crown_draft'].includes(req.method)) crownRevision++;
     if (firstFreeEdit && !(result as EditResult).canUndo) dropCrownEdit9();
     if (fittedTemplate) transfer.push(fittedTemplate.buffer);

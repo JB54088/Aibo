@@ -355,6 +355,8 @@ export default function App() {
     (ToothRegionResult & { pick: [number, number, number] }) | null
   >(null);
   const [awaitingPick, setAwaitingPick] = useState(false);
+  const [exactPick, setExactPick] = useState(false);
+  type PrepSuggestion = {point:[number,number,number]; component:number};
   const [pickBusy, setPickBusy] = useState(false);
 
   // 任务 8：导入用途（预备体扫描 → 设计牙冠；已有牙冠模型 → 直接编辑）与导入牙冠编辑状态
@@ -1574,6 +1576,8 @@ export default function App() {
     const client = clientRef.current;
     if (!client) return;
     const code = toothRef.current;
+    const request = pickTokenRef.current;
+    setExactPick(false);
     setWorkingSide(isUpperFdi(code) ? -1 : 1);
     setGroup(0);
     setTool(null);
@@ -1636,6 +1640,14 @@ export default function App() {
       } else if (target && confident) {
         await selectDentitionTooth(target.component, target, undefined, false, scan, parts);
       } else {
+        const proposal = !reference && archSize(scan.bounds)
+          ? await client.call<PrepSuggestion|null>('locate_preparation',{tooth:code}) : null;
+        if (client !== clientRef.current || request !== pickTokenRef.current || code !== toothRef.current) return;
+        if (proposal) {
+          await selectDentitionTooth(proposal.component, undefined, proposal.point, false, scan, parts,
+            undefined, '自动定位候选，请核对牙位及边缘线。位置不符可重新定位。');
+          return;
+        }
         setAwaitingPick(true);
         awaitingPickRef.current = true;
         setDentStatus('无法可靠匹配 ' + code + ' 号预备体，请在三维模型上点选这颗牙的中心。');
@@ -1753,6 +1765,7 @@ export default function App() {
     original = mesh,
     parts = sources,
     reference?:CaseReference,
+    selectionNote?:string,
   ) => {
     const client = clientRef.current;
     if (!client) return;
@@ -1836,7 +1849,7 @@ export default function App() {
       setAxis(m.axis);
       setWorkingSide(m.axis[2] < 0 ? -1 : 1);
       setView({ id: 9 });
-      setDentStatus(null);
+      setDentStatus(selectionNote ?? null);
     } catch (err) {
       if (token !== detectTokenRef.current) return;
       setMarginStatus(
@@ -2259,6 +2272,24 @@ export default function App() {
     opposing:occlusionIssue?undefined:oppositeIndex,full:tool==='export',
     busy:geometryBusy||!!pendingEdit||busy||page==='setup',
   });
+  const applyDynamic=async ()=>{
+    const client=clientRef.current;
+    if(!client || !design || !crownBuffers || locked || pendingEdit || guidance.lift!==0 ||
+      occlusionIssue || prepCheck || inspectBoth || heatStatus) return;
+    // locked covers pointer-down strokes and pending samples. Pause only the
+    // idle brush so an occlusion adjustment cannot start another stroke.
+    setSculptMode(false);
+    setCrownEditBusy(true);
+    setCrownEditStatus('正在计算运动包络并复核约束…');
+    try {
+      const res=await client.call<EditResult>('adapt_dynamic',{
+        tooth, opposing:oppositeIndex, guidance, occlusal:+plan.occlusal,
+      });
+      applyCrownOverride(res,crownBuffers.indices);
+      setCrownEditStatus(res.dynamicStatus || '已调整，请复核运动轨迹。');
+    } catch(e) {setCrownEditStatus(e instanceof Error?e.message:String(e))}
+    finally {setCrownEditBusy(false)}
+  };
   const applyLocalEdit=async (feature?:{radius:number;amount:number})=>{
     const client=clientRef.current;
     if(!client||!design||!crownBuffers||locked||pendingEdit)return;
@@ -2509,7 +2540,13 @@ export default function App() {
         )
       )
         return;
-      await selectDentitionTooth(component, item, point, sampleActive);
+      const request=pickTokenRef.current;
+      const proposal = !exactPick && !item && !sampleActive && archSize(mesh.bounds)
+        ? await client.call<PrepSuggestion|null>('locate_preparation',{tooth,point}) : null;
+      if (client !== clientRef.current || request !== pickTokenRef.current || tooth !== toothRef.current) return;
+      const snap = proposal?.component === component ? proposal : null;
+      await selectDentitionTooth(component, item, snap?.point ?? point, sampleActive,mesh,sources,undefined,
+        snap ? '已按平台多点定位，请核对牙位及边缘线。' : undefined);
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
     } finally {
@@ -3123,7 +3160,9 @@ export default function App() {
 
   const fmtPoint = (p: number[]) => `(${p.map((v) => v.toFixed(2)).join(', ')})`;
 
-  const stageStatus = busy
+  const stageStatus = dentBusy && !pickBusy
+    ? '正在比对预备体候选、边缘线和就位方向…'
+    : busy
     ? '正在解析模型文件…'
     : pickBusy
       ? importMode === 'crown'
@@ -3213,6 +3252,11 @@ export default function App() {
             </small>
           </details>}
         </> : marginPoints && <small>{axisBusy ? '正在计算倒凹与悬突…' : '等待边缘线复核…'}</small>}
+      {tool === 'margin' && seatBlocked && !surveyError &&
+        <button type="button" className="line-action" disabled={locked} onClick={()=>{
+          openTool('axis', false);
+          void optimizeAxis();
+        }}>按边缘线优化就位道</button>}
       {tool === 'margin' && (seatBlocked || surveyError) &&
         <button type="button" className="line-action" disabled={locked} onClick={() => openTool('axis')}>检查就位方向</button>}
       {tool === 'axis' && marginPoints && <button type="button" className="line-action" disabled={locked}
@@ -3475,7 +3519,7 @@ export default function App() {
     setError(null);
     setFiles([]);
   };
-  const openTool = (next: Tool | null) => {
+  const openTool = (next: Tool | null, analyzeOnEntry = true) => {
     if (locked) return;
     if(next==='anatomy')activateCheck(null);
     setCrownEditStatus(null);
@@ -3515,7 +3559,7 @@ export default function App() {
     setMarginEditMode(next === 'margin');
     if (next === 'sculpt' && !sculptMode) toggleSculptMode();
     if (next === 'model' && selected) setReconBrushMode(true);
-    if (next === 'axis' && selected) void runAxisAnalyze();
+    if (next === 'axis' && selected && analyzeOnEntry) void runAxisAnalyze();
     if (next === 'model' && alignedJaws) setAlpha(a=>({...a,['source'+oppositeIndex]:0}));
     if (next === 'export') setExportStatus(null);
     if (next === null && multiTooth && !selected) setView({ id: 8 });
@@ -3903,6 +3947,16 @@ export default function App() {
       <button className="sim-start" disabled={locked || !!pendingEdit} onClick={showPair}>
         <Icon name="axis" size={16}/>动态咬合模拟<Icon name="next" size={14}/>
       </button>}
+    {detection==='occlusion' && design && !occlusionIssue && !prepCheck && !inspectBoth && <>
+      <button className="line-action" data-testid="adapt-dynamic" onClick={()=>void applyDynamic()}
+        disabled={locked || !!pendingEdit || guidance.lift!==0 || !!heatStatus}>
+        按模拟运动减干涉</button>
+      <small>模拟引导角 {guidance.angle}°{guidance.reverse?' · 已反向':''}。
+        {guidance.lift!==0?'请先在动态咬合中将抬高复位为 0。':'调整时暂停笔刷，可撤销。请复核运动轨迹与壁厚。'}</small>
+      {crownEditStatus && <p role="status" data-testid="dynamic-status">{crownEditStatus}</p>}
+      {crownOverride?.canUndo && <button className="line-action" disabled={locked || !!pendingEdit}
+        onClick={()=>void undoCrownEdit()}>撤销上次冠编辑</button>}
+    </>}
     {!(detection==='occlusion' && occlusionIssue) &&
     <details><summary>检测阈值与统计</summary>
       {detection==='occlusion' && compactGaps && gapDetails}
@@ -4495,9 +4549,13 @@ export default function App() {
               {multiTooth && !direct && !inspectBoth && !inOverview && (
                 <div className="tooth-list">
                   {dentStatus && <p className="hint">{dentStatus}</p>}
+                  {awaitingPick && !sampleActive && <label className="hint">
+                    <input type="checkbox" checked={exactPick} onChange={e=>setExactPick(e.target.checked)}/>
+                    保留原始选点，不吸附平台中心
+                  </label>}
                   {selected && (
                     <p className="hint">
-                      {patchFaces ? '手动定位 · 局部网格' : '目标分片 · ' + tooth + ' 号牙'}
+                      {patchFaces ? '局部网格 · ' + tooth + ' 号牙' : '目标分片 · ' + tooth + ' 号牙'}
                       {!selected.isPrep ? ' · 请核对预备体' : ''}
                     </p>
                   )}

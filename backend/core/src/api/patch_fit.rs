@@ -1,10 +1,47 @@
-//! Conservative fitting for a manually selected patch of a continuous scan.
+//! Conservative fitting for a selected patch of a continuous scan.
 //! Compare complete certified builds. Never nudge the lining or accept an unchecked mesh.
 use super::*;
 
 struct Neighbourhood {
     tangent: DVec3,
     samples: Vec<DVec3>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn patch_retains_middle_contact_but_excludes_preparation_and_gingiva() {
+        let rim = vec![
+            DVec3::new(-3., -3., 0.),
+            DVec3::new(3., -3., 0.),
+            DVec3::new(3., 3., 0.),
+            DVec3::new(-3., 3., 0.),
+            DVec3::new(0., 0., 5.),
+        ];
+        let inner = InnerSurface {
+            mesh: TriMesh::new(rim, vec![[0, 4, 1], [1, 4, 2], [2, 4, 3], [3, 4, 0]]),
+            boundary: vec![0, 1, 2, 3],
+            target_gaps: vec![0.; 5],
+            axis: DVec3::Z,
+        };
+        let mut points = vec![];
+        for i in -12..=12 {
+            for side in [-1., 1.] {
+                points.push(DVec3::new(side * 5.5, i as f64 / 12., 4.));
+            }
+        }
+        let contact = DVec3::new(3.2, 0., 1.4);
+        let gingiva = DVec3::new(3.8, 0., 0.1);
+        let prep = DVec3::new(2.7, 0., 0.5);
+        points.extend([contact, gingiva, prep]);
+        let n = neighbourhood(&TriMesh::new(points, vec![]), &inner).unwrap();
+        assert!(n.samples.contains(&contact));
+        assert!(!n.samples.contains(&gingiva));
+        assert!(!n.samples.contains(&prep));
+        assert!(n.tangent.x.abs() > 0.999);
+    }
 }
 
 fn neighbourhood(patch: &TriMesh, inner: &InnerSurface) -> Option<Neighbourhood> {
@@ -65,11 +102,56 @@ fn neighbourhood(patch: &TriMesh, inner: &InnerSurface) -> Option<Neighbourhood>
             .map(|&i| (inner.mesh.positions[i as usize] - center).dot(dir))
             .fold(0., f64::max)
     };
+    // The high cusps give an arch direction, but on a tilted insertion axis
+    // the most restrictive contact often lies several mm below those cusps.
+    // Sample both proximal flanks from the actual connected patch. A separate
+    // local margin height prevents gingiva being interpreted as a neighbour.
     let (a, b) = (extent(x), extent(-x));
-    let samples: Vec<_> = pts
-        .into_iter()
-        .filter(|(_, v)| v.dot(x) > a + 0.12 || -v.dot(x) > b + 0.12)
-        .map(|(p, _)| p)
+    let y = z.cross(x);
+    let collar: Vec<_> = rim
+        .iter()
+        .map(|&i| {
+            let q = inner.mesh.positions[i as usize] - center;
+            DVec3::new(q.dot(x), q.dot(y), q.dot(z))
+        })
+        .collect();
+    let half_depth = extent(y).max(extent(-y));
+    let lining = Bvh::build(&inner.mesh);
+    let samples: Vec<_> = patch
+        .positions
+        .iter()
+        .copied()
+        .filter(|&p| {
+            let q = p - center;
+            let side = q.dot(x);
+            let width = if side > 0. { a } else { b };
+            let lateral = q.dot(y);
+            if side.abs() < width * 0.72
+                || side.abs() > width + 3.5
+                || lateral.abs() > half_depth * 0.96
+            {
+                return false;
+            }
+            let mut edge = None;
+            for (&u, &v) in collar.iter().zip(collar.iter().cycle().skip(1)) {
+                if (u.y > lateral) != (v.y > lateral) {
+                    let e = u.lerp(v, (lateral - u.y) / (v.y - u.y));
+                    if e.x * side > 0. && edge.is_none_or(|old: DVec3| e.x.abs() > old.x.abs()) {
+                        edge = Some(e);
+                    }
+                }
+            }
+            let Some(edge) = edge else { return false };
+            // A proximal undercut may overhang its side of the collar. Use
+            // distance from the lining in 3D instead of clipping to the widest
+            // rim point (which incorrectly discards precisely that obstruction).
+            if q.dot(z) < edge.z + 0.50 || side.abs() < edge.x.abs() - 0.40 {
+                return false;
+            }
+            lining
+                .closest_point(&inner.mesh, p)
+                .is_some_and(|h| h.distance > 0.16)
+        })
         .collect();
     (samples.len() >= 24).then_some(Neighbourhood {
         tangent: x,
@@ -91,10 +173,41 @@ impl Prescription {
         if self.local
             && let Some(n) = neighbourhood(patch, inner)
         {
+            let mut mesial = n.tangent;
+            // In a registered arch, determine anterior from the midline of
+            // the opposite arch. Counting neighbouring vertices can flip a
+            // posterior crown by 180 degrees after a tiny seed displacement.
+            if fdi.code() % 10 >= 5
+                && let Some(other) = &self.scans[2]
+                && let Some(b) = other.bounds()
+            {
+                let width = b.max.x - b.min.x;
+                let depth = b.max.y - b.min.y;
+                let mid = 0.5 * (b.max.x + b.min.x);
+                if width > 40. && depth > 32. && mesial.y.abs() > 0.55 {
+                    let mut votes = [0usize; 2];
+                    for p in &other.positions {
+                        if (p.x - mid).abs() > width * 0.14 {
+                            continue;
+                        }
+                        if p.y - b.min.y < depth * 0.24 {
+                            votes[0] += 1;
+                        }
+                        if b.max.y - p.y < depth * 0.24 {
+                            votes[1] += 1;
+                        }
+                    }
+                    if (votes[0] > 2 * votes[1] + 100 && mesial.y > 0.)
+                        || (votes[1] > 2 * votes[0] + 100 && mesial.y < 0.)
+                    {
+                        mesial = -mesial;
+                    }
+                }
+            }
             self.patch_axis = Some(if matches!(fdi.quadrant(), 2 | 4) {
-                -n.tangent
+                -mesial
             } else {
-                n.tangent
+                mesial
             });
             self.shoulder = n.samples;
         }
@@ -143,17 +256,44 @@ impl Prescription {
             // rays facing the sampled part of the arch have a proximal bound.
             if delta.x.abs() > 1. && !self.shoulder.is_empty() {
                 let v0 = pose.origin + ray;
+                let block = self.process.block;
                 let local = self
                     .shoulder
                     .iter()
                     .filter_map(|&q| {
                         let off = q - v0;
                         let side = (q - pose.origin).dot(x) * delta.x.signum();
-                        let d = off.dot(y).powi(2) + off.dot(z).powi(2);
-                        (side > 0. && d < 2.25).then_some(side + d * 0.16)
+                        // Sample the obstruction along the *whole* insertion
+                        // ray. A point above this level blocks all lower
+                        // levels, a point below only its immediate collar.
+                        let h = off.dot(z);
+                        let d = off.dot(y).powi(2) + (if block { h.min(0.) } else { h }).powi(2);
+                        (side > 0. && d < 4.).then_some(side + d * 0.08)
                     })
                     .fold(f64::INFINITY, f64::min);
-                factor = factor.min((local - contact) / delta.x.abs());
+                if local.is_finite() {
+                    // The initial radial projection also lowers axial height.
+                    // Re-evaluate the bound at that lower point to avoid
+                    // placing the surface inside a flared adjacent wall.
+                    let mut t = ((local - contact) / delta.x.abs()).clamp(0.31, 1.);
+                    if t < 1. && block {
+                        for _ in 0..2 {
+                            let at = pose.origin + ray * t;
+                            let end = self
+                                .shoulder
+                                .iter()
+                                .filter_map(|&p| {
+                                    let q = p - at;
+                                    let side = (p - pose.origin).dot(x) * delta.x.signum();
+                                    let d = q.dot(y).powi(2) + q.dot(z).min(0.).powi(2);
+                                    (side > 0. && d < 2.25).then_some(side + d * 0.08)
+                                })
+                                .fold(local, f64::min);
+                            t = t.min((end - contact) / delta.x.abs());
+                        }
+                    }
+                    factor = factor.min(t);
+                }
             }
             let goal = self.contacts.occlusal_clearance;
             // Intersections are measured from the seat, so the first crossing is
@@ -170,7 +310,7 @@ impl Prescription {
                     let Some(cp) = bvh.closest_point(opp, pose.origin + dir * t) else {
                         break;
                     };
-                    let room = cp.distance - goal - 0.045;
+                    let room = cp.distance - goal - 0.075;
                     if room < 0.002 {
                         max_len = max_len.min(t);
                         break;

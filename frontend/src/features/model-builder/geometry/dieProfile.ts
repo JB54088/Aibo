@@ -103,12 +103,15 @@ export function heightAt(rim: Vec3[], [x,y]: XY) {
 // their vertical separation is constant. The inner wall follows every sample
 // of the original 3D margin and leaves the entire projected interior intact.
 export function grooveCutter(lib: ManifoldToplevel, own: (part: Manifold) => Manifold,
-  profile: Profile, {width, gingival, top}: Groove, refine = false, contour?: XY[], report?: Report): Manifold {
+  profile: Profile, {width, gingival, top}: Groove, refine = false, contour?: XY[], report?: Report,
+  shoulder?: {lip: number; end: number}, protectedRim?: Vec3[]): Manifold {
   if (!(width >= 0.01 && width <= 5 && gingival >= 0 && gingival <= 5 &&
         top >= 0 && top <= 5 && gingival+top > 0))
     throw Error('代型开沟宽度须为 0.01–5 mm，向龈端和向颌面距离须为 0–5 mm，且不能同时为零')
-  const inner = profile.rim.slice().reverse()
-  const adaptive = contour && variableGroove(lib,profile.rim,contour,width,gingival,report?.dieTaper ?? 0)
+  const inner = (protectedRim ?? profile.rim).slice().reverse()
+  const protectedBand = protectedRim && protectedRim!==profile.rim
+  const adaptive = contour && variableGroove(lib,protectedRim ?? profile.rim,contour,width,gingival,
+    report?.dieTaper ?? 0,protectedBand ? profile.rim : undefined)
   function offsetRing(width: number, exact: boolean, fraction: number) {
     // Even a perfectly straight XY span can hide a narrow peak in Z.
     // Project the original breakpoints onto their offset span, then refine
@@ -174,8 +177,8 @@ export function grooveCutter(lib: ManifoldToplevel, own: (part: Manifold) => Man
   points.push(...inner)
   const n = points.length, positions = new Float32Array(6*n)
   points.forEach(([x,y,z],i) => {
-    positions.set([x,y,z-gingival],3*i)
-    positions.set([x,y,z+top],3*(i+n))
+    positions.set([x,y,shoulder ? z+shoulder.lip : z-gingival],3*i)
+    positions.set([x,y,shoulder ? shoulder.end : z+top],3*(i+n))
   })
   const faces: number[] = []
   // Triangulate the original bends at STL precision. Keep intermediate
