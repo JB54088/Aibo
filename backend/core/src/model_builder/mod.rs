@@ -135,6 +135,7 @@ pub struct ModelBuilder {
     frame_to_scan: DMat4,
     field: trim::Field,
     has_opening: bool,
+    possible_bridge: bool,
     band_limit: Option<f64>,
     result: Option<TriMesh>,
     info: String,
@@ -189,7 +190,9 @@ impl ModelBuilder {
         if has_opening && band_limit.is_none() {
             return Err("口扫缺口靠近牙列或远离外缘，无法安全补洞，请补扫缺失区域".into());
         }
-        let contour = rim.iter().map(|&i| m.positions[i as usize]).collect();
+        let contour: Vec<_> = rim.iter().map(|&i| m.positions[i as usize]).collect();
+        let possible_bridge =
+            band_limit.is_some() && !has_opening && base::possible_bridge(&contour);
         let markers = field
             .handles
             .iter()
@@ -210,6 +213,7 @@ impl ModelBuilder {
             frame_to_scan,
             field,
             has_opening,
+            possible_bridge,
             band_limit,
             result: None,
             info,
@@ -228,7 +232,19 @@ impl ModelBuilder {
             }
             return self.build_band(cfg);
         }
-        match self.try_build(cfg, None) {
+        // A broad palatal sheet can yield a valid closed slab before the
+        // existing guarded gingival cut ever runs. Only adopt that cut if
+        // it actually opens the arch. Manual profiles remain authoritative.
+        if cfg.flush
+            && !cfg.plate
+            && cfg.automatic
+            && self.possible_bridge
+            && cfg.profile.iter().all(|&p| p == 0.)
+            && let Ok(arch) = self.try_build(cfg, Some(trim::BAND_DEPTH), true)
+        {
+            return Ok(arch);
+        }
+        match self.try_build(cfg, None, false) {
             Err(reason) if cfg.automatic && self.band_limit.is_some() => self
                 .build_band(cfg)
                 .map_err(|other| format!("{reason}。牙龈分层裁剪也未通过检查（{other}）")),
@@ -241,11 +257,11 @@ impl ModelBuilder {
         // Keep the normal result stable. A deep scan can lose too much
         // area at the first plane. Retry with more gingiva retained, always
         // from the original mesh and with the same full manufacturing audit.
-        let mut result = self.try_build(cfg, Some(trim::BAND_DEPTH));
+        let mut result = self.try_build(cfg, Some(trim::BAND_DEPTH), false);
         if result.is_err() && limit - trim::BAND_DEPTH >= 0.2 {
             for fraction in [0.5, 1.0] {
                 let depth = trim::BAND_DEPTH + fraction * (limit - trim::BAND_DEPTH);
-                result = self.try_build(cfg, Some(depth));
+                result = self.try_build(cfg, Some(depth), false);
                 if result.is_ok() {
                     break;
                 }
@@ -254,7 +270,12 @@ impl ModelBuilder {
         result
     }
 
-    fn try_build(&mut self, cfg: &Settings, band_depth: Option<f64>) -> Result<String, String> {
+    fn try_build(
+        &mut self,
+        cfg: &Settings,
+        band_depth: Option<f64>,
+        require_arch: bool,
+    ) -> Result<String, String> {
         let band = band_depth.is_some();
         let [x, y, z] = cfg.tilt.map(f64::to_radians);
         let q = DQuat::from_euler(
@@ -333,8 +354,12 @@ impl ModelBuilder {
             let mut failure = None;
             let mut sidewall = None;
             for style in ["standard", "short", "vertical"] {
-                if style != "standard" && !cfg.automatic {
-                    break;
+                // A steep palatal wall may fold the smoothed shoulder. In
+                // flush mode a direct projection keeps the exact manual
+                // boundary. It still passes the same collision and mesh
+                // audits. Never run a local relief cut in manual mode.
+                if style != "standard" && !cfg.automatic && !(cfg.flush && style == "vertical") {
+                    continue;
                 }
                 if style == "short" && points.len() < 64 {
                     continue;
@@ -368,9 +393,9 @@ impl ModelBuilder {
                     }
                     continue;
                 }
-                match base::finish(&mut m, join, cfg).and_then(|_| audit(&m)) {
-                    Ok(()) => {
-                        sidewall = Some(style);
+                match base::finish(&mut m, join, cfg) {
+                    Ok(profile) => {
+                        sidewall = Some((style, profile));
                         break;
                     }
                     Err(reason) => {
@@ -378,7 +403,7 @@ impl ModelBuilder {
                     }
                 }
             }
-            let Some(sidewall) = sidewall else {
+            let Some((sidewall, base_profile)) = sidewall else {
                 if let Some(reason) = failure {
                     return Err(reason);
                 }
@@ -401,6 +426,9 @@ impl ModelBuilder {
                 }
                 continue;
             };
+            if require_arch && base_profile != "arch" {
+                return Err("分层后仍无法确认马蹄形开口".into());
+            }
             self.scan_faces = scan_faces;
             self.markers = self
                 .field
@@ -430,7 +458,7 @@ impl ModelBuilder {
                 "size":m.bounds().unwrap().size().to_array(), "volume":m.signed_volume(),
                 "faces":m.triangles.len(), "scanFaces":self.scan_faces, "patched":patched,
                 "boundary":rim.len(), "adjustment":adjustment,
-                "bandDepth":band_depth, "retained":retained, "sidewall":sidewall
+                "bandDepth":band_depth, "retained":retained, "sidewall":sidewall, "baseProfile":base_profile
             });
             self.result = Some(m);
             return Ok(report.to_string());

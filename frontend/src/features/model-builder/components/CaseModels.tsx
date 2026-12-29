@@ -2,7 +2,7 @@ import type { CaseModels } from '../hooks/useCaseModels'
 import type { Arch, Report } from '../types'
 import type { FitState } from '../geometry/crownFit'
 import { names } from '../casePlan'
-import { pathText, volumeText } from '../format'
+import { pathText, printStructure, volumeText } from '../format'
 import '../styles/caseModels.css'
 
 function FitSummary({fit}: {fit?: FitState}) {
@@ -56,14 +56,14 @@ export function ModelLayers({ models, adjust, edit, fit, overview, locked }: {
     {parts.map(({ arch, job }) => <div key={arch} data-testid={'print-'+arch}>
       <div className="model-title" role="status">
         <span>{names[arch]} · {job.error ? '检查未通过' : job.valid?.report.baseNotice ? '备用实心牙模已封闭' :
-          job.valid?.report.dieError ? '一体牙模已封闭' : job.valid ?
-          (job.valid.report.cells ? job.valid.report.cells+' 个蜂窝孔' : '已封闭') : job.busy || '待计算'}</span>
+          job.valid?.report.dieError ? '一体牙模已封闭' : job.valid ? '已封闭' : job.busy || '待计算'}</span>
         {job.source && <button onClick={() => adjust(arch)} disabled={locked}>调整</button>}
         {job.error && <button disabled={locked} onClick={job.retry}>重试</button>}
         {job.valid?.report.dieError && <button disabled={locked || !!job.busy}
           onClick={() => job.setSettings({ ...job.settings })}>重试代型</button>}
       </div>
       {job.error && <p className="warn-box">{job.error}</p>}
+      {job.valid && <small data-testid={'structure-'+arch}>{printStructure(job.valid.report)}</small>}
       {job.valid?.report.baseNotice && <>
         <p role="status" className="die-warning">{job.valid.report.baseNotice}</p>
         <button className="fit-models" disabled={locked || !!job.busy}
@@ -107,6 +107,7 @@ export function ModelDownloads({ models }: { models: CaseModels }) {
       {job.valid?.report.dieError && <p className="die-warning" role="status">
         {names[arch]}仅提供一体牙模。{job.valid.report.dieError}</p>}
       {job.valid?.report.baseNotice && <p className="die-warning" role="status">{job.valid.report.baseNotice}</p>}
+      {job.valid && <small>{printStructure(job.valid.report)}</small>}
       <button className="btn" data-testid={'stl-'+arch} disabled={!job.valid || !!job.busy || !!job.error}
         onClick={() => job.download()}>{job.valid?.report.dieError && '单独'}导出{names[arch]}{job.valid?.report.baseNotice && '备用实心'}牙模 STL</button>
       {job.valid?.die && <button className="btn" data-testid="stl-die" disabled={!!job.busy || !!job.error}

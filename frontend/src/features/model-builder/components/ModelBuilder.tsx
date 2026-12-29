@@ -6,7 +6,7 @@ import type { Plan } from '../../../lib/prescription'
 import { scanTexture } from '../../../lib/scanSelection'
 import type { Assignment } from '../scanAssignment'
 import type { CaseModels } from '../hooks/useCaseModels'
-import { volumeText } from '../format'
+import { printStructure, volumeText } from '../format'
 import type { FitState } from '../geometry/crownFit'
 import { names, printOptions } from '../casePlan'
 import Preview from './Preview'
@@ -29,7 +29,8 @@ function Slider({ label, value, min, max, step = 0.1, unit = 'mm', change }: {
 function Jaw({ job, visible, fit, raw }: { job: Builder; visible: boolean; fit?: FitState; raw?: boolean }) {
   const { arch, source, settings: s, output, setSettings, valid, busy, error, download, name } = job
   const [active, select] = useState(0)
-  const [boundary, showBoundary] = useState(true)
+  const [boundary, showBoundary] = useState(false)
+  const [dieBoundary, showDieBoundary] = useState(true)
   const [original, showOriginal] = useState(false)
   const [insert, showInsert] = useState(false)
   const [overlap, showOverlap] = useState(true)
@@ -77,9 +78,10 @@ function Jaw({ job, visible, fit, raw }: { job: Builder; visible: boolean; fit?:
           motion={motion} path={approach.path} distance={approach.distance} seek={approach.seek}
           overlap={!original && placing == null && overlap && !approach.distance ? contact : undefined}
           scanFaces={viewingDie ? preview.indices.length / 3 : result?.report.scanFaces ?? preview.indices.length / 3}
-          active={active} select={select} boundary={boundary} />
+          active={active} select={select} boundary={viewingDie ? byMargin && dieBoundary : boundary} />
         <div className="mb-controls">
-          {(!viewingDie || byMargin) && <label><input type="checkbox" checked={boundary} onChange={e => showBoundary(e.target.checked)} />{viewingDie ? '边缘线' : '裁剪线'}</label>}
+          {(!viewingDie || byMargin) && <label><input type="checkbox" checked={viewingDie ? dieBoundary : boundary}
+            onChange={e => (viewingDie ? showDieBoundary : showBoundary)(e.target.checked)} />{viewingDie ? '边缘线' : '裁剪线'}</label>}
           <label><input type="checkbox" checked={original} onChange={e => {
             showOriginal(e.target.checked); showInsert(false); setPlacing(null)
           }} />查看口扫</label>
@@ -103,7 +105,8 @@ function Jaw({ job, visible, fit, raw }: { job: Builder; visible: boolean; fit?:
       <section>
         <h3>{names[arch]}口扫 · 当前病例</h3>
         <div className="mb-name" title={name}>{name || '未选择文件'}</div>
-        {preview?.colors && <p data-testid="mb-scan-color">口扫原色 · {info?.colorSource} · STL 仅保留几何</p>}
+        {source?.geometry.colors && <p data-testid="mb-scan-color">口扫原色 · {info?.colorSource} · 勾选「查看口扫」可对照原色</p>}
+        {report && !original && !viewingDie && <p data-testid="mb-structure">{printStructure(report)}</p>}
         {info?.colorWarning && <p role="status">{info.colorWarning}，口扫使用单色显示。</p>}
         {report?.baseNotice && <p role="status"><strong>{report.baseNotice}</strong></p>}
         {info && <p>原始 {info.original.toLocaleString()} 面 · 移除 {info.removed} 面 · 补 {info.patched} 面
@@ -136,7 +139,7 @@ function Jaw({ job, visible, fit, raw }: { job: Builder; visible: boolean; fit?:
           <h3>牙龈裁剪 <button onClick={() => update({ trim: defaults().trim, profile: defaults().profile, automatic: true })}>重置</button></h3>
           {!info?.closed && <div className="mb-tabs">
             <button aria-pressed={s.automatic} onClick={() => update({ automatic: true, profile: defaults().profile })}>自动修边</button>
-            <button aria-pressed={!s.automatic} onClick={() => update({ automatic: false })}>手动裁剪</button>
+            <button aria-pressed={!s.automatic} onClick={() => { showBoundary(true); update({ automatic: false }) }}>手动裁剪</button>
           </div>}
           <Slider label={info?.closed ? '水平裁剪' : '沿面裁剪'} min={info?.closed ? 0.1 : 0} max={6}
             value={s.trim} change={trim => update({ trim })} />
@@ -155,7 +158,7 @@ function Jaw({ job, visible, fit, raw }: { job: Builder; visible: boolean; fit?:
             保留约 {(report.retained*100).toFixed(1)}% 扫描面积。请对照口扫复核牙列和牙龈。</strong></p>}
         </section>
         <section>
-          <h3>{s.flush ? '无底座 · 沿边界封平' : '底座外形'}</h3>
+          <h3>{s.flush ? '无底座 · 随弓封平' : '底座外形'}</h3>
           {!s.flush && <div className="mb-tabs">
             <button aria-pressed={!s.plate} onClick={() => update({ plate: false })}>马蹄形</button>
             <button aria-pressed={s.plate} onClick={() => update({ plate: true })}>平板形</button>
@@ -171,6 +174,9 @@ function Jaw({ job, visible, fit, raw }: { job: Builder; visible: boolean; fit?:
           {raw && error && (f.mode === 'hollow' || f.mode === 'honeycomb') &&
             <button type="button" className="mb-suggest" onClick={()=>finish({mode:'solid'})}>改用实心重新计算</button>}
           {(f.mode === 'hollow' || f.mode === 'honeycomb') && <p>壁厚 {f.wall.toFixed(2)} mm</p>}
+          {report?.honeycomb && <p>蜂窝标称对边宽 {report.honeycomb.across.toFixed(1)} mm，边缘孔按牙弓外形收窄。
+            {report.honeycomb.ports ? '侧孔直径 '+report.honeycomb.diameter.toFixed(2)+' mm。' :
+              '当前未布置侧孔，请复核高度与壁厚。'}切换「底视」可检查孔位。</p>}
           {f.mode === 'hollow' && <>
             <Slider label="排液孔径" min={1.5} max={6} value={f.diameter} change={diameter => finish({ diameter })} />
             <Slider label="孔数" min={1} max={6} step={1} unit="个" value={f.drains.length}
@@ -255,7 +261,7 @@ function Jaw({ job, visible, fit, raw }: { job: Builder; visible: boolean; fit?:
         <b>✓ 单一闭合实体 · 无非流形边及自交</b>
         <span>{report.size.map(n => n.toFixed(2)).join(' × ')} mm　{(report.volume / 1000).toFixed(2)} cm³　{report.faces.toLocaleString()} 面</span>
         {report.adjustment > 0 && <strong>局部额外裁剪最大 {report.adjustment.toFixed(2)} mm，请复核</strong>}
-        {report.wall != null && <span>　内腔最小间距 {report.wall.toFixed(2)} mm（排液孔除外）</span>}
+        {report.wall != null && <span>　内腔最小间距 {report.wall.toFixed(2)} mm（开孔与通道除外）</span>}
         {report.dieError && <strong>仅一体牙模通过检查，未生成代型。请复核右侧代型参数。</strong>}
         {report.baseNotice && <strong>当前为备用实心牙模，请先复核实际范围和结构。</strong>}
         {report.dieFaces != null && <span>　独立代型 {report.dieFaces.toLocaleString()} 面</span>}

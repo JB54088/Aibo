@@ -7,17 +7,8 @@
 .case-nav { display:flex; gap:7px; color:#455571; font-size:14px; font-weight:550 }
 .case-nav button { border-radius:6px; padding:7px 17px; white-space:nowrap }
 .case-nav .chosen, .case-nav button:hover:not(:disabled) { background:#edf3ff; color:var(--accent) }
-.case-rail { display:none }
 @media(min-width:1200px) {
   .case-overview:not(.wide) { --rail:clamp(198px,16vw,308px); padding-left:calc(26px + var(--rail)) }
-  .case-rail { display:flex; flex-direction:column; gap:20px; width:var(--rail); padding:25px 20px; position:absolute; inset:12px auto 12px 12px; background:white; border-radius:12px }
-  .case-rail button { justify-content:flex-start; padding:7px; gap:10px; font-weight:550 }
-  .case-rail label { display:flex; align-items:center; gap:5px; background:#fafbfd; border:1px solid #d6deeb; border-radius:6px; padding:8px; color:#7687a5 }
-  .case-rail input { width:100%; border:0; background:none }
-  .case-rail .local-case { text-align:left; background:#edf3ff; border-radius:8px; padding:14px 12px; color:#556883 }
-  .local-case span { min-width:0 }
-  .local-case strong { display:block; white-space:nowrap; overflow:hidden; text-overflow:ellipsis }
-  .local-case small { display:inline-block; margin-top:5px; padding:2px 6px; border-radius:4px; background:#dff8ef; color:#087959 }
 }
 .app.edit-focus:has(.case-bar) .studio:not(.wide .studio) { margin:0; border-radius:0 }
 .app.case-overview:has(.case-bar) .studio:not(.wide .studio) { margin:0 }

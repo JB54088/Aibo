@@ -1,5 +1,6 @@
 import init, { ModelBuilder } from '../../../../generated/wasm/aier_core.js'
 import { registeredFinish } from '../geometry/range'
+import { preparePrintPreview } from '../geometry/printPreview'
 import type { Request, Reply, Geometry, Report, Scan } from '../types'
 import { colorMapper, readAppearance } from '../../../lib/scanAppearance'
 
@@ -9,60 +10,15 @@ let key = '', cachedReport = ''
 let approved = false, preparationVertices = 0
 let baseBytes: Uint8Array | undefined, dieBytes: Uint8Array | undefined
 const ready = init()
-// A flat end cap has a sharp crease. Sharing its normals with the side wall
-// makes the long cap triangles look like vertical stripes. Duplicate only
-// preview attributes on the crease, never the welded manufacturing mesh.
-function creaseFloor(part: Geometry) {
-  const { positions, indices } = part
-  const bed = new Map<number, number>()
-  for (let i=0; i<indices.length; i+=3) {
-    if (positions[3*indices[i]+2] || positions[3*indices[i+1]+2] || positions[3*indices[i+2]+2]) continue
-    for (let j=i; j<i+3; j++) {
-      const k = indices[j]
-      if (!bed.has(k)) bed.set(k, positions.length/3 + bed.size)
-      indices[j] = bed.get(k)!
-    }
-  }
-  if (!bed.size) return
-  const points = new Float32Array(positions.length + bed.size * 3)
-  points.set(positions)
-  for (const [from,to] of bed) points.set(positions.subarray(3*from, 3*from+3),3*to)
-  part.positions = points
-  part.floorSources = Uint32Array.from(bed.keys())
-}
 
-function send(message: Reply) {
-  // Match indexed BufferGeometry's area-weighted normals off the UI thread.
-  // Transfer with the preview, leaving the export and the source scan untouched.
+function send(message: Reply, bedHeight = 6) {
   if (message.action === 'build') {
-    for (const part of [message.geometry, message.die]) {
-      if (!part) continue
-      creaseFloor(part)
-      const { positions: p, indices } = part
-      const n = new Float32Array(p.length)
-      for (let i = 0; i < indices.length; i += 3) {
-        const a = 3 * indices[i], b = 3 * indices[i+1], c = 3 * indices[i+2]
-        const x = p[c]-p[b], y = p[c+1]-p[b+1], z = p[c+2]-p[b+2]
-        const u = p[a]-p[b], v = p[a+1]-p[b+1], w = p[a+2]-p[b+2]
-        const nx = y*w-z*v, ny = z*u-x*w, nz = x*v-y*u
-        for (let j = i; j < i+3; ++j) {
-          const k = 3 * indices[j]
-          n[k] += nx
-          n[k+1] += ny
-          n[k+2] += nz
-        }
-      }
-      for (let i = 0; i < n.length; i += 3) {
-        const length = Math.hypot(n[i], n[i+1], n[i+2]) || 1
-        n[i] /= length
-        n[i+1] /= length
-        n[i+2] /= length
-      }
-      part.normals = n
-    }
+    preparePrintPreview(message.geometry,bedHeight,!!message.report.cells)
+    if (message.die) preparePrintPreview(message.die,bedHeight)
   }
-  if ('geometry' in message && mapColors) {
-    const transform = message.action === 'open' ? message.info.sourceToScan : message.report.toScan
+  // The coloured original and neutral print are independent layers.
+  if (message.action === 'open' && mapColors) {
+    const transform = message.info.sourceToScan
     try {
       const colors = transform && mapColors(message.geometry.positions,transform)
       if (colors) message.geometry.colors = colors
@@ -70,7 +26,7 @@ function send(message: Reply) {
       // An optional preview attribute must not invalidate an audited solid.
       mapColors = undefined
     }
-    if (!message.geometry.colors && message.action === 'open') message.info.colorWarning = '口扫颜色无法与网格对齐'
+    if (!message.geometry.colors) message.info.colorWarning = '口扫颜色无法与网格对齐'
   }
   const buffers = 'geometry' in message ? Object.values(message.geometry).map(a => a.buffer)
     : 'bytes' in message ? [message.bytes.buffer] : []
@@ -146,9 +102,9 @@ self.onmessage = async ({ data }: MessageEvent<Request>) => {
         dieBytes = insert?.bytes
         // Overlay the input curve on the independent die only, never on the STL.
         if (insert && settings.margin) insert.geometry.boundary = new Float32Array(settings.margin)
-        send({ id, action, report, geometry: base.geometry, die: insert?.geometry })
+        send({ id, action, report, geometry: base.geometry, die: insert?.geometry }, params.height)
       } else {
-        send({ id, action, report, geometry })
+        send({ id, action, report, geometry }, params.height)
       }
       approved = true
     } else {

@@ -25,24 +25,38 @@ fn hull(mut v: Vec<DVec2>) -> Vec<DVec2> {
     out
 }
 
-// Disk dilation of the outline on a 0.1 mm lattice. Only the new flange
-// uses this lattice. Trace its external contour, discarding the inner ring.
-fn outline(pts: &[DVec3], cfg: &Settings) -> Result<Vec<DVec3>, String> {
-    let mut poly: Vec<_> = pts.iter().map(|p| p.truncate()).collect();
-    if cfg.plate {
-        poly = hull(poly)
-    }
+fn area2(poly: &[DVec2]) -> f64 {
+    (0..poly.len())
+        .map(|i| poly[i].perp_dot(poly[(i + 1) % poly.len()]))
+        .sum()
+}
+
+fn open_arch(poly: &[DVec2]) -> bool {
+    // A cheap, rotation-independent screen for a large central concavity.
+    // A small fissure or wavy cut line alone should not qualify as a U.
+    area2(poly).abs() < 0.80 * area2(&hull(poly.to_vec()))
+}
+
+pub(super) fn possible_bridge(pts: &[DVec3]) -> bool {
+    let xy: Vec<_> = pts.iter().map(|p| p.truncate()).collect();
+    xy.len() >= 64 && area2(&xy).abs() > 1800. && !open_arch(&xy)
+}
+
+// Sweep a disk along the projected loop on a 0.1 mm lattice. Positive
+// offsets trace the outside, negative offsets the principal inside loop.
+// This lattice never samples or modifies a vertex of the measured surface.
+fn offset(poly: &[DVec2], width: f64) -> Result<Vec<DVec2>, String> {
     let err = "底座轮廓异常，请调整外扩或裁剪距离";
     if poly.len() < 3 {
         return Err(err.into());
     }
-    let lower = poly.iter().copied().reduce(DVec2::min).unwrap() - DVec2::splat(cfg.outset + 0.5);
+    let lower = poly.iter().copied().reduce(DVec2::min).unwrap() - DVec2::splat(width.abs() + 0.5);
     let extent =
-        poly.iter().copied().reduce(DVec2::max).unwrap() - lower + DVec2::splat(cfg.outset + 0.5);
+        poly.iter().copied().reduce(DVec2::max).unwrap() - lower + DVec2::splat(width.abs() + 0.5);
     let w = (extent.x * 10.).ceil() as usize;
     let h = (extent.y * 10.).ceil() as usize;
     let mut mask = vec![false; w * h];
-    let r = cfg.outset * 10.;
+    let r = width.abs() * 10.;
     for i in 0..poly.len() {
         let a = (poly[i] - lower) * 10.;
         let b = (poly[(i + 1) % poly.len()] - lower) * 10.;
@@ -75,20 +89,45 @@ fn outline(pts: &[DVec3], cfg: &Settings) -> Result<Vec<DVec3>, String> {
             }
         }
     }
-    let mut ring = vec![];
-    let start = *edges.keys().next().ok_or(err)?;
-    let mut a = start;
-    loop {
-        let pt = lower + (DVec2::new((a % w) as f64, (a / w) as f64) - 0.5) * 0.1;
-        ring.push(pt.extend(cfg.thickness));
-        a = edges.remove(&a).ok_or(err)?;
-        if a == start {
+    let mut best = vec![];
+    let mut max_area = 0.;
+    while let Some(&start) = edges.keys().next() {
+        let mut ring = vec![];
+        let mut a = start;
+        loop {
+            let pt = lower + (DVec2::new((a % w) as f64, (a / w) as f64) - 0.5) * 0.1;
+            ring.push(pt);
+            a = edges.remove(&a).ok_or(err)?;
+            if a == start {
+                break;
+            }
+        }
+        if width > 0. {
+            best = ring;
             break;
         }
+        let area = -area2(&ring);
+        if area > max_area {
+            ring.reverse();
+            best = ring;
+            max_area = area;
+        }
     }
-    if ring.len() < 10 {
+    if best.len() < 10 {
         return Err(err.into());
     }
+    Ok(best)
+}
+
+fn outline(pts: &[DVec3], cfg: &Settings) -> Result<Vec<DVec3>, String> {
+    let mut poly: Vec<_> = pts.iter().map(|p| p.truncate()).collect();
+    if cfg.plate {
+        poly = hull(poly)
+    }
+    let ring = offset(&poly, cfg.outset)?
+        .into_iter()
+        .map(|p| p.extend(cfg.thickness))
+        .collect();
     Ok(smooth(ring, 12).into_iter().step_by(2).collect())
 }
 
@@ -207,7 +246,166 @@ pub(super) fn stitch(m: &mut TriMesh, top: &[u32], bottom: &[u32]) {
     }
 }
 
-pub(super) fn finish(m: &mut TriMesh, join: &[u32], cfg: &Settings) -> Result<(), String> {
+// Resample in physical arc length before filtering. Index-based smoothing
+// otherwise leaves ridges in regions where the scanner oversampled the rim.
+fn resample(poly: &[DVec2], step: f64) -> Vec<DVec3> {
+    let length: f64 = (0..poly.len())
+        .map(|i| poly[i].distance(poly[(i + 1) % poly.len()]))
+        .sum();
+    let count = ((length / step).ceil() as usize).max(3);
+    let mut samples = Vec::with_capacity(count);
+    let mut cursor = 0.;
+    for (i, &a) in poly.iter().enumerate() {
+        let b = poly[(i + 1) % poly.len()];
+        let span = a.distance(b);
+        while samples.len() < count {
+            let t = length * samples.len() as f64 / count as f64;
+            if t >= cursor + span {
+                break;
+            }
+            samples.push(a.lerp(b, (t - cursor) / span).extend(0.));
+        }
+        cursor += span;
+    }
+    samples
+}
+
+// Rounding can move a tight distal corner inside the join. Redistribute
+// the required support over a short arc instead of keeping a pointed spur.
+// The CDT and the full 3D intersection audit remain authoritative.
+fn support(path: &mut [DVec3], xy: &[DVec2], scale: f64) {
+    let n = path.len();
+    let normals: Vec<_> = (0..n)
+        .map(|i| {
+            let t = path[(i + 1) % n] - path[(i + n - 1) % n];
+            DVec3::new(t.y, -t.x, 0.).normalize_or_zero()
+        })
+        .collect();
+    let mut lift = vec![0f64; n];
+    for &p in xy {
+        let (i, _) = path
+            .iter()
+            .enumerate()
+            .map(|(i, v)| (i, v.truncate().distance_squared(p)))
+            .min_by(|a, b| a.1.total_cmp(&b.1))
+            .unwrap();
+        let delta = (p.extend(0.) - path[i]).dot(normals[i]) + 0.22 * scale;
+        if delta <= 0. {
+            continue;
+        }
+        for k in 0..=12 {
+            let w = (1. - (k as f64 / 12.).powi(2)).powi(2);
+            for j in [(i + k) % n, (i + n - k % n) % n] {
+                lift[j] = lift[j].max(delta.min(1.5 * scale) * w);
+            }
+        }
+    }
+    for i in 0..n {
+        path[i] += normals[i] * lift[i];
+    }
+}
+
+// A rolling disk closes narrow buccal slots without convexifying the arch.
+// The return stroke removes the closing radius, leaving only the allowance
+// for rounding the new wall. The original join is a fixed CDT constraint.
+fn rounded(m: &mut TriMesh, join: &[u32]) -> Result<&'static str, String> {
+    let pts: Vec<_> = join.iter().map(|&i| m.positions[i as usize]).collect();
+    let xy: Vec<_> = pts.iter().map(|p| p.truncate()).collect();
+    let span = xy.iter().copied().reduce(DVec2::max).unwrap()
+        - xy.iter().copied().reduce(DVec2::min).unwrap();
+    let scale = (span.max_element() / 50.).clamp(0.4, 1.);
+    let reach = 2.5 * scale;
+    let grown = offset(&xy, reach + 0.95 * scale)?;
+    let closed = offset(&grown, -reach)?;
+    let samples = resample(&closed, 0.25 * scale);
+    // Uniform sampling makes the variance of a [1 2 1]/4 pass equal to
+    // half the squared pitch. Prefer the wider 1.5 mm filter. A tight
+    // distal termination can require a smaller kernel to cover the seam.
+    let start = m.positions.len();
+    let faces = m.triangles.len();
+    let floor = pts.iter().map(|p| p.z).fold(f64::INFINITY, f64::min);
+    let raw_area = area2(&xy);
+    let keep_open = open_arch(&xy);
+    for steps in [72, 18] {
+        let mut path = smooth(samples.clone(), steps);
+        support(&mut path, &xy, scale);
+        let projected: Vec<_> = path.iter().map(|p| p.truncate()).collect();
+        let area = area2(&projected);
+        let is_arch = open_arch(&projected);
+        // Refuse to bridge a central opening or amputate a distal branch.
+        if area < raw_area || area > raw_area * 1.35 || (keep_open && !is_arch) {
+            continue;
+        }
+        for level in [false, true] {
+            m.positions.truncate(start);
+            m.triangles.truncate(faces);
+            let upper = if level {
+                // A rolled-under rim can block a sloping transition. Move
+                // the blend below the lowest point of the original seam.
+                let edge: Vec<_> = xy.iter().map(|p| p.extend(floor - 0.05)).collect();
+                let ids = ring(m, &edge);
+                stitch(m, join, &ids);
+                ids
+            } else {
+                join.to_vec()
+            };
+            for v in &mut path {
+                let p = v.truncate();
+                // The lower envelope of cones follows the gingival wave
+                // but limits the rate of change along the top of the wall.
+                v.z = if level {
+                    floor - 0.35
+                } else {
+                    pts.iter()
+                        .map(|q| q.z + 0.55 * p.distance(q.truncate()))
+                        .fold(f64::INFINITY, f64::min)
+                        - 0.95
+                };
+            }
+            let collar = ring(m, &path);
+            if cap(m, &collar, &upper).is_err() {
+                break;
+            }
+            for v in &mut path {
+                v.z = 0.;
+            }
+            let bottom = ring(m, &path);
+            stitch(m, &collar, &bottom);
+            cap(m, &bottom, &[])?;
+            if super::audit(m).is_ok() {
+                return Ok(if is_arch { "arch" } else { "smooth" });
+            }
+        }
+    }
+    Err("圆滑轮廓无法覆盖整个肩部".into())
+}
+
+pub(super) fn finish(
+    m: &mut TriMesh,
+    join: &[u32],
+    cfg: &Settings,
+) -> Result<&'static str, String> {
+    if cfg.flush && !cfg.plate {
+        let vertices = m.positions.len();
+        let faces = m.triangles.len();
+        if let Ok(style) = rounded(m, join) {
+            return Ok(style);
+        }
+        m.positions.truncate(vertices);
+        m.triangles.truncate(faces);
+    }
+    direct(m, join, cfg)?;
+    super::audit(m)?;
+    Ok(if cfg.flush {
+        "direct"
+    } else if cfg.plate {
+        "plate"
+    } else {
+        "flange"
+    })
+}
+
+fn direct(m: &mut TriMesh, join: &[u32], cfg: &Settings) -> Result<(), String> {
     let pts: Vec<_> = join
         .iter()
         .map(|&i| m.positions[i as usize].truncate().extend(cfg.skirt_floor()))

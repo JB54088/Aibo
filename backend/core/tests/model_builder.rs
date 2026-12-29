@@ -23,6 +23,163 @@ fn load(m: &TriMesh) -> Result<ModelBuilder, String> {
     ModelBuilder::load(&dentcraft_io::write_stl_binary(m), "stl")
 }
 
+// Full arch with either a deep untrimmed palatal sheet or a narrow slot
+// beside a buccal wing. Both must retain the measured occlusal surface.
+fn projected_arch(palate: bool) -> TriMesh {
+    let mut m = TriMesh::new(vec![], vec![]);
+    for row in 0..=96 {
+        for col in 0..=128 {
+            let x = (f64::from(col) - 64.) * 0.5;
+            let y = (f64::from(row) - 48.) * 0.5;
+            let d = (17. - x.abs()).min(y + 14.).clamp(0., 6.);
+            m.positions
+                .push(DVec3::new(x, y, if palate { -2. * d } else { 0. }));
+            if col == 0
+                || row == 0
+                || (!palate
+                    && (((31..=98).contains(&col) && row > 20)
+                        || ((115..=120).contains(&col) && row > 50)))
+            {
+                continue;
+            }
+            let i = row * 129 + col;
+            m.triangles
+                .extend([[i - 130, i - 129, i], [i - 130, i, i - 1]]);
+        }
+    }
+    m.remove_unreferenced_vertices();
+    m
+}
+
+fn above_foot(m: &TriMesh, to_scan: DMat4, x: f64, y: f64) -> bool {
+    let p = DVec3::new(x, y, 0.).truncate();
+    m.triangles.iter().any(|t| {
+        let tri = t.map(|i| m.positions[i as usize]);
+        if !tri.iter().all(|q| q.z == 0.) {
+            return false;
+        }
+        let v = tri.map(|q| to_scan.transform_point3(q).truncate() - p);
+        let s = [0, 1, 2].map(|i| v[i].perp_dot(v[(i + 1) % 3]));
+        s.iter().all(|&a| a <= 0.) || s.iter().all(|&a| a >= 0.)
+    })
+}
+
+#[test]
+fn rounded_arch_closes_a_narrow_wing_slot_but_preserves_the_central_opening() {
+    for palate in [false, true] {
+        let scan = projected_arch(palate);
+        let mut builder = load(&scan).unwrap();
+        let cfg = Settings {
+            flush: true,
+            trim: 0.,
+            ..Settings::default()
+        };
+        let report: serde_json::Value =
+            serde_json::from_str(&builder.build(&cfg).unwrap()).unwrap();
+        assert_eq!(report["baseProfile"], "arch", "{report}");
+        assert_eq!(report["bandDepth"].is_number(), palate, "{report}");
+        let cols = serde_json::from_value(report["toScan"].clone()).unwrap();
+        let to_scan = DMat4::from_cols_array(&cols);
+        let result = builder.mesh().unwrap();
+        let bytes = dentcraft_io::write_stl_binary(result);
+        let mut round = dentcraft_io::read_stl(&bytes).unwrap();
+        round.weld(0.);
+        assert!(round.is_closed() && round.is_consistently_oriented());
+        assert_eq!(round.connected_components().len(), 1);
+        assert_eq!(round.non_manifold_edge_count(), 0);
+        assert_eq!(round.bounds().unwrap().min.z, 0.);
+        assert!(!above_foot(&round, to_scan, 0., 8.));
+        assert!(above_foot(&round, to_scan, -22., 8.));
+        assert!(above_foot(&round, to_scan, 26.5, 8.));
+        assert!(above_foot(&round, to_scan, 0., -19.));
+        // Walk the bed perimeter by the sidewall's bottom edges, independent
+        // of the triangulation of the planar cap and the STL vertex order.
+        let mut next = std::collections::HashMap::new();
+        for &t in &round.triangles {
+            let on_bed = t.map(|i| round.positions[i as usize].z == 0.);
+            if on_bed.into_iter().filter(|&on| on).count() != 2 {
+                continue;
+            }
+            let i = on_bed.iter().position(|&on| !on).unwrap();
+            assert!(next.insert(t[(i + 1) % 3], t[(i + 2) % 3]).is_none());
+        }
+        assert!(next.len() > 100);
+        for (&a, &b) in &next {
+            let c = next[&b];
+            let [p, q, r] = [a, b, c].map(|i| round.positions[i as usize]);
+            let angle = (q - p).angle_between(r - q).to_degrees();
+            assert!(angle < 15., "sharp corner at {q:?}, {angle} degrees");
+        }
+        let top = round
+            .positions
+            .iter()
+            .map(|&p| to_scan.transform_point3(p))
+            .collect::<Vec<_>>();
+        for &p in scan.positions.iter().filter(|v| v.z == 0.).step_by(5) {
+            assert!(top.iter().any(|q| q.distance(p) < 1e-5), "lost {p:?}");
+        }
+        // Explicit plate mode must still produce a continuous floor.
+        let report: serde_json::Value = serde_json::from_str(
+            &builder
+                .build(&Settings {
+                    plate: true,
+                    flush: false,
+                    ..cfg
+                })
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(report["baseProfile"], "plate");
+        let cols = serde_json::from_value(report["toScan"].clone()).unwrap();
+        assert!(above_foot(
+            builder.mesh().unwrap(),
+            DMat4::from_cols_array(&cols),
+            0.,
+            8.
+        ));
+    }
+}
+
+#[test]
+fn manual_palate_cut_keeps_the_exact_rim_when_the_shoulder_folds() {
+    let scan = projected_arch(true);
+    let mut builder = load(&scan).unwrap();
+    for trim in [0., 0.4] {
+        // The smoothed shoulder folds here. A direct wall must keep
+        // the exact manual seam and never trigger automatic relief.
+        let report: serde_json::Value = serde_json::from_str(
+            &builder
+                .build(&Settings {
+                    automatic: false,
+                    flush: true,
+                    trim,
+                    ..Settings::default()
+                })
+                .unwrap(),
+        )
+        .unwrap();
+        assert!(report["bandDepth"].is_null());
+        assert_eq!(report["sidewall"], "vertical");
+        assert_eq!(report["adjustment"], 0.);
+        let cols = serde_json::from_value(report["toScan"].clone()).unwrap();
+        let to_scan = DMat4::from_cols_array(&cols);
+        let source_loop = scan.boundary_loops().pop().unwrap();
+        let seam = builder.boundary();
+        if trim == 0. {
+            assert_eq!(seam.len(), 3 * source_loop.len());
+            for p in seam.as_chunks::<3>().0 {
+                let q = to_scan.transform_point3(DVec3::new(p[0] as f64, p[1] as f64, p[2] as f64));
+                assert!(
+                    source_loop
+                        .iter()
+                        .any(|&id| scan.positions[id as usize].distance(q) < 1e-5)
+                );
+            }
+        }
+        assert!(above_foot(builder.mesh().unwrap(), to_scan, 0., 8.));
+    }
+}
+
 // Broad occlusal plateau with a sloping fringe. The missing rectangle is
 // larger than the normal hole-repair limit, regardless of vertex ordering.
 fn arch_with_opening(at: u32) -> TriMesh {

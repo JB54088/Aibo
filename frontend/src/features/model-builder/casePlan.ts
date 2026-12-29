@@ -26,6 +26,10 @@ export function printOptions(plan: ModelPlan, targetArch: boolean, point: number
     plan.model === '空心' ? 'hollow' : plan.model === '贯穿蜂窝' ? 'honeycomb' : 'solid'
   if (f.mode === 'die' && plan.model !== '实心') throw Error('可拆卸代型需要实心模型')
   if (f.mode === 'hollow' || f.mode === 'honeycomb') f.wall = +plan.wall
+  // Reserve 1.65 mm for the rounded shoulder, two webs (wall + 0.10),
+  // a 2.2 mm transverse channel and 0.15 mm of fitting allowance.
+  // This is an initial bed height. A user's manual height always wins.
+  if (f.mode === 'honeycomb') options.height = Math.max(9.2, (Math.ceil(20*f.wall) + 42)/10)
   if (!point) {
     if (plan.range !== '全颌' || f.extra || f.mode === 'die') throw Error('需要先定位目标牙')
     return options

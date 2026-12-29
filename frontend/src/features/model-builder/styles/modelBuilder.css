@@ -133,7 +133,7 @@ dialog.mb {
 .mb-views button { padding: 7px 10px; color: inherit; white-space: nowrap }
 .mb-controls { top: 16px; right: 16px; padding: 4px 12px }
 .mb-legend { position: absolute; left: 18px; top: 26px; gap: 7px; color: var(--quiet); font-size: 13px }
-.mb-legend i { width: 10px; height: 10px; background: #edbd78; border-radius: 50% }
+.mb-legend i { width: 10px; height: 10px; background: #a8aaae; border-radius: 50% }
 .mb-legend i+i { background: #80a9eb; margin-left: 7px }
 .mb-notice { top: 72px; max-width: 90%; padding: 10px 18px }
 .mb-error { color: #ac3729; background: #fff2ed; border-color: #efc9c0 }

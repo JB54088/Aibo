@@ -84,7 +84,7 @@ function Detail({ item }: { item: Field }) {
     </svg>
   );
 }
-function Illustration({ field, onPick }: { field: Field; onPick: (k: Key) => void }) {
+export function Illustration({ field, onPick }: { field: Field; onPick: (k: Key) => void }) {
   return field.point ? (
     <div className="diagram">
       <img src={diagram} alt="牙冠剖面、颈缘放大及车针半径示意图" />

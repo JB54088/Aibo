@@ -184,15 +184,33 @@ export async function finish(builder: ModelBuilder, source: Geometry, s: Finish,
       Object.assign(report,trial)
       return { model, insert }
     }
-    let model: Manifold, insert: ReturnType<typeof check> | undefined
+    // Some bore/triangle intersections only collapse after STL rounding.
+    // Retry from the intact arch with fewer cuts at the requested wall,
+    // and publish counts only for geometry that passed the Rust audit.
+    function printedCells(variant: 'connected' | 'open' | 'compact'): { model: Manifold; base: ReturnType<typeof check> } {
+      const mark = parts.length
+      const trial = { ...report }
+      const model = honeycomb(lib,own,outer,s.wall,trial,height,variant)
+      try {
+        const base = check(model,source,true)
+        Object.assign(report,trial)
+        return { model, base }
+      } catch (e) {
+        const pattern = trial.honeycomb
+        if (e instanceof WebAssembly.RuntimeError || !pattern || pattern.across <= 2.4 || variant === 'compact') throw e
+        while (parts.length>mark) parts.pop()!.delete()
+        return printedCells(variant==='connected' && (pattern.ports || pattern.links) ? 'open' : 'compact')
+      }
+    }
+    let model: Manifold, insert: ReturnType<typeof check> | undefined, base: ReturnType<typeof check> | undefined
     switch (s.mode) {
       case 'solid': model = outer; break
       case 'hollow': model = hollow(lib,own,outer,builder.cavity_field(),s,report); break
-      case 'honeycomb': model = honeycomb(lib,own,outer,s.wall,report); break
+      case 'honeycomb': ({ model, base } = printedCells('connected')); break
       case 'die': ({ model, insert } = partition(false)); break
       default: throw Error('无效的打印模型结构')
     }
-    const base = check(model,source,true)
+    base ??= check(model,source,true)
     if (insert) Object.assign(report, auditDie(base.geometry,insert.geometry,height-0.75,s.clearance))
     if (s.extra && !insert) {
       try {

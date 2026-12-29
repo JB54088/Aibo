@@ -117,7 +117,7 @@ const cases = [
 ]
 // Optional sweep isolates the effect of scan density and fringe geometry
 // at the workbench's default settings. Run with --sweep for 48 builds.
-// Add --inward to test the same coordinates with reversed winding.
+// Add --inward for reversed winding, --flush for the rounded print profile.
 function sweep(inverted) {
   const variants = []
   for (const m of [16,26,48]) for (const curl of [0,1.5,2,2.5]) {
@@ -133,7 +133,8 @@ function sweep(inverted) {
   return variants
 }
 const expanded = process.argv.includes('--sweep')
-const settingsList = expanded ? [{}] : [{}, { flush: true }, { height: 10, plate: true }]
+const flush = process.argv.includes('--flush')
+const settingsList = expanded ? [{flush}] : [{}, { flush: true }, { height: 10, plate: true }]
 for (const [name, kind, params] of expanded ? sweep(process.argv.includes('--inward')) : cases) {
   const scan = arch(params)
   const builder = new ModelBuilder(encode(scan, kind), kind)
@@ -158,7 +159,7 @@ for (const [name, kind, params] of expanded ? sweep(process.argv.includes('--inw
         } finally { closed.free() }
       }
     }
-    console.log('PASS', name, kind, info.original, 'scan faces,', expanded ? 'default' : 'horseshoe / flush / plate')
+    console.log('PASS', name, kind, info.original, 'scan faces,', expanded ? first.baseProfile : 'horseshoe / flush / plate')
   } catch (e) {
     throw new Error(name + ': ' + String(e), { cause: e })
   } finally { builder.free() }

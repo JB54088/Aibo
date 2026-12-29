@@ -35,6 +35,11 @@ export function useBuilder(arch: Arch, files: File[], request?: Job) {
     const samePoint = sameTooth && next.target?.point.every((x,i) => x === finish.target?.point[i])
     return {
       ...bed, flush: job.initial.flush,
+      // The plate selector is hidden in a flush model. Don't let an earlier
+      // flange choice silently disable the new arch profile in this mode.
+      plate: job.initial.flush ? false : bed.plate,
+      // Contour and orientation changes alone do not pin the old mode's default height.
+      height: bed.height === manual.job.initial.height ? job.initial.height : bed.height,
       finish: {
         ...next,
         ...sameTooth && { clearance:finish.clearance, offset:finish.offset, taper:finish.taper,

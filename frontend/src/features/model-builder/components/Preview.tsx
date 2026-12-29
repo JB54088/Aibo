@@ -17,16 +17,17 @@ function sceneFor(canvas: HTMLCanvasElement, select: (i: number) => void, locate
   controls.smoothZoom = true
   const draw = () => renderer.render(scene, camera)
   controls.onChange = draw
-  const key = new T.DirectionalLight(0xfffaf0, 2)
-  key.position.set(3, 5, 6)
-  camera.add(key)
-  scene.add(camera, new T.HemisphereLight(0xffffff, 0xe9efff, 1.65))
-  const grid = new T.GridHelper(120, 24, 0xb5c4db, 0xd3dfed)
-  grid.rotation.x = Math.PI / 2
-  grid.position.z = -0.02
-  scene.add(grid)
-  const materials = [0xf8d49a, 0x9abff9].map((color, i) =>
-    new T.MeshStandardMaterial({ color, roughness: 0.8, side: T.DoubleSide, flatShading: i === 1 }))
+  // Keep the light oblique even when the camera is far from the origin.
+  // A head-on light washes out the wall profile and the drilled port lips.
+  const key = new T.DirectionalLight(0xfffcf8, 2.25)
+  const fill = new T.DirectionalLight(0xf8fbff, 0.72)
+  key.position.set(-4, 5, 6)
+  fill.position.set(6, -2, 2)
+  camera.add(key, key.target, fill, fill.target)
+  scene.add(camera, new T.HemisphereLight(0xffffff, 0xe9efff, 1.02))
+  const printColor = 0xbcbdbc
+  const materials = [printColor, printColor].map(color =>
+    new T.MeshStandardMaterial({ color, roughness: 0.8, side: T.DoubleSide }))
   const model = new T.Mesh(new T.BufferGeometry(), materials)
   const line = new T.LineLoop(new T.BufferGeometry(), new T.LineBasicMaterial({ color: 0x234dff }))
   const dots = new T.InstancedMesh(new T.SphereGeometry(0.55, 16, 10), new T.MeshBasicMaterial(), 16)
@@ -102,12 +103,16 @@ function sceneFor(canvas: HTMLCanvasElement, select: (i: number) => void, locate
       if (current !== data) {
         const g = new T.BufferGeometry()
         g.setAttribute('position', new T.BufferAttribute(data.positions, 3))
-        if (data.colors) g.setAttribute('color', new T.BufferAttribute(data.colors, 3))
-        materials[0].vertexColors = !!data.colors
-        materials[0].color.set(data.colors ? 0xffffff : 0xf8d49a)
-        materials[0].needsUpdate = true
+        const color = data.colors ?? data.tones
+        if (color) g.setAttribute('color', new T.BufferAttribute(color, 3))
+        for (const material of materials) {
+          material.vertexColors = !!color
+          material.color.set(data.colors ? 0xffffff : printColor)
+          material.needsUpdate = true
+        }
         g.setIndex(new T.BufferAttribute(data.indices, 1))
-        g.computeVertexNormals()
+        if (data.normals) g.setAttribute('normal', new T.BufferAttribute(data.normals,3))
+        else g.computeVertexNormals()
         g.computeBoundingBox()
         camera.cover(g.boundingBox!.clone().expandByScalar(30),controls.target)
         controls.minDistance = 0.5
@@ -116,7 +121,6 @@ function sceneFor(canvas: HTMLCanvasElement, select: (i: number) => void, locate
         if (scanFaces * 3 < data.indices.length) g.addGroup(scanFaces * 3, data.indices.length - scanFaces * 3, 1)
         model.geometry.dispose()
         model.geometry = g
-        grid.visible = scanFaces * 3 < data.indices.length
         line.geometry.dispose()
         line.geometry = new T.BufferGeometry().setAttribute('position', new T.BufferAttribute(data.boundary, 3))
         dots.count = data.handles.length / 3
@@ -174,7 +178,6 @@ function sceneFor(canvas: HTMLCanvasElement, select: (i: number) => void, locate
       resize.disconnect()
       canvas.removeEventListener('pointerdown', pick, true)
       controls.dispose()
-      grid.dispose()
       dots.dispose()
       for (const o of [model, line, dots, marker, obstruction, collision, crown, touch]) o.geometry.dispose()
       for (const m of [...materials, line.material, dots.material, marker.material, obstruction.material, collision.material,

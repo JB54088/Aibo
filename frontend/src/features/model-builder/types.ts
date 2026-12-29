@@ -60,6 +60,8 @@ export type Report = {
   bandDepth?: number | null
   retained?: number | null
   cells?: number
+  honeycomb?: { across: number; ports: number; links: number; diameter: number }
+  baseProfile?: 'arch' | 'smooth' | 'direct' | 'flange' | 'plate'
   dieError?: string
   baseNotice?: string
   sidewall?: 'standard' | 'short' | 'vertical'
@@ -94,7 +96,8 @@ export type Geometry = {
   positions: Float32Array; indices: Uint32Array; boundary: Float32Array; handles: Float32Array
   normals?: Float32Array
   colors?: Float32Array
-  // Only for the floor crease in the preview. Each added vertex maps to
+  tones?: Float32Array
+  // Only for hard edges on the printable base. Each preview duplicate maps to
   // its source index in the validated print mesh.
   floorSources?: Uint32Array
 }

@@ -37,6 +37,7 @@ import {
 } from './features/model-builder';
 import JawSimulator from './components/JawSimulator';
 import Requirements from './components/Requirements';
+import { CaseDetails, CaseRail } from './components/CaseDetails';
 import { Icon } from './components/Icon';
 import { occlusionMap } from './lib/occlusion';
 import {liveOverlay, type LiveRequest, type LiveOverlay} from './lib/liveContacts';
@@ -90,11 +91,18 @@ function boundsOf(flat: Float32Array): number[] {
 }
 
 interface FileInfo {
+  caseId: string;
+  opened: number;
   name: string;
   size: number;
   /** 文件格式：stl / ply / obj */
   format: string;
   elapsedMs: number;
+}
+
+// Session identity is local. Never copy paths or identifiers from scanInfo.
+function openCaseInfo() {
+  return {caseId:crypto.randomUUID?.() ?? Array.from(crypto.getRandomValues(new Uint32Array(4))).join('-'), opened:Date.now()};
 }
 
 /** 导入用途：预备体扫描（设计牙冠）或已有牙冠模型（直接编辑）。 */
@@ -309,7 +317,7 @@ export default function App() {
     return () => {active = false;};
   },[page]);
   const [overview,setOverview] = useState(false);
-  const [caseQuery,setCaseQuery] = useState('');
+  const [detailsOpen,setDetailsOpen] = useState(false);
   const [nearOnly,setNearOnly] = useState(false);
   const [detection,setDetection] = useState<Detector|null>(null);
   const [drawing,setDrawing] = useState(false);
@@ -1181,7 +1189,7 @@ export default function App() {
     setDetection(null);
     setDrawing(false);
     setOverview(false);
-    setCaseQuery('');
+    setDetailsOpen(false);
     setSavedVersion(null);
     setSinkBusy(false);
     setSinkStatus(null);
@@ -1756,12 +1764,13 @@ export default function App() {
       setFileInfo((prev) =>
         prev
           ? {
+              ...prev,
               name: `${prev.name.split(' + ').slice(0, 1).join('')} + ${file.name}`,
               size: prev.size + file.size,
               format: ext,
               elapsedMs,
             }
-          : { name: file.name, size: file.size, format: ext, elapsedMs },
+          : { ...openCaseInfo(), name: file.name, size: file.size, format: ext, elapsedMs },
       );
       setSampleActive(false);
       setPatchFaces(undefined);
@@ -2477,6 +2486,7 @@ export default function App() {
       setSources(parts);
       setCaseFiles(entries);
       setFileInfo({
+        ...openCaseInfo(),
         name: entries.map((f) => f.name).join(' + '),
         size: entries.reduce((n, f) => n + f.size, 0),
         format: ext,
@@ -3262,7 +3272,7 @@ export default function App() {
     dentBusy ||
     exportBusy;
   useEffect(() => {
-    if (locked || page === 'setup' || (tool !== 'margin' && tool !== 'sink')) return;
+    if (locked || detailsOpen || page === 'setup' || (tool !== 'margin' && tool !== 'sink')) return;
     const keydown = (event: KeyboardEvent) => {
       if (!(event.ctrlKey || event.metaKey) || event.altKey || event.repeat ||
           (event.target instanceof HTMLElement && event.target.closest('input,select,textarea,[contenteditable]'))) return;
@@ -3459,8 +3469,10 @@ export default function App() {
     setError(null);
     try {
       const data = await client.call<Uint8Array>('save_crown_draft');
-      const id = draftId.current ?? crypto.randomUUID();
-      await storeCrown({id, data, saved:Date.now(), plan, tooth, workingSide});
+      const id = draftId.current ?? fileInfo?.caseId ?? crypto.randomUUID();
+      const saved = Date.now();
+      await storeCrown({id, data, saved, plan, tooth, workingSide});
+      setDrafts(rows=>[{id,tooth,saved},...rows.filter(row=>row.id!==id)]);
       draftId.current = id;
       setSavedVersion(crownBuffers.positions);
       showOverview();
@@ -3505,7 +3517,7 @@ export default function App() {
       setDraft(row.plan);
       paramsRef.current={plan:row.plan,gridStep};
       setWorkingSide(row.workingSide);
-      setFileInfo({name:row.tooth+' 号牙冠 · 本机草稿',size:row.data.byteLength,format:'aibo',elapsedMs:0});
+      setFileInfo({caseId:id,opened:Date.now(),name:row.tooth+' 号牙冠 · 本机草稿',size:row.data.byteLength,format:'aibo',elapsedMs:0});
       setSources([{vertexCount:res.vertexCount,triangleCount:res.triangleCount,bounds:res.bounds}]);
       setAlpha({crown:100});
       setShowCrown(true);
@@ -3545,6 +3557,7 @@ export default function App() {
     setLayerOpen(window.innerWidth > 760);
   };
   const settings = () => {
+    setDetailsOpen(false);
     showPrinting(false);
     leavePair();
     setFiles([]);
@@ -3565,6 +3578,7 @@ export default function App() {
   };
   const openTool = (next: Tool | null, analyzeOnEntry = true) => {
     if (locked) return;
+    setDetailsOpen(false);
     if(next==='anatomy')activateCheck(null);
     setCrownEditStatus(null);
     leavePair();
@@ -3822,7 +3836,7 @@ export default function App() {
     }
   };
   useEffect(() => {
-    if (showSetup || wide || !layerOpen || inspectBoth) return;
+    if (showSetup || detailsOpen || wide || !layerOpen || inspectBoth) return;
     const onKey = (e: KeyboardEvent) => {
       if (e.defaultPrevented || e.altKey || e.ctrlKey || e.metaKey || e.shiftKey || e.repeat ||
           e.isComposing || marginStroke.current || document.querySelector('dialog[open]') ||
@@ -3834,7 +3848,7 @@ export default function App() {
     };
     window.addEventListener('keydown',onKey);
     return () => window.removeEventListener('keydown',onKey);
-  }, [showSetup,wide,layerOpen,inspectBoth]);
+  }, [showSetup,detailsOpen,wide,layerOpen,inspectBoth]);
   const row = (
     key: string,
     label: string,
@@ -3902,6 +3916,20 @@ export default function App() {
   const needTarget = !selected && group === 0;
   const caseName = sampleActive ? '双颌示例 · ' + tooth : fileInfo?.name || tooth+' 号牙';
   const editing = !showSetup && !inOverview && (!!selected || !!crownBuffers) && !inspectBoth;
+  const currentCase = fileInfo && {id:fileInfo.caseId, name:caseName, opened:fileInfo.opened, tooth,
+    status:!crownBuffers ? '待设计' : blocked || needsContactReview ? '待复核' : '本地设计'};
+  const details = detailsOpen && !showSetup && !wide && !!mesh && !!currentCase;
+  const caseHeader = !showSetup && (inOverview || details);
+  const returnToImage = () => {
+    if (details && tool !== 'export' && tool !== 'result') setDetailsOpen(false);
+    else openTool(null);
+  };
+  const openCasePanel = (panel:'result'|'export') => {
+    // The two panels belong to the assembly view. In the margin editor
+    // opening them in place would leave the wrong save/exit controls active.
+    if (details && !inOverview) showOverview();
+    openTool(panel);
+  };
   const currentHeat = heat && heat.prep === prepCheck && detection === heat.mode &&
     heat.positions === measured && heat.threshold === threshold ? heat : null;
   const liveMap=live && live.request===liveRequest && live.positions===measured &&
@@ -4183,7 +4211,8 @@ export default function App() {
 
   return (
     <div
-      className={'app ' + (wide ? 'wide ' : '') + (!showSetup && inOverview ? 'case-overview ' : '') + (editing ? 'edit-focus' : '')}
+      className={'app ' + (wide ? 'wide ' : '') + (caseHeader ? 'case-overview ' : '') +
+        (details ? 'show-case-details' : editing ? 'edit-focus' : '')}
       onDragOver={(e) => {
         e.preventDefault();
         setDragging(true);
@@ -4228,16 +4257,8 @@ export default function App() {
           }
         }}
       />
-      {!showSetup && inOverview && !wide && <aside className="case-rail">
-        <button onClick={settings} disabled={locked}><Icon name="undo" size={17}/>返回设计需求</button>
-        <label><Icon name="inspect" size={16}/><input aria-label="搜索案例" placeholder="案例名称" value={caseQuery}
-          onChange={e=>setCaseQuery(e.target.value)}/></label>
-        {(caseName+' '+tooth).toLowerCase().includes(caseQuery.trim().toLowerCase()) ?
-          <button className="local-case" onClick={()=>openTool(null)} title={caseName}>
-            <Icon name="arch" size={31}/><span><strong>{caseName}</strong>
-            <small>{!crownBuffers ? '待设计' : blocked || needsContactReview ? '待复核' : '本地设计'}</small></span>
-          </button> : <p className="hint">没有匹配的本地案例</p>}
-      </aside>}
+      {caseHeader && !wide && currentCase && mesh && <CaseRail current={currentCase} mesh={mesh} drafts={drafts}
+        locked={locked} settings={settings} active={returnToImage} resume={manageDraft}/>}
       {adjustArch && models.parts.length > 0 && !showSetup && <Suspense fallback={<div role="status">正在加载牙模调整…</div>}>
         <PrintWorkspace models={models} initial={adjustArch} close={() => setAdjustArch(undefined)} />
       </Suspense>}
@@ -4248,10 +4269,13 @@ export default function App() {
           </i>
           艾珀<span>齿科设计</span>
         </div>
-        {!showSetup && inOverview ? <nav className="case-nav" aria-label="案例工作台">
-          <button className={tool==='result'?'chosen':''} disabled={locked} onClick={()=>openTool('result')}>案例详情</button>
-          <button className={tool!=='export' && tool!=='result'?'chosen':''} disabled={locked} onClick={()=>openTool(null)}>影像数据</button>
-          <button className={tool==='export'?'chosen':''} disabled={!crownBuffers || locked} onClick={()=>openTool('export')}>数据下载</button>
+        {caseHeader ? <nav className="case-nav" aria-label="案例工作台">
+          <button data-testid="case-details-tab" className={details?'chosen':''} aria-pressed={details}
+            disabled={locked || !currentCase || !mesh} onClick={()=>setDetailsOpen(true)}>案例详情</button>
+          <button className={!details && tool!=='export'?'chosen':''} aria-pressed={!details && tool!=='export'}
+            disabled={locked} onClick={returnToImage}>影像数据</button>
+          <button className={!details && tool==='export'?'chosen':''} aria-pressed={!details && tool==='export'}
+            disabled={!crownBuffers || locked || !!pendingEdit} onClick={()=>openCasePanel('export')}>数据下载</button>
         </nav> : <nav className={showSetup ? 'flow-nav setup-nav' : 'flow-nav'}>
           <button
             className={showSetup && !printing ? 'chosen' : ''}
@@ -4326,15 +4350,15 @@ export default function App() {
                 title="下载设计单"
                 aria-label="下载设计单"
                 disabled={locked||!!pendingEdit}
-                onClick={() => crownBuffers?openTool('export'):downloadTicket()}
+                onClick={() => crownBuffers?openCasePanel('export'):downloadTicket()}
               >
                 <Icon name="file" />
               </button>
               <button
                 className="download"
                 title="导出"
-                disabled={!crownBuffers || locked}
-                onClick={() => openTool('export')}
+                disabled={!crownBuffers || locked || !!pendingEdit}
+                onClick={() => openCasePanel('export')}
               >
                 <Icon name="download" />
                 <span>导出</span>
@@ -4390,7 +4414,7 @@ export default function App() {
         />
       )}
       {!showSetup && (
-        <main className={'studio ' + (detection && inOverview ? 'narrow-layers ' : '') + (tool === 'margin' || tool === 'sink' ? 'margin-studio ' : '') + (layerOpen ? 'with-left ' : '') + (toolsOpen ? 'with-right' : '')}>
+        <main inert={details} className={'studio ' + (detection && inOverview ? 'narrow-layers ' : '') + (tool === 'margin' || tool === 'sink' ? 'margin-studio ' : '') + (layerOpen ? 'with-left ' : '') + (toolsOpen ? 'with-right' : '')}>
           <div className="stage">
             <Viewport
               mesh={mesh}
@@ -5708,7 +5732,10 @@ export default function App() {
           </button>
         </main>
       )}
-      {!showSetup && !wide && (
+      {details && <CaseDetails current={currentCase} models={models} plan={plan} direct={direct} paired={pairedCrown}
+        fullArch={multiTooth} size={sizeText} triangles={mesh.triangleCount} locked={locked || !!pendingEdit}
+        results={()=>openCasePanel('result')} error={error}/>}
+      {!showSetup && !wide && !details && (
         <footer className={'case-bar' + (trimView && editing ? ' refine-bar' : '')}>
           {inOverview ? <span role="status" className={'case-note' + (savedVersion && savedVersion === crownBuffers?.positions ? ' saved' : '')}>
             {tooth} 号牙 · {pendingEdit ? pendingEdit + '未应用' : savedVersion && savedVersion === crownBuffers?.positions ? '单冠草稿已保存至此浏览器' : '本地案例'}
@@ -5717,6 +5744,9 @@ export default function App() {
               <Icon name="undo" size={16}/>{trimView ? '退出模型修整':'退出冠编辑'}
             </button> : <strong>{tooth} 号牙</strong>}
           {!inOverview && !editing && <span>定位目标牙</span>}
+          {!inOverview && currentCase && mesh && <button className="edit-case-info" aria-label="案例详情"
+            title="案例详情" disabled={locked || !!pendingEdit} onClick={()=>setDetailsOpen(true)}>
+            <Icon name="file" size={16}/><span>案例详情</span></button>}
           <div />
           {editing && !trimView && !pendingEdit && !locked && needsContactReview &&
             <aside className="pending-edit" role="status">

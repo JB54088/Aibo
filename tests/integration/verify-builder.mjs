@@ -5,6 +5,9 @@ import { readFileSync, readdirSync, writeFileSync } from 'node:fs'
 import { join, extname } from 'node:path'
 import { resolveBuild } from '../../frontend/src/features/model-builder/builderRecovery.ts'
 import { defaults } from '../../frontend/src/features/model-builder/types.ts'
+import { printOptions } from '../../frontend/src/features/model-builder/casePlan.ts'
+import { defaults as plan } from '../../frontend/src/lib/prescription.ts'
+import { checkPattern, readPrint } from './print-topology.mjs'
 
 const dist = new URL('../../frontend/dist/assets/', import.meta.url)
 const workers = readdirSync(dist).filter(name => /^builderWorker-.*\.js$/.test(name))
@@ -159,6 +162,17 @@ for (const [i, file] of (scans.length ? scans : [null]).entries()) {
     }
     console.log('Honeycomb openings',result.report.cells,'wall',result.report.wall,
       'extra die faces',result.report.dieFaces)
+    // Run the same plan used by the combined workbench. Compare the two
+    // manufacturing files at one height so that only the cutouts differ.
+    const {finish, ...bed}=printOptions({...plan,die:'一体代型'},false,undefined,[])
+    await advanced({...finish,mode:'solid'},bed)
+    const intact=readPrint((await call('export')).bytes)
+    const patterned=await advanced(finish,bed)
+    const saved=readPrint((await call('export')).bytes)
+    checkPattern(intact,saved,patterned.report)
+    assert(patterned.report.wall>=finish.wall)
+    if (!file) assert(patterned.report.honeycomb.ports>0)
+    console.log('STL topology',patterned.report.baseProfile,patterned.report.honeycomb,'genus',saved.genus)
     if (!file) {
       // The boundary between regions is oblique to a PCA-aligned arch.
       // Its new cap also limits the inner cavity and the open cells.

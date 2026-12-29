@@ -7,6 +7,7 @@ import './styles/workflow.css';
 import './styles/inspection.css';
 import './styles/refineWorkspace.css';
 import './styles/scanLayers.css';
+import './styles/caseDetails.css';
 
 createRoot(document.getElementById('root')!).render(
   <StrictMode>
