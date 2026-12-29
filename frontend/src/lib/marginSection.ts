@@ -2,6 +2,7 @@ import { Box3, BufferGeometry, Ray, Vector3 } from 'three';
 
 type Segment = { a: Vector3; b: Vector3 };
 type Block = { bounds: Box3; start: number; end: number; material: number };
+const BLOCK_CORNERS = 96 * 3;
 
 // The working tooth and the arch already use a common model coordinate system.
 // Cull batches before testing individual triangles on each mouse move.
@@ -10,7 +11,7 @@ export class MarginSurface {
   readonly indices;
   private readonly blocks: Block[] = [];
   private readonly groups;
-  private readonly positionVersion;
+  private positionVersion;
   private readonly indexVersion;
   private group = 0;
   private offset = 0;
@@ -51,18 +52,42 @@ export class MarginSurface {
       while (this.offset < group.count) {
         if (limit-- <= 0) return false;
         const start = group.start + this.offset;
-        const end = Math.min(start + 96 * 3, group.start + group.count);
+        const end = Math.min(start + BLOCK_CORNERS, group.start + group.count);
         const bounds = new Box3();
         for (let i = start; i < end; i++) {
           bounds.expandByPoint(p.fromBufferAttribute(this.positions, this.indices.getX(i)));
         }
         this.blocks.push({ bounds, start, end, material: group.materialIndex ?? 0 });
-        this.offset += 96 * 3;
+        this.offset += BLOCK_CORNERS;
       }
       this.group++;
       this.offset = 0;
     }
     return true;
+  }
+
+  // Refit only a complete, ungrouped crown with exactly one position update.
+  // Scans, topology changes and stale indices retain normal cache invalidation.
+  refitCrown(geometry: BufferGeometry, moved: number[], adjacency: {
+    incidentCorners(vertex: number, visit: (corner: number) => void): void;
+  }) {
+    if (!this.ready || geometry.groups.length || this.groups.length !== 1 ||
+        this.groups[0].start !== 0 || this.groups[0].count !== this.indices.count ||
+        geometry.index !== this.indices || this.indices.version !== this.indexVersion ||
+        geometry.getAttribute('position') !== this.positions || 'data' in this.positions ||
+        this.positions.version !== this.positionVersion + 1 || !moved.length) return;
+    const changed = new Set<number>();
+    const mark = (corner: number) => { changed.add(Math.floor(corner / BLOCK_CORNERS)); };
+    for (const i of moved) adjacency.incidentCorners(i, mark);
+    const p = new Vector3();
+    for (const id of changed) {
+      const {start, end, bounds} = this.blocks[id];
+      bounds.makeEmpty();
+      for (let j=start; j<end; j++) {
+        bounds.expandByPoint(p.fromBufferAttribute(this.positions, this.indices.getX(j)));
+      }
+    }
+    this.positionVersion = this.positions.version;
   }
 
   hit(ray: Ray, visible?: (material: number) => boolean, maxDistance = Infinity) {

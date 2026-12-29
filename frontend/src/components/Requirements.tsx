@@ -11,6 +11,7 @@ import {
   type Plan,
 } from '../lib/prescription';
 import ToothChart, { toothName, TOOTH_NAMES } from './ToothChart';
+import type { DraftHeader } from '../services/crownDrafts';
 import { Icon } from './Icon';
 
 const diagram = new URL('../assets/parameters.jpg', import.meta.url).href;
@@ -110,6 +111,8 @@ function Illustration({ field, onPick }: { field: Field; onPick: (k: Key) => voi
   );
 }
 interface Props {
+  drafts: DraftHeader[];
+  manageDraft: (id:string,remove?:boolean)=>void;
   plan: Plan;
   change: (v: Plan) => void;
   tooth: number;
@@ -133,6 +136,7 @@ interface Props {
   cancel?: () => void;
 }
 export default function Requirements({
+  drafts,manageDraft,
   plan,
   change,
   tooth,
@@ -156,6 +160,8 @@ export default function Requirements({
   cancel,
 }: Props) {
   const [key, setKey] = useState<Key>('minimum');
+  const [draftKey, selectDraft] = useState('');
+  const currentDraft = drafts.find(row=>row.id === draftKey) ?? drafts[0];
   const [zoom, setZoom] = useState(false);
   const [review, setReview] = useState(false);
   const [checked, setChecked] = useState<{files: File[]; result: ScanResult}>();
@@ -468,6 +474,15 @@ export default function Requirements({
                   <Icon name="inspect" size={16}/>咬合检测示例
                 </a>
               </div>
+              {currentDraft && <div className="saved-crowns">
+                <strong>本机单冠草稿</strong>
+                <select aria-label="本机单冠草稿" value={currentDraft.id} onChange={e=>selectDraft(e.target.value)}>
+                  {drafts.map(row=><option key={row.id} value={row.id}>{row.tooth} 号牙 · {new Date(row.saved).toLocaleString('zh-CN')}</option>)}
+                </select>
+                <button type="button" className="link" data-testid="resume-crown" disabled={!ready||pending} onClick={()=>manageDraft(currentDraft.id)}>继续编辑</button>
+                <button type="button" className="link" disabled={!ready||pending} onClick={()=>manageDraft(currentDraft.id,true)}>删除草稿</button>
+                <small>仅含牙冠和保护区，不含上下颌、牙模及撤销历史。清除浏览器数据会移除草稿。</small>
+              </div>}
               {!direct && !!scanFiles?.length && <ScanPrintEntry files={scanFiles}
                 checks={checked?.files === scanFiles ? checked.result : undefined}
                 tooth={tooth} plan={plan} pending={pending || inspecting} />}

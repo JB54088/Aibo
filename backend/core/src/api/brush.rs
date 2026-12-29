@@ -3,6 +3,10 @@
 mod arap;
 mod deformation;
 mod factor;
+mod feature;
+mod rbf;
+mod mask;
+pub(super) use mask::Mask;
 
 use super::{Bvh, DVec3, SCULPT_LOCK_DISTANCE_MM, TriMesh, point_polyline_distance};
 use dentcraft_mesh::VertexAdjacency;
@@ -178,11 +182,19 @@ fn falloff(t: f64) -> f64 {
 }
 
 pub(super) struct Surface {
+    // O(1) candidate deduplication for BVH traversals. Reuse these buffers
+    // across dabs rather than allocating a table per edited vertex.
+    touched: Vec<bool>,
+    move_index: Vec<u32>,
     deformation: Option<deformation::Stroke>,
+    pull: Option<rbf::Pull>,
     bvh: Bvh,
     adjacency: VertexAdjacency,
     walk: Walk,
+    // Effective mobility is the product of the original anatomical
+    // protection and the complement of the user-painted protection.
     mask: Vec<f64>,
+    base_mask: Vec<f64>,
     offset: usize,
     positions: Vec<f32>,
     normals: Vec<f32>,
@@ -222,10 +234,14 @@ impl Surface {
             }
         }
         Self {
+            touched: vec![false; mesh.triangle_count()],
+            move_index: vec![u32::MAX; mesh.vertex_count()],
             deformation: None,
+            pull: None,
             bvh: Bvh::build(mesh),
             adjacency,
             walk,
+            base_mask: mask.clone(),
             mask,
             landmarks,
             offset,
@@ -306,11 +322,15 @@ impl Surface {
         }
         self.bvh.refit(mesh, faces.iter().copied());
         for &i in &faces {
+            self.touched[i as usize] = true;
+        }
+        let mut crossing = None;
+        for &i in &faces {
             let a = mesh.triangle(i as usize);
             let region = bounds(a);
             let mut other = None;
             self.bvh.visit_aabb(&region, |j| {
-                if i == j || (j < i && faces.binary_search(&j).is_ok()) {
+                if i == j || (j < i && self.touched[j as usize]) {
                     return false;
                 }
                 let b = mesh.triangle(j as usize);
@@ -321,14 +341,21 @@ impl Surface {
                 false
             });
             if let Some(j) = other {
-                for &(v, p, _) in moves {
-                    mesh.positions[v as usize] = p;
-                }
-                self.bvh.refit(mesh, faces.iter().copied());
-                return Err(format!(
-                    "此操作会导致网格自交（面 {i} 与 {j}），未应用。请减小位移或笔刷力度"
-                ));
+                crossing = Some((i, j));
+                break;
             }
+        }
+        for &i in &faces {
+            self.touched[i as usize] = false;
+        }
+        if let Some((i, j)) = crossing {
+            for &(v, p, _) in moves {
+                mesh.positions[v as usize] = p;
+            }
+            self.bvh.refit(mesh, faces.iter().copied());
+            return Err(format!(
+                "此操作会导致网格自交（面 {i} 与 {j}），未应用。请减小位移或笔刷力度"
+            ));
         }
         self.update_buffers(mesh, &faces);
         if let Some(session) = self.deformation.as_mut() {
@@ -346,7 +373,20 @@ impl Surface {
             .normalize_or_zero()
     }
 
+    pub(super) fn refine_vertices(&mut self, mesh: &TriMesh, stamp: &Stamp) -> Vec<u32> {
+        if self.select(mesh, stamp).is_none() {
+            return vec![];
+        }
+        self.walk.reached.iter().copied()
+            .filter(|&i| self.mask[i] == 1. && self.landmarks[i].is_none())
+            .map(|i| i as u32).collect()
+    }
+
     fn select(&mut self, mesh: &TriMesh, stamp: &Stamp) -> Option<(DVec3, DVec3)> {
+        self.select_region(mesh, stamp, false)
+    }
+
+    fn select_region(&mut self, mesh: &TriMesh, stamp: &Stamp, painting: bool) -> Option<(DVec3, DVec3)> {
         let (face, center) = if let Some((face, w)) = stamp.profile.pick {
             if face as usize >= mesh.triangles.len() {
                 return None;
@@ -366,17 +406,17 @@ impl Surface {
         }
         let axis = mesh.triangle_cross(face as usize).normalize_or_zero();
         let seeds = triangle.map(|v| (v as usize, mesh.positions[v as usize].distance(center)));
+        // Erasing a manually locked region must still be possible. Never
+        // let the paint traverse the lining, cervical rim or back face.
+        let editable = if painting { &self.base_mask } else { &self.mask };
         self.walk
             .run(mesh, &self.adjacency, seeds, stamp.radius, |i| {
-                self.mask[i] > 0. && facing(&self.normals, i, axis) > 0.
+                editable[i] > 0. && facing(&self.normals, i, axis) > 0.
             });
         Some((center, axis))
     }
 
-    pub fn proposals(&mut self, mesh: &TriMesh, stamp: Stamp) -> Vec<(u32, DVec3, DVec3)> {
-        let Some((center, axis)) = self.select(mesh, &stamp) else {
-            return Vec::new();
-        };
+    fn active_vertices(&self, stamp: &Stamp, axis: DVec3) -> Vec<(u32, f64)> {
         let angle = |i: usize| facing(&self.normals, i, axis);
         let mut active = Vec::new();
         for &i in &self.walk.reached {
@@ -394,12 +434,24 @@ impl Surface {
                 active.push((i as u32, weight));
             }
         }
+        active
+    }
+
+    pub fn proposals(&mut self, mesh: &TriMesh, stamp: Stamp) -> Vec<(u32, DVec3, DVec3)> {
+        let Some((center, axis)) = self.select(mesh, &stamp) else {
+            return Vec::new();
+        };
+        let active = self.active_vertices(&stamp, axis);
         let plane = if stamp.mode == 4 {
             fitted_plane(mesh, &active, center, axis)
         } else {
             (center, axis)
         };
-        let smoothed = (stamp.mode == 3).then(|| self.taubin(mesh, &active));
+        let smoothed = match stamp.mode {
+            3 => Some(self.taubin(mesh, &active)),
+            5 => Some(self.feature_smooth(mesh, &active)),
+            _ => None,
+        };
         let mut moves: Vec<_> = active
             .into_iter()
             .enumerate()
@@ -408,7 +460,7 @@ impl Surface {
                 let motion = match stamp.mode {
                     1 => self.normal(mesh, v) * 0.055,
                     2 => self.normal(mesh, v) * -0.055,
-                    3 => smoothed.as_ref().unwrap()[j] - p,
+                    3 | 5 => smoothed.as_ref().unwrap()[j] - p,
                     4 => plane.1 * (plane.0 - p).dot(plane.1).clamp(-0.08, 0.08),
                     _ => stamp.delta,
                 };
@@ -425,15 +477,20 @@ impl Surface {
     // Extremely narrow facets at a cusp can invert under normal displacement.
     // Backtrack a whole dab uniformly to avoid a ridge along a clipped vertex.
     // This precedes wall constraints. apply_checked still tests the final mesh.
-    fn limit_step(&self, mesh: &TriMesh, moves: &mut Vec<(u32, DVec3, DVec3)>) {
+    fn limit_step(&mut self, mesh: &TriMesh, moves: &mut Vec<(u32, DVec3, DVec3)>) {
         let faces = self.incident(moves.iter().map(|m| m.0));
-        let displacements: HashMap<_, _> = moves.iter().map(|&(i, p, q)| (i, q - p)).collect();
+        for (k, m) in moves.iter().enumerate() {
+            self.move_index[m.0 as usize] = k as u32;
+        }
         let mut scale = 1.;
         for _ in 0..12 {
             if faces.iter().all(|&f| {
                 let [a, b, c] = mesh.triangles[f as usize].map(|i| {
                     let p = mesh.positions[i as usize];
-                    p + displacements.get(&i).copied().unwrap_or_default() * scale
+                    match moves.get(self.move_index[i as usize] as usize) {
+                        Some((_, old, target)) => p + (*target - *old) * scale,
+                        None => p,
+                    }
                 });
                 let n = mesh.triangle_cross(f as usize);
                 (b - a).cross(c - a).dot(n) > 0.1 * n.length_squared()
@@ -441,6 +498,9 @@ impl Surface {
                 break;
             }
             scale *= 0.5;
+        }
+        for m in moves.iter() {
+            self.move_index[m.0 as usize] = u32::MAX;
         }
         if scale < 1. {
             for (_, p, q) in moves.iter_mut() {

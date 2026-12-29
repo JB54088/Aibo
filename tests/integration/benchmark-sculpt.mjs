@@ -96,7 +96,8 @@ async function benchmarkArap(mesh, smoke) {
 const legacy = process.argv.includes('--legacy')
 const arap = process.argv.includes('--arap')
 assert(!(arap && legacy),'--arap requires the current build')
-const names = ['drag','add','remove','smooth','flatten']
+const freeform = process.argv.includes('--freeform')
+const names = ['drag','add','remove','smooth','flatten','feature','rbf']
 const runs = 24
 for (const [cols,bands] of [[250,200],[400,250],[500,500]]) {
   const {bytes,faces}=specimen(cols,bands)
@@ -109,7 +110,7 @@ for (const [cols,bands] of [[250,200],[400,250],[500,500]]) {
     await benchmarkArap(original,process.argv.includes('--smoke'))
     continue
   }
-  for (const mode of legacy ? [0,3] : [0,3,1,2,4]) {
+  for (const mode of legacy ? [0,3] : freeform ? [3,5,6] : [0,3,1,2,4,5,6]) {
     const times=[], wasm=[]
     if (!legacy) {
       const prep=performance.now()
@@ -118,10 +119,19 @@ for (const [cols,bands] of [[250,200],[400,250],[500,500]]) {
     }
     await call('crown_sculpt_begin')
     let previous=original.positions
+    let anchor
+    if (freeform && mode===6) {
+      let k=0
+      for (let i=3;i<previous.length;i+=3) if (previous[i]>previous[k]) k=i
+      const corner=original.indices.indexOf(k/3)
+      const pick=[Math.floor(corner/3),0,0,0]
+      pick[corner%3+1]=1
+      anchor={hit:Array.from(previous.slice(k,k+3)),pick}
+    }
     for(let i=-3;i<runs;i++) {
       const t=(i+3)*.035-.46
       const args={mode,smooth:mode===3,hit:[5*Math.cos(t),4.5*Math.sin(t),0],
-        radius:.85,strength:.3,delta:[.012,0,0]}
+        radius:freeform ? (mode === 6 ? 3.2 : 1.6) : .85,strength:freeform ? .6 : .3,delta:[.012,0,0],...anchor}
       const begin=performance.now()
       const edit=await call('crown_sculpt',args)
       const ms=performance.now()-begin

@@ -84,7 +84,7 @@ impl WallPartition {
 impl CrownEditor {
     pub(super) fn imported_shell(&self) -> Option<ShellGuard> {
         let part = self.partition?;
-        if self.mesh.triangles != self.original_mesh.triangles || self.outer_offset != part.offset {
+        if !self.original_ids || self.outer_offset != part.offset {
             return None;
         }
         // Rebuild from current coordinates, including user transformations and undo.

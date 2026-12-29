@@ -19,9 +19,11 @@ use super::{
 };
 
 /// 编辑历史记录：顶点改动用坐标快照，拓扑改动用整网格快照。
-pub(crate) enum CrownUndo {
+pub(super) enum CrownUndo {
+    Pose(Vec<(u32,DVec3)>,Box<super::ShellGuard>),
     Verts(Vec<(u32, DVec3)>),
-    Mesh(TriMesh, usize, Vec<usize>),
+    Mesh(TriMesh, usize, Vec<usize>, Box<super::brush::Mask>, bool),
+    Edges(Vec<(usize, [u32;3])>),
 }
 
 // ===========================================================================
@@ -970,7 +972,7 @@ impl CrownEditor {
                 self.outer_offset,
                 guard.map_or(&[][..], |g| g.margin.as_slice()),
                 &self.anchors,
-            ));
+            ).with_paint(&self.paint));
         }
     }
 
@@ -992,6 +994,7 @@ impl CrownEditor {
     }
 
     fn constrain_shell(&self, moved: &mut Vec<(u32, DVec3, DVec3)>) {
+        self.paint.limit_moves(moved);
         let reconstructed = if self.shell.is_none() && self.imported_guard.is_none() {
             self.imported_shell()
         } else {
@@ -1041,7 +1044,7 @@ impl CrownEditor {
         });
     }
 
-    fn record_undo(&mut self, entry: CrownUndo) {
+    pub(super) fn record_undo(&mut self, entry: CrownUndo) {
         self.undo.push(entry);
         if self.undo.len() > SCULPT_HISTORY_LIMIT {
             self.undo.remove(0);
@@ -1639,7 +1642,9 @@ impl CrownEditor {
         self.adjacency = None;
         self.brush_surface = None;
         self.imported_guard = None;
-        self.record_undo(CrownUndo::Mesh(old, offset, anchors));
+        let paint = self.paint.compact(&map, self.mesh.vertex_count());
+        self.record_undo(CrownUndo::Mesh(old, offset, anchors, Box::new(paint), self.original_ids));
+        self.original_ids = false;
         self.stroke_active = false;
         self.stroke_entry_open = false;
         Ok(self.result())
@@ -1896,6 +1901,8 @@ impl MarginTracerHandle {
         let cache = self.crown_cache.as_ref().unwrap();
         let inner = cache.inner.mesh.clone();
         editor.outer_offset = cache.outer_offset;
+        editor.original_offset = cache.outer_offset;
+        editor.paint = cache.paint.clone();
         editor.anchors = anatomical_vertices(cache);
         editor.original_anchors.clone_from(&editor.anchors);
         editor.shell = Some(super::ShellGuard {

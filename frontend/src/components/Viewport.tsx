@@ -7,6 +7,7 @@ import { PrintAssembly, type PrintLayer } from '../viewer/PrintAssembly';
 import { standardDirections, standardDistance, visibleBounds } from '../viewer/standardView';
 import { ChannelHandle } from '../viewer/ChannelHandle';
 import { BrushPreview } from '../viewer/BrushPreview';
+import type { MaskOperation } from '../lib/crownBrush';
 import { brushPick, StrokeSampler, strokeMetric, strokeSpacing, type BrushPick } from '../viewer/StrokeSampler';
 import type { ChannelPreview, Point3, Tilt } from '../lib/channel';
 import { cachedSurface, prepareSurface } from '../lib/marginSection';
@@ -68,6 +69,10 @@ interface ViewportProps {
   /** 任务 6：牙冠局部雕刻笔刷——开启时在牙冠表面按住左键拖动即形变表面 */
   crownOuterOffset: number;
   brushStamp: boolean;
+  singleDab?: boolean;
+  painting?: MaskOperation;
+  crownMask?: Float32Array | null;
+  updatingCrown?: boolean;
   deformBrush: boolean;
   arapCore?: number;
   sculptStrength: number;
@@ -126,6 +131,7 @@ interface Live extends MarginScene {
   onMarginEnd: (cancelled: boolean) => void;
   crownOuterOffset: number;
   brushStamp: boolean;
+  singleDab: boolean;
   sculptMode: boolean;
   sculptRadius: number;
   arapCore?: number;
@@ -213,6 +219,10 @@ export default function Viewport({
   transformEnabled,
   crownOuterOffset = 0,
   brushStamp,
+  singleDab = false,
+  painting,
+  crownMask = null,
+  updatingCrown = false,
   deformBrush = false,
   arapCore = 0,
   sculptStrength = 0.6,
@@ -265,6 +275,7 @@ export default function Viewport({
     onMarginEnd: () => {},
     crownOuterOffset: 0,
     brushStamp: false,
+    singleDab: false,
     sculptMode: false,
     sculptRadius: 1.5,
     showModel: true,
@@ -322,6 +333,7 @@ export default function Viewport({
     live.onSculptEnd = onSculptEnd;
     live.crownOuterOffset = crownOuterOffset;
     live.brushStamp = brushStamp;
+    live.singleDab = singleDab;
     live.sculptMode = sculptMode;
     live.sculptRadius = sculptRadius;
     live.arapCore = arapCore;
@@ -507,7 +519,7 @@ export default function Viewport({
     } = { current: null };
     const clickRef: { current: { x: number; y: number } | null } = { current: null };
     type Stroke = {
-      pointerId: number; sampler: StrokeSampler; stamp: boolean;
+      pointerId: number; sampler: StrokeSampler; stamp: boolean; singleDab: boolean;
       topology: THREE.BufferGeometry['index'];
       metric: THREE.Vector2; lastCursor: THREE.Vector2;
       anchor: BrushPick; plane: THREE.Plane; last: THREE.Vector3;
@@ -649,7 +661,7 @@ export default function Viewport({
         sculptRef.current = {
           metric, lastCursor:cursor.clone(),
           last: local, anchor, sampler, stamp: st.brushStamp, plane, pointerId: e.pointerId,
-          topology: st.crownObj.geometry.index,
+          topology: st.crownObj.geometry.index, singleDab: st.singleDab,
         };
         e.preventDefault();
         e.stopPropagation();
@@ -687,6 +699,8 @@ export default function Viewport({
     };
 
     function advanceStroke(stroke: Stroke, event: PointerEvent, ending = false) {
+      // Local edge changes invalidate the original triangle locator.
+      if (stroke.singleDab) return;
       const obj = live.crownObj;
       if (!live.sculptMode || !obj?.visible || live.brushStamp !== stroke.stamp ||
           obj.geometry.index !== stroke.topology) return;
@@ -1000,6 +1014,7 @@ export default function Viewport({
         return {
           enabled: st.sculptMode,
           cursorVisible: b?.visible ?? false,
+          maskVisible: b?.maskVisible ?? false,
           cursorPosition: b && b.visible ? [b.position.x, b.position.y, b.position.z] : null,
           radius: st.sculptRadius,
         };
@@ -1336,17 +1351,11 @@ export default function Viewport({
     // buffers, material, and the transform hierarchy until topology changes.
     const existing = crownRef.current?.geometry;
     const pivot = new THREE.Vector3(...(crownPivot ?? [0, 0, 0]));
-    if (existing && crown && live.crownPivot?.equals(pivot) &&
+    if (existing && crown && live.brush && live.crownPivot?.equals(pivot) &&
         existing.index?.array === crown.indices &&
         existing.attributes.position.array.length === crown.positions.length &&
         existing.attributes.normal.array.length === crown.normals.length) {
-      const position = existing.getAttribute('position') as THREE.BufferAttribute;
-      const normal = existing.getAttribute('normal') as THREE.BufferAttribute;
-      position.array = crown.positions;
-      normal.array = crown.normals;
-      position.needsUpdate = normal.needsUpdate = true;
-      existing.boundingBox = null;
-      existing.computeBoundingSphere();
+      live.brush.updateCrown(existing, crown.positions, crown.normals, updatingCrown);
       return;
     }
     if (crownRootRef.current) {
@@ -1369,6 +1378,8 @@ export default function Viewport({
     });
     live.brush?.bind(material);
     const object = makeMeshObject(crown, material);
+    (object.geometry.attributes.position as THREE.BufferAttribute).setUsage(THREE.DynamicDrawUsage);
+    (object.geometry.attributes.normal as THREE.BufferAttribute).setUsage(THREE.DynamicDrawUsage);
     object.renderOrder = crownXray ? 3 : 1;
     object.visible = showCrown;
 
@@ -1387,6 +1398,10 @@ export default function Viewport({
     live.crownObj = object;
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [crown, crownPivot]);
+
+  useEffect(() => {
+    if (!updatingCrown) crownRef.current?.geometry.computeBoundingSphere();
+  }, [updatingCrown]);
 
   // 任务 5：把未确认的增量变换应用到预览外层组（与算法端 CrownPlacement 变换完全一致的语义：
   // 以枢轴为基准：先等比缩放、再旋转、最后平移；绕模型坐标轴）
@@ -1532,10 +1547,16 @@ export default function Viewport({
     const brush = live.brush;
     if (!brush) return;
     brush.scale.setScalar(Math.max(sculptRadius, 0.05));
-    brush.settings(deformBrush, sculptStrength, sculptHardness, sculptFalloff, arapCore);
+    brush.settings(deformBrush, sculptStrength, sculptHardness, sculptFalloff, arapCore, painting);
     if (!sculptMode || !crown || !showCrown) brush.visible = false;
     else live.refreshHover?.();
-  }, [sculptMode, sculptRadius, sculptStrength, sculptHardness, sculptFalloff, deformBrush, arapCore, crown, showCrown]);
+  }, [sculptMode, sculptRadius, sculptStrength, sculptHardness, sculptFalloff, deformBrush, arapCore, painting, crown, showCrown]);
+
+  // Keep the mask on its own GPU channel. Measurement colors take priority.
+  useEffect(() => {
+    const obj = crownRef.current;
+    if (obj) liveRef.current.brush?.setMask(obj.geometry, crownColors ? null : crownMask);
+  }, [crownMask, crown, crownPivot, crownColors]);
 
   // 任务 9：选中目标牙叠加网格（数据修整对象；稍微偏移深度避免与原网格 z-fighting）
   useEffect(() => {

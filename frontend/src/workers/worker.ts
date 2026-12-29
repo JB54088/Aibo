@@ -12,6 +12,7 @@ import init, {
   open_mesh,
   demo_jaw,
   make_crown_editor,
+  restore_crown_draft,
   estimate_axis,
   make_margin_tracer,
   merge_mesh,
@@ -41,7 +42,7 @@ type BrushOptions = {
 // The optional pick is the hit triangle and its barycentric weights. Keep
 // XYZ-only calls compatible with the original API and offline scripts.
 function brushProfile(args: BrushOptions & {mode?:number}) {
-  if (args.mode !== undefined && (!Number.isInteger(args.mode) || args.mode < 0 || args.mode > 4))
+  if (args.mode !== undefined && (!Number.isInteger(args.mode) || args.mode < 0 || args.mode > 6))
     throw Error('未知雕刻笔刷');
   if (args.falloff !== undefined && args.falloff !== 'smoothstep' && args.falloff !== 'gaussian')
     throw Error('未知笔刷衰减');
@@ -736,6 +737,12 @@ export type CoreRequest =
       };
     }
   | { id: number; method: 'warm_sculpt_index' }
+  | { id: number; method: 'save_crown_draft' }
+  | { id: number; method: 'restore_crown_draft'; args: {data: Uint8Array} }
+  | { id: number; method: 'refine_patch'; args: BrushOptions & {hit:number[]; radius:number} }
+  | { id: number; method: 'crown_mask'; args: BrushOptions & (
+      {op:'paint'|'erase'; hit:number[]; radius:number; strength:number} |
+      {op:'get'|'invert'|'clear'|'soften'|'undo'} | {op:'set';weights:Float32Array}) }
   | { id: number; method: 'crown_sculpt_begin' }
   | { id: number; method: 'crown_sculpt_end' }
   | { id: number; method: 'crown_undo' }
@@ -767,7 +774,7 @@ export type CoreResponse =
 self.onmessage = async (event: MessageEvent<CoreRequest>) => {
   const req = event.data;
   const firstFreeEdit = !crownEditor && !crownEdit9 &&
-    (req.method === 'crown_deform' || req.method === 'crown_screw_channel'
+    (req.method === 'crown_deform' || req.method === 'crown_screw_channel' || req.method === 'refine_patch'
       || req.method === 'edit_feature' || req.method === 'adapt_current');
   try {
     await ensureReady();
@@ -1447,6 +1454,61 @@ self.onmessage = async (event: MessageEvent<CoreRequest>) => {
         transfer = packed.transfer;
         break;
       }
+      case 'save_crown_draft': {
+        const temporary = !crownEditor && !crownEdit9 ? marginTracer?.fitted_editor() : null;
+        const editor = crownEditor ?? crownEdit9 ?? temporary;
+        if (!editor) throw Error('未找到可保存的牙冠');
+        try {
+          const bytes = editor.crown_draft();
+          result = bytes;
+          transfer = [bytes.buffer];
+        } finally { temporary?.free(); }
+        break;
+      }
+      case 'restore_crown_draft': {
+        const editor = restore_crown_draft(req.args.data);
+        const packed = packEditResult(editor.result(),0,true);
+        clearLiveProbe();
+        installImported(editor.to_mesh());
+        crownEditor = editor;
+        packed.out.outerOffset = editor.outer_offset;
+        result = packed.out;
+        transfer = packed.transfer;
+        break;
+      }
+      case 'refine_patch': {
+        const editor = ensureCrownEdit9();
+        const start = performance.now();
+        const {hit,radius} = req.args;
+        const res = editor.refine_patch(new Float64Array(hit),radius,brushProfile(req.args));
+        clearLiveProbe();
+        const packed = packEditResult(res,performance.now()-start,true);
+        packed.out.outerOffset = editor.outer_offset;
+        result = packed.out;
+        transfer = packed.transfer;
+        break;
+      }
+      case 'crown_mask': {
+        const editor = crownEditor ?? crownEdit9 ?? marginTracer;
+        if (!editor) throw Error('请先生成或导入牙冠');
+        const a = req.args;
+        let weights: Float32Array;
+        switch(a.op) {
+          case 'get': weights = editor.sculpt_mask(); break;
+          case 'set': editor.set_sculpt_mask(a.weights); weights = editor.sculpt_mask(); break;
+          case 'clear': weights = editor.clear_sculpt_mask(); break;
+          case 'invert': weights = editor.invert_sculpt_mask(); break;
+          case 'soften': weights = editor.soften_sculpt_mask(); break;
+          case 'undo': weights = editor.undo_sculpt_mask(); break;
+          case 'paint': case 'erase':
+            weights = editor.paint_sculpt_mask(a.op==='erase',a.hit[0],a.hit[1],a.hit[2],
+              a.radius,a.strength,brushProfile(a)); break;
+          default: throw Error('未知遮罩操作');
+        }
+        result = weights;
+        transfer = [weights.buffer];
+        break;
+      }
       case 'warm_sculpt_index': {
         (crownEditor ?? crownEdit9 ?? marginTracer)?.warm_sculpt_index();
         result = true;
@@ -1474,7 +1536,10 @@ self.onmessage = async (event: MessageEvent<CoreRequest>) => {
         // 撤销可能回退拓扑变化（螺丝通道），需要回传索引与原拓扑对齐
         const packed = packEditResult(res, elapsedMs, true);
         packed.out.outerOffset = ed.outer_offset;
-        if (ed === crownEdit9 && !packed.out.canUndo) dropCrownEdit9();
+        if (ed === crownEdit9 && !packed.out.canUndo) {
+          marginTracer?.adopt_sculpt_mask(ed);
+          dropCrownEdit9();
+        }
         result = packed.out;
         transfer = packed.transfer;
         break;
@@ -1487,7 +1552,10 @@ self.onmessage = async (event: MessageEvent<CoreRequest>) => {
         const elapsedMs = performance.now() - started;
         const packed = packEditResult(res, elapsedMs, true);
         packed.out.outerOffset = ed.outer_offset;
-        if (ed === crownEdit9) dropCrownEdit9();
+        if (ed === crownEdit9) {
+          marginTracer?.adopt_sculpt_mask(ed);
+          dropCrownEdit9();
+        }
         result = packed.out;
         transfer = packed.transfer;
         break;
@@ -1547,7 +1615,7 @@ self.onmessage = async (event: MessageEvent<CoreRequest>) => {
     if (['open_stl','open_mesh','append_mesh','select_tooth','extract_component','design_crown',
       'shape_crown','transform_crown','crown_editor_open','crown_transform','crown_deform',
       'crown_screw_channel','edit_feature','adapt_current','shell_brush','crown_sculpt',
-      'sculpt_crown','undo_sculpt','reset_sculpt','crown_undo','crown_reset'].includes(req.method)) crownRevision++;
+      'sculpt_crown','undo_sculpt','reset_sculpt','crown_undo','crown_reset','refine_patch','restore_crown_draft'].includes(req.method)) crownRevision++;
     if (firstFreeEdit && !(result as EditResult).canUndo) dropCrownEdit9();
     if (fittedTemplate) transfer.push(fittedTemplate.buffer);
     self.postMessage({ id: req.id, ok: true, result, transfer, fittedTemplate }, transfer);

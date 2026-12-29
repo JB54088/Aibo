@@ -1,0 +1,62 @@
+import { Vector3, type BufferAttribute, type BufferGeometry } from 'three';
+import { cachedSurface } from '../lib/marginSection.ts';
+import type { BrushFootprint } from './BrushFootprint.ts';
+
+// Worker snapshots are immutable. Compare scalar values before replacing the
+// array; Three merges all pending ranges before the next GPU render.
+const LOCAL_LIMIT = 16384;
+export function updateAttribute(attr: BufferAttribute, next: Float32Array, moved?: number[]) {
+  const prev = attr.array;
+  if (prev === next) return false;
+  if (prev.length !== next.length) throw Error('牙冠顶点数量改变，需要重新建立渲染网格');
+  let start = -1, end = -1, vertex = -1;
+  for (let i=0; i<next.length; i++) {
+    if (prev[i] === next[i]) continue;
+    if (start < 0) start = i;
+    // Merge nearby writes. Bound GPU calls even for scrambled STL indexing.
+    else if (i - end > 128 && attr.updateRanges.length < 48) {
+      attr.addUpdateRange(start, end - start + 1);
+      start = i;
+    }
+    end = i;
+    if (moved && moved.length <= LOCAL_LIMIT && i >= 3*(vertex+1)) {
+      vertex = Math.floor(i/3);
+      moved.push(vertex);
+    }
+  }
+  attr.array = next;
+  if (start < 0) return false;
+  attr.addUpdateRange(start, end - start + 1);
+  if (attr.updateRanges.length > 64) {
+    attr.clearUpdateRanges();
+    attr.addUpdateRange(0, next.length);
+  }
+  attr.needsUpdate = true;
+  return true;
+}
+
+export function updateCrownBuffers(geometry: BufferGeometry, xyz: Float32Array,
+    normals: Float32Array, inStroke: boolean, brush?: BrushFootprint) {
+  const position = geometry.getAttribute('position') as BufferAttribute;
+  const normal = geometry.getAttribute('normal') as BufferAttribute;
+  const previous = cachedSurface(geometry);
+  const moved: number[] = [];
+  updateAttribute(normal, normals);
+  if (!updateAttribute(position, xyz, moved)) return;
+  geometry.boundingBox = null;
+  const local = moved.length <= LOCAL_LIMIT;
+  if (previous && local && brush && geometry.attributes.brushDistance === brush.attribute) {
+    previous.refitCrown(geometry, moved, brush);
+  }
+  // During a pull retain a conservative culling sphere. The exact sphere is
+  // recomputed once after the stroke queue drains.
+  if (inStroke && local && geometry.boundingSphere) {
+    const p = new Vector3(), sphere = geometry.boundingSphere;
+    let squared = sphere.radius ** 2;
+    for (const i of moved) squared = Math.max(squared, sphere.center.distanceToSquared(p.fromArray(xyz, i*3)));
+    // Keep an outward rounding margin when a moved vertex lies on the sphere.
+    if (squared > sphere.radius ** 2) sphere.radius = Math.sqrt(squared) + 1e-8;
+  } else {
+    geometry.computeBoundingSphere();
+  }
+}

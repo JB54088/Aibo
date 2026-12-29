@@ -84,6 +84,7 @@ type Moves = Vec<(u32, DVec3, DVec3)>;
 impl Surface {
     pub(in crate::api) fn end_deformation(&mut self) {
         self.deformation = None;
+        self.pull = None;
     }
 
     pub(in crate::api) fn propose_edit(
@@ -93,12 +94,17 @@ impl Surface {
         active: bool,
     ) -> Result<Moves, String> {
         let Some(command) = stamp.profile.deform else {
+            if stamp.mode == 6 {
+                self.deformation = None;
+                return Ok(self.radial_pull(mesh, &stamp, active));
+            }
             self.end_deformation();
             return Ok(self.proposals(mesh, stamp));
         };
         if stamp.mode != 0 {
             return Err("保形变形仅适用于局部拖动".into());
         }
+        self.pull = None;
         if !active || self.deformation.is_none() {
             let session = Stroke::build(self, mesh, &stamp, command)?;
             self.deformation = Some(session);
@@ -158,24 +164,28 @@ impl Stroke {
             let k = v as usize;
             let d = surface.walk.distance[k];
             let angle = facing(&surface.normals, k, normal);
-            let mut weight = surface.mask[k] * smooth(2. * angle);
+            let mut anatomical = surface.base_mask[k] * smooth(2. * angle);
             if let Some((seed, protection)) = surface.landmarks[k] {
                 // A cusp explicitly grabbed by its tip moves as a unit.
                 // Keep neighbouring tips and fossae attached to their rest positions.
                 let away = smooth((surface.walk.distance[seed] - 0.15) / 0.5);
-                weight *= 1. - protection * away;
+                anatomical *= 1. - protection * away;
             }
-            if weight < 0.5 {
+            if anatomical < 0.5 {
                 guards.push((k, 0.));
             }
+            // A soft user mask scales the handle displacement. Treating
+            // it as an anatomical guard would remove every handle in a
+            // uniformly painted area, even at only 1% protection.
+            let weight = anatomical * (surface.mask[k] / surface.base_mask[k]);
             if weight <= 1e-5 {
                 continue;
             }
             let t = ((d - inner) / (stamp.radius - inner)).clamp(0., 1.);
             mobility[i] = weight * smooth((1. - t) / 0.24);
-            handles[i] = d <= inner && weight >= 0.99;
+            handles[i] = d <= inner && anatomical >= 0.99;
             influence[i] = weight * (1. - smooth(t));
-            if weight >= 0.99 && d < nearest {
+            if anatomical >= 0.99 && d < nearest {
                 nearest = d;
                 closest = Some(i);
             }
@@ -223,7 +233,8 @@ impl Stroke {
         }
         for i in 0..ids.len() {
             if handles[i] {
-                influence[i] = 1.;
+                let k = ids[i] as usize;
+                influence[i] = surface.mask[k] / surface.base_mask[k];
             }
         }
         let solver = Arap::new(rest.clone(), &faces, &mobility, &handles)?;

@@ -129,6 +129,18 @@
 .trim-content .brush-grid { display:grid; grid-template-columns:repeat(4,1fr); gap:6px; padding:4px 0 }
 .brush-grid button { display:flex; flex-direction:column; gap:3px; border-radius:6px; border:1px solid #d9e1ef; background:white; padding:6px 0; color:#556783; font-size:12px }
 .brush-grid button[aria-pressed=true] { color:#416ffd; border-color:#557fff }
+.crown-sculpt-grid button { align-items:center; min-width:0; white-space:nowrap; letter-spacing:-.3px }
+.crown-sculpt-grid button[aria-pressed=true],.line-action.refine-patch[aria-pressed=true] { background:#edf3ff; border-color:#557fff }
+.crown-sculpt-grid button:nth-last-child(-n+2)[aria-pressed=true] { background:#f4efff; border-color:#9269e5; color:#7541c7 }
+.mask-controls { display:grid; grid-template-columns:1.35fr repeat(4,1fr); gap:4px; padding:4px 0 }
+.mask-controls button { display:flex; align-items:center; justify-content:center; gap:4px; font-size:12px; color:#526583; background:#fff; border:1px solid #dce2ed; border-radius:5px; padding:5px 0; white-space:nowrap }
+.mask-controls button i { width:7px; height:7px; border-radius:50%; background:#bec7d8 }
+.mask-controls button[aria-pressed=true] i { background:#7541c7 }
+.mask-controls button:hover:enabled { color:#416ffd; border-color:#557fff }
+.mask-legend,.mask-legend span { display:flex; justify-content:space-between; align-items:center; gap:4px }
+.mask-legend { margin:2px 0; font-size:11px; color:#637494; font-variant-numeric:tabular-nums }
+.mask-legend i { width:40px; height:6px; border-radius:2px; background:linear-gradient(to right,#f7f1ff,#6634cf) }
+@media (max-width:999px) { .crown-sculpt-grid button,.mask-controls button { font-size:11px } }
 .brush-field { min-height:33px }
 .brush-field input[type=range] { flex:1; margin:0 4px; background:none; padding:0; width:55px; cursor:pointer }
 .brush-field output { font-size:11px; color:#5b708f; text-align:right; min-width:40px }
@@ -210,3 +222,20 @@
   .case-bar .placement-job progress {width:clamp(35px,12vw,80px)}
   .case-bar .placement-job span {color:inherit}
 }
+.saved-crowns {
+  display: flex;
+  align-items: center;
+  gap: 8px 14px;
+  flex-wrap: wrap;
+  padding: 10px 14px;
+  margin: 10px 0;
+  background: #f1f5ff;
+  border-radius: 8px;
+  font-size: 14px;
+  color: #23395f;
+}
+.saved-crowns select { border: 1px solid #d5def5; border-radius: 6px; padding: 6px; color: inherit; background: white; }
+.saved-crowns small { color: #516482; }
+.patch-tools { display:grid; grid-template-columns: repeat(2,1fr); gap:5px; }
+.patch-tools .line-action,.refine-patch { margin:3px 0; min-height:30px; border:1px solid #d9e1ef; border-radius:6px; background:white; font-size:12px; }
+.patch-tools .line-action[aria-pressed=true],.refine-patch[aria-pressed=true] { border-color:#557fff; color:#416ffd; background:#edf3ff; }

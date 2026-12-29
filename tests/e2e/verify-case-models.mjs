@@ -87,7 +87,7 @@ try {
   await page.getByTestId('brush-add').waitFor()
   const before = await page.evaluate(()=>window.__aierState().editCrown.checksum)
   const [rimX,rimY] = await page.evaluate(()=>window.__aierViewport.crownExtremeScreenPoint([0,0,-1]))
-  for (const kind of ['add','remove','smooth','flatten','drag']) {
+  for (const kind of ['add','remove','smooth','flatten','drag','feature','rbf']) {
     await page.getByTestId('brush-'+kind).click()
     await page.getByTestId('sculpt-hardness').focus()
     await page.keyboard.press('ArrowRight')
@@ -107,7 +107,48 @@ try {
     await page.getByTestId('sculpt-undo').click()
     await page.waitForFunction(sum=>window.__aierState().editCrown.checksum===sum,before)
   }
-  console.log('PASS imported crown, all four brushes, drag, hardness, smoothstep and undo')
+  console.log('PASS imported crown, six original/new shaping brushes, drag, hardness, smoothstep and undo')
+
+  // A mask must stay on the same material vertices when a tool changes.
+  // Its own undo must never move teeth or consume a crown undo step.
+  const maskCount = () => page.getByTestId('mask-count').evaluate(el =>
+    Number(el.innerText.split(' ')[0].replace(/\D/g,'')))
+  const waitMask = async visible => {
+    await page.waitForFunction(show => {
+      const state = window.__aierState()
+      return !state.sculptBusy && (state.sculptStatus || window.__aierViewport.sculptInfo().maskVisible === show)
+    },visible,{timeout:20000})
+    const state = await page.evaluate(()=>window.__aierState())
+    assert.equal(state.sculptStatus,null)
+    assert.equal(state.editCrown.checksum,before)
+    assert.equal(state.sculptSteps,0)
+  }
+  await page.getByTestId('brush-paint').click()
+  await page.mouse.move(rimX,rimY)
+  await page.mouse.down()
+  await page.mouse.move(rimX+10,rimY+3,{steps:5})
+  await page.mouse.up()
+  await waitMask(true)
+  const painted = await maskCount()
+  assert(painted>0)
+  await page.getByTestId('brush-feature').click()
+  await waitMask(true)
+  assert.equal(await maskCount(),painted)
+  await page.getByTestId('mask-toggle').click()
+  await waitMask(false)
+  assert.equal(await maskCount(),painted)
+  await page.getByTestId('mask-toggle').click()
+  await waitMask(true)
+  await page.getByTestId('mask-undo').click()
+  await waitMask(false)
+  await page.getByTestId('brush-erase').click()
+  await page.getByTestId('mask-invert').click()
+  await waitMask(true)
+  assert((await maskCount())>painted)
+  await page.getByTestId('mask-clear').click()
+  await waitMask(false)
+  assert.equal(await maskCount(),0)
+  console.log('PASS crown mask color, tool switching, hide/show, stroke undo, inversion and clear preserve the geometry')
 
   await button('变形').click()
   await page.getByTestId('arap-translate').waitFor()

@@ -49,3 +49,33 @@ test('placement replay folds only acknowledged groove updates into the fitted de
   assert.equal(requests[0].args.plan.width, '0.42')
   assert.deepEqual(requests[0].args.fittedTemplate, template)
 })
+
+test('placement transfers paint only when the replacement keeps vertex IDs, otherwise the old editor survives', async t => {
+  const original = globalThis.Worker
+  const workers = []
+  t.after(() => {
+    if (original) globalThis.Worker = original
+    else delete globalThis.Worker
+  })
+  const indices = new Uint32Array([0,1,2])
+  const weights = new Float32Array([0,.5,1])
+  globalThis.Worker = class {
+    constructor() { workers.push(this) }
+    postMessage({id,method,args}) {
+      if (method === 'crown_mask') this.paint = args.weights
+      const result = {crown:{positions:new Float32Array(9),indices}}
+      queueMicrotask(() => this.onmessage({data:{id,ok:true,result}}))
+    }
+    terminate() { this.closed=true }
+  }
+  const client = new CoreClient()
+  t.after(()=>client.dispose())
+  await client.call('design_crown',{tooth:16,plan:defaults})
+  const replace = indices => client.place({resetFirst:true},()=>{},{weights,indices})
+  await assert.rejects(replace(new Uint32Array([1,0,2])),/保留原冠/)
+  assert.equal(workers[1].closed,true)
+  assert(!workers[0].closed)
+  await replace(indices)
+  assert.equal(workers[0].closed,true)
+  assert.deepEqual(workers[2].paint,weights)
+})

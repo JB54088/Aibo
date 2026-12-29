@@ -93,7 +93,8 @@ export class CoreClient {
 
   // WASM calls are synchronous. Run placement in a disposable worker so Cancel
   // stops the CPU work immediately and leaves the original edit stack intact.
-  async place<T>(args:Record<string,unknown>, progress:(label:string,step:number,count:number)=>void):Promise<T> {
+  async place<T>(args:Record<string,unknown>, progress:(label:string,step:number,count:number)=>void,
+    protection?: {weights:Float32Array; indices:Uint32Array}):Promise<T> {
     if (this.candidate || this.disposed) throw new Error('暂时无法开始就位计算');
     const candidate = new CoreClient();
     this.candidate = candidate;
@@ -115,6 +116,16 @@ export class CoreClient {
         result = await candidate.call<T>('transform_crown',args);
       }
       if (!result || this.disposed || candidate.disposed || this.candidate !== candidate) throw new Error('计算已取消');
+      if (protection) {
+        const mesh = (result as {crown?:{indices:Uint32Array;positions:Float32Array}}).crown;
+        if (!mesh || mesh.positions.length!==3*protection.weights.length ||
+            mesh.indices.length!==protection.indices.length ||
+            mesh.indices.some((v,i)=>v!==protection.indices[i])) {
+          throw Error('就位会改变顶点对应关系。已保留原冠，请先保存草稿并清空保护区。');
+        }
+        await candidate.call('crown_mask',{op:'set',weights:protection.weights});
+        if (this.disposed || candidate.disposed || this.candidate !== candidate) throw new Error('计算已取消');
+      }
       this.shutdown();
       this.worker = candidate.worker;
       this.steps = candidate.steps;

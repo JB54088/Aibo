@@ -1,5 +1,7 @@
-import { Matrix4, Object3D, Vector3, type MeshStandardMaterial, type BufferGeometry } from 'three';
+import { BufferAttribute, DynamicDrawUsage, Matrix4, Object3D, Vector3, type MeshStandardMaterial, type BufferGeometry } from 'three';
+import type { MaskOperation } from '../lib/crownBrush';
 import { BrushFootprint } from './BrushFootprint.ts';
+import { updateAttribute, updateCrownBuffers } from './CrownBuffers.ts';
 
 type Face = {a:number;b:number;c:number};
 
@@ -22,9 +24,31 @@ export class BrushPreview extends Object3D {
     brushStrength: { value: 0.6 },
     brushHardness: { value: 0.5 },
     brushSmoothstep: { value: false },
+    showProtection: { value: false },
+    maskTool: { value: 0 },
   };
 
-  settings(deform: boolean, strength: number, hardness = 0.5, falloff: 'gaussian'|'smoothstep' = 'gaussian', arapCore = 0) {
+  get maskVisible() { return this.uniforms.showProtection.value; }
+
+  setMask(geometry: BufferGeometry, weights: Float32Array | null) {
+    this.uniforms.showProtection.value = false;
+    if (!weights || weights.length !== geometry.getAttribute('position').count) return;
+    const attribute = geometry.getAttribute('crownProtection');
+    if (!(attribute instanceof BufferAttribute) || attribute.count !== weights.length) {
+      geometry.setAttribute('crownProtection', new BufferAttribute(weights, 1).setUsage(DynamicDrawUsage));
+    } else updateAttribute(attribute, weights);
+    this.uniforms.showProtection.value = true;
+  }
+
+  updateCrown(geometry: BufferGeometry, xyz: Float32Array, normals: Float32Array, inStroke: boolean) {
+    const hit = this.lastHit;
+    const current = hit && hit.geometry === geometry && hit.index === geometry.index &&
+      hit.version === geometry.index?.version;
+    updateCrownBuffers(geometry, xyz, normals, inStroke, current ? this.footprint : undefined);
+  }
+
+  settings(deform: boolean, strength: number, hardness = 0.5, falloff: 'gaussian'|'smoothstep' = 'gaussian', arapCore = 0, painting?: MaskOperation) {
+    this.uniforms.maskTool.value = painting === 'paint' ? 1 : painting === 'erase' ? -1 : 0;
     this.uniforms.arapCore.value = arapCore;
     this.uniforms.deformBrush.value = deform;
     this.uniforms.brushStrength.value = strength;
@@ -54,6 +78,7 @@ export class BrushPreview extends Object3D {
   }
 
   bind(material: MeshStandardMaterial) {
+    this.uniforms.showProtection.value = false;
     this.footprint = undefined;
     this.lastHit = undefined;
     this.hasSurface = false;
@@ -68,17 +93,23 @@ export class BrushPreview extends Object3D {
         uniform vec3 brushAxis;
         varying vec3 brushPoint;
         attribute float brushDistance;
+        attribute float crownProtection;
+        varying float protectionWeight;
         varying float surfaceD;
         varying float brushFacing;
       ` +
         shader.vertexShader.replace('#include <project_vertex>', `
           #include <project_vertex>
           surfaceD = brushDistance;
+          protectionWeight = crownProtection;
           brushFacing = smoothstep(0.0, 0.5, dot(normal, brushAxis));
           brushPoint = (toBrush * modelMatrix * vec4(transformed, 1.0)).xyz;
         `);
       shader.fragmentShader = `
         uniform bool showBrush;
+        uniform bool showProtection;
+        uniform float maskTool;
+        varying float protectionWeight;
         varying float surfaceD;
         varying float brushFacing;
         uniform bool deformBrush;
@@ -89,19 +120,25 @@ export class BrushPreview extends Object3D {
         varying vec3 brushPoint;
       ` + shader.fragmentShader.replace('#include <colorspace_fragment>', `
         #include <colorspace_fragment>
+        if (showProtection && gl_FrontFacing) {
+          vec3 violet = vec3(0.39, 0.17, 0.80);
+          gl_FragColor.rgb = mix(gl_FragColor.rgb, violet, 0.80 * clamp(protectionWeight, 0.0, 1.0));
+        }
         if (showBrush && gl_FrontFacing) {
           // Same radial profile as Profile::weight in api/brush.rs.
           float d = surfaceD;
           float h = 2.0 * brushHardness - 1.0;
           float core = 0.7 * max(0.0, h);
-          float u = clamp((d - core) / (1.0 - core), 0.0, 1.0);
+          float t = maskTool == 0.0 ? d : max(0.0, (d - 0.18) / 0.82);
+          float u = clamp((t - core) / (1.0 - core), 0.0, 1.0);
           u *= 1.0 - min(0.0, h) * (1.0 - u);
           float radial = brushSmoothstep ? 1.0 - smoothstep(0.0, 1.0, u)
             : exp(-2.0 * u*u) * (1.0 - smoothstep(0.75, 1.0, u));
           float weight = brushStrength * brushFacing * radial;
           float px = clamp(fwidth(d), 0.0001, 0.15);
           float outline = 1.0 - smoothstep(0.35, 1.25, abs(d - 1.0) / px);
-          vec3 blue = vec3(0.09, 0.31, 0.99);
+          vec3 blue = maskTool > 0.0 ? vec3(0.36, 0.03, 0.70) :
+            maskTool < 0.0 ? vec3(0.00, 0.58, 0.47) : vec3(0.09, 0.31, 0.99);
           if (deformBrush && arapCore > 0.0) {
             float inside = 1.0 - smoothstep(arapCore - px, arapCore + px, d);
             vec3 tint = mix(blue, vec3(0.0, 0.84, 0.76), inside);

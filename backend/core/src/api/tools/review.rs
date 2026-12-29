@@ -187,7 +187,8 @@ impl CrownEditor {
             self.shell.is_some()
                 && self.outer_offset == c.outer_offset
                 && self.mesh.positions.len() == c.built.mesh.positions.len()
-                && self.mesh.triangles == c.built.mesh.triangles
+                && self.original_ids
+                && self.original_mesh.triangles == c.built.mesh.triangles
         })
     }
 
@@ -247,7 +248,7 @@ impl CrownEditor {
         self.constrain_shell(&mut moved);
         limit_deformation(&self.mesh, &mut moved);
         if !moved.iter().any(|&(i, _, _)| i as usize == seed) {
-            return Err(JsValue::from_str("标志点受到边缘或壁厚保护，请减小调整量"));
+            return Err(JsValue::from_str("标志点受到遮罩、边缘或壁厚保护，请检查保护区或减小调整量"));
         }
         check_no_fold(&self.mesh, &moved)?;
         Ok(self.apply_vertex_moves(&moved))
@@ -363,7 +364,7 @@ impl CrownEditor {
         };
         rx.adapt(&mut trial, &c.inner, &c.build_params, &settings, false)
             .map_err(|e| JsValue::from_str(&format!("接触适配未应用，保留原冠。{e}")))?;
-        let moved: Vec<_> = self
+        let mut moved: Vec<_> = self
             .mesh
             .positions
             .iter()
@@ -372,6 +373,10 @@ impl CrownEditor {
             .filter(|(_, (p, q))| p != q)
             .map(|(i, (&p, &q))| (i as u32, p, q))
             .collect();
+        if self.paint.has_protection() {
+            // Partial contact moves still require wall and fold checks.
+            self.constrain_shell(&mut moved);
+        }
         if moved.is_empty() {
             return Err(JsValue::from_str(
                 "当前接触无需调整或已达到壁厚限制，网格未变",

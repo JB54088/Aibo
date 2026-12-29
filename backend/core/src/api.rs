@@ -57,6 +57,8 @@ pub fn demo_jaw(tooth: u8, upper: bool) -> Result<Vec<u8>, JsValue> {
 }
 
 mod brush;
+mod draft;
+mod refine;
 mod tools;
 mod partition;
 use partition::WallPartition;
@@ -690,6 +692,8 @@ struct CrownBuildCache {
     /// 外冠顶点在 `built.mesh` 中的起始索引。
     outer_offset: usize,
     sculpt: Option<SculptData>,
+    // User paint has a longer lifetime than the acceleration structures.
+    paint: brush::Mask,
     /// 雕刻撤销栈：每项为该笔受影响顶点的 (全局顶点索引, 旧位置)。
     undo: Vec<Vec<(u32, DVec3)>>,
     /// 一次拖动（按下→抬起）视为一笔：期间的多段形变合并进同一条撤销记录。
@@ -1612,6 +1616,12 @@ impl MarginTracerHandle {
             .map(|&v| inner.mesh.positions[v as usize])
             .collect();
         let outer_offset = inner.mesh.positions.len();
+        let paint = match self.crown_cache.as_mut() {
+            Some(old) if old.fdi == fdi && old.outer_offset == outer_offset
+                && old.built.mesh.vertex_count() == built.mesh.vertex_count()
+                && old.built.mesh.triangles == built.mesh.triangles => std::mem::take(&mut old.paint),
+            _ => brush::Mask::default(),
+        };
         self.crown_cache = Some(CrownBuildCache {
             inner,
             inner_bvh,
@@ -1626,6 +1636,7 @@ impl MarginTracerHandle {
             built,
             outer_offset,
             sculpt: None,
+            paint,
             undo: Vec::new(),
             stroke_active: false,
             stroke_entry_open: false,
@@ -1657,6 +1668,7 @@ impl MarginTracerHandle {
         self.prescription
             .fit(&cache.inner, &build_params, &mut built);
         let cache = self.crown_cache.as_mut().unwrap();
+        cache.paint.check_rebuild(&cache.built.mesh, &built.mesh)?;
         cache.template_mesh = template_mesh;
         cache.template_cervical = template_cervical;
         cache.base_placement = base_placement;
@@ -1719,7 +1731,7 @@ impl MarginTracerHandle {
                 offset,
                 &cache.inner_margin,
                 &tools::anatomical_vertices(cache),
-            ),
+            ).with_paint(&cache.paint),
             vertex_thickness: thickness,
             base_positions,
             base_min_thickness,
@@ -2182,6 +2194,7 @@ impl MarginTracerHandle {
         // 形态生效后再写入缓存（失败时不改变已确认状态）。
         {
             let cache = self.crown_cache.as_mut().unwrap();
+            cache.paint.check_rebuild(&cache.built.mesh, &built.mesh)?;
             cache.template_mesh = template.mesh;
             cache.landmarks = template.landmarks;
             cache.template_cervical = template.cervical;
@@ -2291,7 +2304,7 @@ impl MarginTracerHandle {
         options: &[f64],
     ) -> Result<(), JsValue> {
         let profile = brush::Profile::parse(options).map_err(JsValue::from_str)?;
-        if mode > 4 {
+        if mode > 6 {
             return Err(JsValue::from_str("未知雕刻笔刷"));
         }
         if [hit_x, hit_y, hit_z, dx, dy, dz, radius, strength]
@@ -2308,7 +2321,7 @@ impl MarginTracerHandle {
         }
         let hit = DVec3::new(hit_x, hit_y, hit_z);
         let delta = DVec3::new(dx, dy, dz);
-        if mode == 0 && delta.length() > 4.0 {
+        if matches!(mode, 0 | 6) && delta.length() > 4.0 {
             return Err(JsValue::from_str("单步雕刻位移过大（不超过 4 mm）"));
         }
         if self.crown_cache.is_none() {
@@ -2459,6 +2472,7 @@ impl MarginTracerHandle {
     /// 任务 6：开始一笔雕刻（一次拖动）——期间的多段形变合并为一条撤销记录。
     pub fn begin_sculpt_stroke(&mut self) {
         if let Some(cache) = self.crown_cache.as_mut() {
+            cache.paint.finish();
             if let Some(data) = cache.sculpt.as_mut() {
                 data.surface.end_deformation();
             }
@@ -2470,6 +2484,7 @@ impl MarginTracerHandle {
     /// 任务 6：结束当前这一笔雕刻。
     pub fn end_sculpt_stroke(&mut self) {
         if let Some(cache) = self.crown_cache.as_mut() {
+            cache.paint.finish();
             if let Some(data) = cache.sculpt.as_mut() {
                 data.surface.end_deformation();
             }
@@ -2668,6 +2683,7 @@ fn build_vertex_adjacency(mesh: &TriMesh) -> Vec<Vec<u32>> {
 }
 
 /// Reference geometry for a generated crown. Standalone imports have no known lining.
+#[derive(Clone)]
 struct ShellGuard {
     inner: TriMesh,
     bvh: Bvh,
@@ -2678,6 +2694,10 @@ struct ShellGuard {
 
 #[wasm_bindgen]
 pub struct CrownEditor {
+    original_guard: Option<Box<ShellGuard>>,
+    original_offset: usize,
+    // A diagonal flip keeps all template, wall and paint vertex IDs intact.
+    original_ids: bool,
     partition: Option<WallPartition>,
     shell: Option<ShellGuard>,
     outer_offset: usize,
@@ -2688,6 +2708,7 @@ pub struct CrownEditor {
     undo: Vec<tools::CrownUndo>,
     adjacency: Option<Vec<Vec<u32>>>,
     brush_surface: Option<brush::Surface>,
+    paint: brush::Mask,
     imported_guard: Option<ShellGuard>,
     anchors: Vec<usize>,
     original_anchors: Vec<usize>,
@@ -2705,6 +2726,9 @@ pub fn make_crown_editor(mesh: &ImportedMesh) -> Result<CrownEditor, JsValue> {
     let original_mesh = Arc::clone(&mesh.mesh);
     let closed = mesh.mesh.is_closed();
     Ok(CrownEditor {
+        original_guard: None,
+        original_offset: mesh.partition.map_or(0, |p| p.offset),
+        original_ids: true,
         partition:mesh.partition,
         shell: None,
         outer_offset: mesh.partition.map_or(0, |p|p.offset),
@@ -2713,6 +2737,7 @@ pub fn make_crown_editor(mesh: &ImportedMesh) -> Result<CrownEditor, JsValue> {
         undo: Vec::new(),
         adjacency: None,
         brush_surface: None,
+        paint: brush::Mask::default(),
         imported_guard: None,
         anchors: Vec::new(),
         original_anchors: Vec::new(),
@@ -2777,6 +2802,7 @@ impl CrownEditor {
 
     /// 开始一笔编辑（按下）——同一笔内的多次笔刷调用合并为一条撤销记录。
     pub fn begin_stroke(&mut self) {
+        self.paint.finish();
         if let Some(surface) = self.brush_surface.as_mut() {
             surface.end_deformation();
         }
@@ -2786,6 +2812,7 @@ impl CrownEditor {
 
     /// 结束当前这一笔（抬起）。
     pub fn end_stroke(&mut self) {
+        self.paint.finish();
         if let Some(surface) = self.brush_surface.as_mut() {
             surface.end_deformation();
         }
@@ -2870,7 +2897,7 @@ impl CrownEditor {
         let profile = brush::Profile::parse(options).map_err(JsValue::from_str)?;
         let hit = DVec3::new(x, y, z);
         let delta = DVec3::new(dx, dy, dz);
-        if mode > 4
+        if mode > 6
             || !hit.is_finite()
             || !delta.is_finite()
             || delta.length() > 4.
@@ -2989,7 +3016,17 @@ impl CrownEditor {
         }
         self.brush_surface = None;
         self.imported_guard = None;
-        self.push_undo(old);
+        if let Some(g) = self.shell.as_mut() {
+            let previous = Box::new(g.clone());
+            for p in g.inner.positions.iter_mut().chain(&mut g.margin) {
+                *p = pivot + translation + rotation * ((*p - pivot) * scale);
+            }
+            g.bvh = Bvh::build(&g.inner);
+            g.axis = rotation * g.axis;
+            self.record_undo(tools::CrownUndo::Pose(old, previous));
+        } else {
+            self.push_undo(old);
+        }
         self.stroke_active = false;
         self.stroke_entry_open = false;
         Ok(self.result())
@@ -3005,12 +3042,22 @@ impl CrownEditor {
         self.brush_surface = None;
         self.imported_guard = None;
         match entry {
+            tools::CrownUndo::Pose(list, guard) => {
+                self.shell = Some(*guard);
+                for (i,p) in list { self.mesh.positions[i as usize] = p; }
+            }
             tools::CrownUndo::Verts(list) => {
                 for (i, old) in list {
                     self.mesh.positions[i as usize] = old;
                 }
             }
-            tools::CrownUndo::Mesh(snapshot, offset, anchors) => {
+            tools::CrownUndo::Edges(faces) => {
+                for (i, face) in faces { self.mesh.triangles[i] = face; }
+                self.adjacency = None;
+            }
+            tools::CrownUndo::Mesh(snapshot, offset, anchors, paint, ids) => {
+                self.original_ids = ids;
+                self.paint = *paint;
                 self.anchors = anchors;
                 self.outer_offset = offset;
                 self.mesh = snapshot;
@@ -3023,11 +3070,24 @@ impl CrownEditor {
 
     /// 重置为导入时的原始网格（清空全部编辑与撤销历史，恢复原始拓扑）。
     pub fn reset(&mut self) -> EditMeshResult {
+        if !self.original_ids {
+            // A screw cut compacts vertex IDs. Restore the mask on the
+            // original indexing when that topology snapshot is available.
+            self.paint = self.undo.iter_mut().find_map(|step| match step {
+                tools::CrownUndo::Mesh(_, _, _, paint, true) =>
+                        Some(std::mem::take(paint.as_mut())),
+                _ => None,
+            }).unwrap_or_default();
+        }
+        self.original_ids = true;
         self.mesh = (*self.original_mesh).clone();
         self.anchors.clone_from(&self.original_anchors);
         self.brush_surface = None;
         self.imported_guard = None;
-        self.outer_offset = self.shell.as_ref().map_or_else(||self.partition.map_or(0,|p|p.offset), |g| g.inner.positions.len());
+        if let Some(orig) = self.original_guard.as_ref() {
+            self.shell = Some((**orig).clone());
+        }
+        self.outer_offset = self.original_offset;
         self.closed = self.mesh.is_closed();
         self.adjacency = None;
         self.undo.clear();
@@ -3040,8 +3100,8 @@ impl CrownEditor {
     pub fn export_mesh(&self, format: &str) -> Result<Vec<u8>, JsValue> {
         crown_quality::check_surface(&self.mesh)?;
         let mut bytes=encode_mesh(&self.mesh, format)?;
-        if self.mesh.triangles==self.original_mesh.triangles {
-            if let Some(g)=&self.shell {
+        if self.original_ids {
+            if let Some(g)=&self.shell && g.inner.vertex_count()==self.outer_offset {
                 WallPartition::from_inner(&g.inner,g.params).write(&mut bytes,format);
             } else if let Some(p)=self.partition {
                 p.write(&mut bytes,format);

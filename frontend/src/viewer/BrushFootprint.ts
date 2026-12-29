@@ -37,6 +37,10 @@ export class BrushFootprint {
     geometry.setAttribute('brushDistance', this.attribute);
   }
 
+  incidentCorners(vertex: number, visit: (corner: number) => void) {
+    for (let k=this.first[vertex]; k>=0; k=this.next[k]) visit(k);
+  }
+
   update(geometry: BufferGeometry, point: Vector3, face: {a:number;b:number;c:number},
     radius: number, outerOffset: number) {
     const {distance, attribute, active, first, next, minNeighbor, axis, heap, slot} = this;

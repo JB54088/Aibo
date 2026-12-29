@@ -194,23 +194,31 @@ export function Stepper({label,value,min,max,step = 0.01,change,test}: {
   </div>;
 }
 
-export function BrushControls({radius, strength, setRadius, setStrength, model = false}: {
+export function BrushControls({radius, strength, setRadius, setStrength, model = false, radiusOnly, disabled}: {
   radius:number; strength:number; setRadius:(n:number)=>void; setStrength:(n:number)=>void; model?:boolean;
+  radiusOnly?:boolean; disabled?:boolean;
 }) {
   const prefix = model ? 'recon-' : 'sculpt-';
   return <>
     <label className="brush-field">半径<input type="range" min="0.3" max={model ? 8 : 6} step="0.1"
-      aria-label="笔刷半径" data-testid={prefix+'radius'} value={radius} onChange={e=>setRadius(+e.target.value)}/>
+      aria-label="笔刷半径" data-testid={prefix+'radius'} disabled={disabled} value={radius} onChange={e=>setRadius(+e.target.value)}/>
       <output>{radius.toFixed(1)} mm</output></label>
-    <label className="brush-field">强度<input type="range" min="0.05" max="1" step="0.05"
-      aria-label="笔刷强度" data-testid={prefix+'strength'} value={strength} onChange={e=>setStrength(+e.target.value)}/>
-      <output>{Math.round(strength*100)}%</output></label>
+    {!radiusOnly && <label className="brush-field">强度<input type="range" min="0.05" max="1" step="0.05"
+      aria-label="笔刷强度" data-testid={prefix+'strength'} disabled={disabled} value={strength} onChange={e=>setStrength(+e.target.value)}/>
+      <output>{Math.round(strength*100)}%</output></label>}
   </>;
 }
 
 export function BrushIcon({index}: {index:number}) {
   return <svg width="26" height="17" viewBox="0 0 32 19" fill="none" stroke="currentColor" strokeWidth="1.7" aria-hidden="true">
-    <path d={['M3 16Q16 1 29 16M11 9C10 -1 22 -1 21 9','M3 13Q16 -1 29 13M11 7C10 17 22 17 21 7','M3 16Q16 -5 29 16M9 10Q16 8 23 10','M3 16L12 6H20L29 16'][index]}/>
+    <path d={[
+      'M3 16Q16 1 29 16M11 9C10 -1 22 -1 21 9','M3 13Q16 -1 29 13M11 7C10 17 22 17 21 7',
+      'M3 16Q16 -5 29 16M9 10Q16 8 23 10','M3 16L12 6H20L29 16',
+      'M2 16Q8 1 12 7T20 7T30 16M9 3Q12 1 16 6Q20 1 23 3',
+      'M2 16C10 16 11 10 16 10S22 16 30 16M16 11V2M12 6L16 2L20 6',
+      'M10 10L20 2Q22 1 23 4L15 14ZM10 10Q6 10 5 17Q15 18 15 14M17 17H28',
+      'M12 16L6 10L15 1L24 10L18 16ZM10 6L20 16M18 16H28',
+    ][index]}/>
   </svg>;
 }
 
