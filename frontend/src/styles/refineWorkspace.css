@@ -1,0 +1,188 @@
+/* Only the scan refinement workspace. Keep crown editing and file setup independent. */
+.edit-focus .refine-dock, .edit-focus .refine-bar {
+  --accent: #547fee;
+  --refine-ink: #22293c;
+  --refine-muted: #646e83;
+}
+.edit-focus .refine-dock .float-card {
+  border-color: #dce0e8;
+  border-radius: 14px;
+  box-shadow: 0 4px 12px #1929490b;
+}
+.refine-dock .trim-heading {
+  font-size: 16px;
+  color: var(--refine-ink);
+  padding: 0 2px 7px 7px;
+  min-height: 41px;
+}
+.refine-dock .trim-heading strong {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+}
+.refine-dock .trim-heading .refine-settings,
+.refine-dock .trim-heading .refine-collapse {
+  width: 24px;
+  height: 28px;
+  color: var(--refine-muted);
+}
+.refine-dock .trim-heading .refine-settings[aria-expanded=true] {
+  background: #eaf0ff;
+  color: var(--accent);
+}
+.refine-dock .trim-heading .refine-settings svg { transform: none }
+.refine-dock .trim-heading .refine-brush {
+  width: auto;
+  color: var(--accent);
+  font-size: 12px;
+  font-weight: 500;
+  padding-inline: 5px;
+}
+.refine-dock .trim-heading .margin-actions svg { stroke-width: 2.4 }
+.refine-dock .trim-heading button:disabled { opacity: .3 }
+.refine-dock .trim-heading .refine-collapse svg { stroke-width: 3 }
+.refine-dock .trim-item .trim-row {
+  height: 45px;
+  color: var(--refine-muted);
+  font-size: 14px;
+  gap: 10px;
+  padding-inline: 14px;
+}
+.refine-dock .trim-row > svg:first-child { color: #6c7384 }
+.refine-dock .trim-item.expanded > .trim-row,
+.refine-dock .trim-item.expanded > .trim-row svg {
+  color: var(--accent);
+  font-weight: 500;
+}
+.refine-dock .trim-row svg:last-child { stroke-width: 2.5; width: 16px; height: 16px }
+.refine-dock .trim-item.expanded { background: #f5f8fd }
+.refine-dock .trim-content { padding: 3px 12px 7px; color: var(--refine-ink) }
+.refine-dock .margin-modes {
+  grid-template-columns: repeat(2,minmax(0,88px));
+  gap: 10px;
+  font-size: 13px;
+}
+.refine-dock .margin-modes button,
+.refine-dock .trim-content .brush-grid button {
+  height: 50px;
+  gap: 3px;
+  border-color: #dce1ea;
+  background: white;
+  color: var(--refine-ink);
+  font-size: 13px;
+}
+.refine-dock .margin-modes button[aria-pressed=true],
+.refine-dock .trim-content .brush-grid button[aria-pressed=true] {
+  border-color: #6686ce;
+  color: #4b76de;
+  box-shadow: 0 1px 3px #3e6be81a;
+}
+.refine-dock .margin-modes button svg { stroke-width: 2.5 }
+.refine-dock .margin-modes button:first-child svg { fill: currentColor }
+.refine-dock .margin-options, .refine-dock .margin-options label {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  white-space: nowrap;
+}
+.refine-dock .margin-options { justify-content: space-between; padding-top: 10px }
+.refine-dock .margin-options label { cursor: pointer }
+.refine-dock .margin-options input { width: 15px; height: 15px; margin: 0 }
+.refine-dock .margin-options button { width: auto; padding-inline: 8px; margin: 0 }
+.refine-dock .margin-options button[aria-pressed=true] { background: #eaf0ff }
+.refine-dock .trim-content .line-action { min-height: 32px; font-size: 13px }
+.refine-dock .trim-content .brush-grid { gap: 9px }
+.refine-dock .trim-content .brush-field { min-height: 41px }
+.refine-dock .rim-views label { margin: 4px }
+.refine-dock .rim-views summary { padding: 1px 2px }
+.refine-dock .inspect-body .scale-bar { height: 17px; margin-top: 12px }
+
+/* A successful check is transient. Failures and manual review actions stay in the panel. */
+.refine-dock .margin-confirmation {
+  position: fixed;
+  top: 26px;
+  left: 50%;
+  transform: translateX(-50%);
+  display: flex;
+  gap: 8px;
+  align-items: center;
+  z-index: 2;
+  pointer-events: none;
+  white-space: nowrap;
+  border-left: 4px solid #28ba84;
+  padding: 10px 16px;
+  background: white;
+  border-radius: 5px;
+  box-shadow: var(--shadow);
+  animation: refine-dismiss 2s both;
+}
+.refine-dock .margin-confirmation svg {
+  padding: 2px;
+  color: white;
+  background: #28ba84;
+  border-radius: 50%;
+  stroke-width: 3;
+}
+@keyframes refine-dismiss {
+  0%, 88% { opacity: 1 }
+  100% { opacity: 0; visibility: hidden }
+}
+@media (prefers-reduced-motion:reduce) {
+  .refine-dock .margin-confirmation { animation-timing-function: step-end }
+}
+.app.edit-focus .refine-bar {
+  height: clamp(64px,9.24vh,85px);
+  padding: 0 clamp(12px,1.6vw,30px);
+}
+.app.edit-focus .refine-bar button:is(.exit-trim,.primary-action) {
+  height: clamp(40px,5.44vh,50px);
+  min-width: 175px;
+  font-size: 16px;
+  white-space: nowrap;
+  border-radius: 6px;
+}
+.app.edit-focus .refine-bar .exit-trim {
+  border: 2px solid #e0e4ec;
+  color: #3c465e;
+  font-weight: 500;
+  gap: 10px;
+}
+.app.edit-focus .refine-bar .exit-trim svg {
+  width: 20px;
+  height: 20px;
+  color: #778097;
+  stroke-width: 2.8;
+}
+.app.edit-focus .refine-bar .primary-action {
+  background: #5c82f0;
+  color: white;
+  box-shadow: none;
+}
+.app.edit-focus .refine-bar .primary-action:hover:enabled { background: #466ee1 }
+
+@media (min-height:801px) and (min-width:1000px) {
+  .app.edit-focus .studio .refine-dock { width: calc(min(var(--right), 325px) + 10px) }
+  .app.edit-focus .refine-dock .edit-card { padding-bottom: 14px }
+  .refine-dock .trim-row > svg:first-child { width: 28px; height: 28px }
+  .app.edit-focus .refine-bar button.exit-trim { min-width: 192px }
+}
+@media (max-height:800px), (max-width:999px) {
+  .app .refine-dock .trim-item .trim-row { height: 35px; font-size: 13px; padding-inline: 8px }
+  .refine-dock .trim-row > svg:first-child { width: 22px; height: 22px }
+  .refine-dock .trim-heading { min-height: 33px; font-size: 14px }
+  .refine-dock .trim-content .brush-grid { gap: 5px }
+  .refine-dock .trim-content .brush-field { min-height: 31px }
+  .refine-dock .margin-modes button, .refine-dock .trim-content .brush-grid button { height: 44px }
+  .app.edit-focus .refine-bar button:is(.exit-trim,.primary-action) { min-width: 132px; font-size: 14px }
+}
+@media (max-width:760px) {
+  .refine-dock .margin-confirmation { top: auto; bottom: 74px; padding: 6px 10px }
+  .app.edit-focus .refine-bar { flex-wrap: nowrap; gap: 4px; padding-inline: 8px; height: 60px }
+  .app.edit-focus .refine-bar button:is(.exit-trim,.primary-action) {
+    min-width: 0;
+    padding-inline: 10px;
+    font-size: 13px;
+    height: 38px;
+    gap: 5px;
+  }
+}

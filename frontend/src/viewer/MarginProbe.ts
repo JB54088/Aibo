@@ -18,9 +18,6 @@ export class MarginProbe {
   private readonly raycaster = new THREE.Raycaster();
   private readonly trace = new THREE.Line(new THREE.BufferGeometry(),
     new THREE.LineBasicMaterial({ color: 0xef1015, transparent: true, depthTest: false, depthWrite: false }));
-  private readonly arcGrip = new THREE.Mesh(new THREE.SphereGeometry(1,20,14),
-    new THREE.MeshPhongMaterial({ color: 0xff3037, specular: 0x8888aa, shininess: 36,
-      transparent: true, depthWrite: false }));
   private readonly lens = document.createElement('div');
   private readonly chart = document.createElement('canvas');
   private readonly ctx: CanvasRenderingContext2D;
@@ -40,9 +37,7 @@ export class MarginProbe {
     this.trace.visible = false;
     this.trace.frustumCulled = false;
     this.trace.renderOrder = 26;
-    this.arcGrip.visible = false;
-    this.arcGrip.renderOrder = 29;
-    content.add(this.trace, this.arcGrip);
+    content.add(this.trace);
     this.chart.width = this.chart.height = 480;
     this.ctx = this.chart.getContext('2d')!;
     this.ctx.scale(2, 2);
@@ -79,37 +74,60 @@ export class MarginProbe {
     }, distance);
   }
 
-  /** Use the projected centre for grabbing, but reject handles behind the visible tooth. */
+  /** Pick handles in point mode, or the closest position on each projected
+   * edge in line mode. A magnified edge can span much more than the grab radius.
+   * Test occlusion at that position, including on the last-to-first edge. */
   pick(cursor: THREE.Vector2, touch = false) {
     if (!this.enabled) return null;
     const st = this.state, points = st.marginPoints!;
     const line = st.marginTool === 'line';
     const candidates = [];
-    const projected = new THREE.Vector3();
     const width = this.canvas.clientWidth, height = this.canvas.clientHeight;
+    if (!width || !height) return null;
     const scale = height / (2 * Math.tan(THREE.MathUtils.degToRad(this.camera.fov / 2)));
     const count = line ? points.length / 3 : st.marginHandles.length;
-    for (let i = 0; i < count; i++) {
-      const sample = line ? i : st.marginHandles[i];
-      projected.fromArray(points, sample * 3).add(this.content.position);
-      const depth = projected.applyMatrix4(this.camera.matrixWorldInverse).z * -1;
-      if (depth <= this.camera.near) continue;
+    const projected = new THREE.Vector3();
+    const project = (sample: number) => {
+      projected.fromArray(points, sample * 3).add(this.content.position).applyMatrix4(this.camera.matrixWorldInverse);
+      const depth = -projected.z;
       projected.applyMatrix4(this.camera.projectionMatrix);
-      if (Math.abs(projected.z) > 1) continue;
-      const dx = projected.x - cursor.x, dy = projected.y - cursor.y;
-      const distance = Math.hypot(dx * width, dy * height) / 2;
-      const radius = (line ? st.handles[0] : st.handles[i])?.userData.radius ?? 0;
-      const visibleRadius = radius * scale / depth * (line ? 0.29 : 1);
+      return { x:(projected.x-cursor.x)*width/2, y:(projected.y-cursor.y)*height/2,
+        depth, valid:depth>this.camera.near && Math.abs(projected.z)<=1 };
+    };
+    const previous = new THREE.Vector3();
+    let prior = line && count ? project(count-1) : undefined;
+    for (let i = 0; i < count; i++) {
+      const index = line ? i : st.marginHandles[i];
+      const a = prior, b = project(index);
+      if (line) prior = b;
+      if (!b.valid) continue;
+      let {x,y} = b, t = 1;
+      if (a?.valid) {
+        const dx = b.x-a.x, dy = b.y-a.y;
+        const length2 = dx*dx+dy*dy;
+        if (length2>0) {
+          const fraction = THREE.MathUtils.clamp(-(a.x*dx+a.y*dy)/length2,0,1);
+          x = a.x+fraction*dx;
+          y = a.y+fraction*dy;
+          // Screen-space interpolation is not affine for a perspective camera.
+          t = fraction*a.depth / ((1-fraction)*b.depth+fraction*a.depth);
+        }
+      }
+      const distance = Math.hypot(x,y);
+      const visibleRadius = line ? 0 : (st.handles[i]?.userData.radius ?? 0) * scale / b.depth;
       if (distance > Math.max(touch ? 19 : line ? 10 : 12, visibleRadius + 3)) continue;
-      candidates.push({sample, distance, offset: new THREE.Vector2(dx, dy)});
+      const point = new THREE.Vector3().fromArray(points,index*3);
+      const before = (i+count-1)%count;
+      if (t<1) point.lerp(previous.fromArray(points,before*3),1-t);
+      const sample = t<0.5 ? before : index;
+      candidates.push({sample, point, distance, offset: new THREE.Vector2(2*x/width,2*y/height)});
     }
     candidates.sort((a,b) => a.distance - b.distance);
     for (const candidate of candidates) {
-      const point = new THREE.Vector3().fromArray(points, candidate.sample * 3);
       const ray = this.modelRay(cursor.clone().add(candidate.offset));
-      const front = ray.origin.distanceTo(point) - 0.075;
+      const front = ray.origin.distanceTo(candidate.point) - 0.075;
       if (this.surface(st.focusObj!).hit(ray, undefined, front) || this.blocked(ray, front)) continue;
-      return { ...candidate, point };
+      return candidate;
     }
     return null;
   }
@@ -129,7 +147,8 @@ export class MarginProbe {
     });
   }
 
-  inspect(cursor: THREE.Vector2, drag?: { sample: number; start: THREE.Vector3; loop?: Float32Array }, touch = false) {
+  inspect(cursor: THREE.Vector2, drag?: { sample: number; start: THREE.Vector3; loop?: Float32Array },
+          touch = false, display = true) {
     if (!this.enabled) return this.hide();
     const st = this.state;
     const pick = drag ? null : this.pick(cursor, touch);
@@ -138,24 +157,23 @@ export class MarginProbe {
     const surface = this.surface(st.focusObj!);
     const hit = surface.hit(ray);
     if (!hit || this.blocked(ray, hit.distanceTo(ray.origin) - 0.02) ||
-        (drag && hit.distanceTo(drag.start) > 6)) return this.hide();
+        (drag && st.marginTool === 'point' && hit.distanceTo(drag.start) > 6)) return this.hide();
+    if (!display && !st.marginSnap) return hit;
     const axis = new THREE.Vector3().fromArray(st.marginAxis!).normalize();
-    // Do not rotate the section with the changing tangent of the in-progress edit.
-    const { outward, normal } = sectionFrame(drag?.loop ?? st.marginPoints!, drag?.start ?? hit, axis);
-    const profile = surface.section(hit, normal, 1.6);
+    // A point drag holds its start plane. For a redraw take the tangent
+    // where the pencil is now, on the original loop, never on the preview.
+    const sectionAt = drag && st.marginTool === 'point' ? drag.start : hit;
+    const { outward, normal } = sectionFrame(drag?.loop ?? st.marginPoints!, sectionAt, axis);
     const worldHeight = 2 * ray.origin.distanceTo(hit) * Math.tan(THREE.MathUtils.degToRad(this.camera.fov / 2));
     const mmPerPixel = worldHeight / this.canvas.clientHeight;
-    const position = drag && st.marginSnap
-      ? snapShoulder(profile, hit, Math.min(0.15, mmPerPixel * 7)) : hit;
+    const tolerance = Math.min(0.15, mmPerPixel * 7);
+    const profile = surface.section(hit, normal, display ? 1.6 : tolerance + 0.11);
+    const position = drag && st.marginSnap ? snapShoulder(profile, hit, tolerance) : hit;
+    if (!display) return position;
     const active = drag?.sample ?? pick?.sample ?? -1;
     if (active !== this.active) this.highlight(active);
-    // Line mode can grab a part of the curve that has no permanent blue sphere.
-    this.arcGrip.visible = active >= 0 && !st.marginHandles.includes(active);
-    if (this.arcGrip.visible) {
-      this.arcGrip.position.copy(position);
-      this.arcGrip.scale.setScalar((st.handles[0]?.userData.radius ?? 0.1) * 1.35);
-    }
-    this.canvas.style.cursor = drag ? 'grabbing' : pick ? 'grab' : 'crosshair';
+    this.canvas.style.cursor = st.marginTool === 'line' && (drag || pick)
+      ? 'crosshair' : drag ? 'grabbing' : pick ? 'grab' : 'default';
     this.trace.visible = profile.length >= 2;
     this.lens.hidden = !this.trace.visible;
     if (!this.trace.visible) return position;
@@ -265,7 +283,6 @@ export class MarginProbe {
 
   hide() {
     this.profileSide = 1;
-    this.arcGrip.visible = false;
     if (this.active !== -1) this.highlight(-1);
     this.trace.visible = false;
     this.lens.hidden = true;
@@ -276,9 +293,7 @@ export class MarginProbe {
   dispose() {
     this.hide();
     this.lens.remove();
-    this.content.remove(this.trace, this.arcGrip);
-    this.arcGrip.geometry.dispose();
-    this.arcGrip.material.dispose();
+    this.content.remove(this.trace);
     this.trace.geometry.dispose();
     this.trace.material.dispose();
   }

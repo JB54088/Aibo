@@ -229,6 +229,7 @@ function pickedPoint(crown,[face,...weights]) {
     marginPoints:Float32Array.of(2,0,1, 0,2,1, -2,0,1, 0,-2,1),marginHandles:[0,1,2,3],
     onMoveHandle:i=>edits.push(i),onMarginEnd:cancelled=>edits.push(cancelled),
   });
+  assert(api.visibility().handlesVisible,'point mode must keep control handles');
   profiles=0;
   send('pointermove');
   send('pointerdown',500,300,{button:2,buttons:2});
@@ -254,6 +255,58 @@ function pickedPoint(crown,[face,...weights]) {
   window.dispatchEvent(new Event('blur'));
   frame();
   assert.deepEqual(edits,[0,0,false,true],'focus loss should cancel the pending handle edit');
+  unmount();
+}
+{
+  const edits=[], ends=[];
+  const {send,api,unmount}=mount({
+    focus:box(6),marginView:true,marginEditMode:true,marginAxis:[0,0,1],marginTool:'line',
+    marginPoints:Float32Array.of(2,2,1, -2,2,1, -2,-2,1, 2,-2,1),marginHandles:[0,1,2,3],
+    onMoveHandle:(sample,pos,batch)=>edits.push({sample,pos,batch}),
+    onMarginEnd:(cancel,reason)=>ends.push({cancel,reason}),
+  });
+  assert(api.visibility().marginVisible && !api.visibility().handlesVisible);
+  const screen=(x,y)=>api.modelScreenPoint([x,y,1]);
+  const event=(x,y)=>{
+    const [clientX,clientY]=screen(x,y);
+    return {clientX,clientY};
+  };
+  // Grab between the last and first samples. Both are far from the pointer.
+  send('pointerdown',...screen(2,0),{buttons:1});
+  send('pointermove',...screen(2.16,.48),{buttons:1,
+    getCoalescedEvents:()=>[event(2,.24),event(2.16,.24)]});
+  send('pointerup',...screen(2.16,.56));
+  assert.deepEqual(ends.map(e=>e.cancel),[false]);
+  assert.equal(edits.length,1);
+  const {sample,pos,batch}=edits[0];
+  assert(sample===3 || sample===0);
+  assert.deepEqual(batch.at(-1),pos);
+  assert.equal(batch.length,9,'resample the two coalesced corners and the release in one batch');
+  for(const [i,q] of batch.entries()) {
+    const x=2+.08*Math.min(2,Math.max(0,i-2));
+    const y=.08*Math.min(3,i+1)+.08*Math.max(0,i-4);
+    assert(new THREE.Vector3(...q).distanceTo(new THREE.Vector3(x,y,1))<1e-7);
+  }
+  // A captured drag that leaves the tooth cannot commit just the last valid samples.
+  send('pointerdown',...screen(2,0),{buttons:1});
+  send('pointermove',...screen(2.2,.1),{buttons:1});
+  frame();
+  send('pointerup',...screen(3.2,.1));
+  assert.equal(ends.at(-1).cancel,true);
+  assert.match(ends.at(-1).reason,/牙面/);
+  for (const type of ['blur','lostpointercapture','pointercancel','keydown']) {
+    send('pointerdown',...screen(2,0),{buttons:1});
+    send('pointermove',...screen(2.2,.1),{buttons:1});
+    frame();
+    if (type==='keydown') window.dispatchEvent(Object.assign(new KeyboardEvent(type),{key:'Escape'}));
+    else send(type);
+    send('pointerup',...screen(2.5,.15));
+  }
+  assert.deepEqual(ends.map(e=>e.cancel),[false,true,true,true,true,true]);
+  send('pointerdown',...screen(0,0),{buttons:1});
+  send('pointermove',...screen(.5,.5),{buttons:1});
+  send('pointerup',...screen(.5,.5));
+  assert.equal(ends.length,6,'dragging away from the line should orbit');
   unmount();
 }
 {

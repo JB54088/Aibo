@@ -25,6 +25,7 @@
     "test:builder": "node tests/integration/verify-builder-variants.mjs && node tests/integration/verify-builder.mjs",
     "test:manufacturing": "node tests/integration/verify-manufacturing.mjs",
     "test:e2e": "node tests/e2e/verify-case-models.mjs",
+    "test:margin-redraw": "node tests/e2e/verify-margin-redraw.mjs",
     "test:builder-recovery": "node tests/e2e/verify-builder-recovery.mjs",
     "test:preview": "node tests/integration/verify-preview.mjs",
     "test:vendor": "cargo test --manifest-path backend/vendor/dentcraft/Cargo.toml --release --workspace --locked",

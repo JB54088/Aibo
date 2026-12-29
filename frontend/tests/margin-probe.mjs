@@ -2,6 +2,7 @@
 import assert from 'node:assert/strict';
 import { BoxGeometry, Group, Mesh, PerspectiveCamera, Vector2, Vector3 } from 'three';
 import { MarginProbe } from '../src/viewer/MarginProbe.ts';
+import { MarginTube } from '../src/viewer/MarginTube.ts';
 
 const arcs = [], strokes = [];
 const context = {
@@ -92,4 +93,25 @@ scene.focusObj.visible = false;
 assert.equal(probe.pick(cursor(2.94)),null);
 probe.dispose();
 assert(!lens && !content.children.length);
+// The curve must not cut the corners of a sparse imported loop. The centre
+// of each ring must equal the scanned sample, including the first and last.
+const tube = new MarginTube(4);
+const position = tube.geometry.getAttribute('position'), index = tube.geometry.index;
+const vertices = position.count/4;
+for (const axis of [[0,0,1],[1,0,0]]) {
+  const points = scene.marginPoints.slice();
+  points[0] += axis[0]*0.25;
+  tube.update(points,axis);
+  assert.equal(position,tube.geometry.getAttribute('position'));
+  assert.equal(index,tube.geometry.index);
+  for (let i=0;i<4;i++) {
+    const center = new Vector3();
+    for (let j=0;j<vertices;j++) center.add(new Vector3().fromBufferAttribute(position,i*vertices+j));
+    center.divideScalar(vertices);
+    assert(center.distanceTo(new Vector3().fromArray(points,i*3))<1e-6);
+  }
+}
+assert.equal(position.version,2);
+tube.geometry.dispose();
+tube.material.dispose();
 console.log('PASS profile placement, hover, trace, snap on/off and cleanup at four viewport sizes');

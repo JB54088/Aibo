@@ -44,6 +44,9 @@ try {
   const button = name => page.getByRole('button', {name,exact:true})
   const layers = () => page.evaluate(() => window.__aierViewport.printInfo())
   const waitForParts = async count => {
+    const review = page.getByTestId('model-review')
+    await review.waitFor()
+    if (await review.getAttribute('aria-expanded') !== 'true') await review.click()
     await page.waitForFunction(n => window.__aierViewport?.printInfo().length === n ||
       document.querySelector('.case-models .warn-box'),count)
     const parts = await layers()

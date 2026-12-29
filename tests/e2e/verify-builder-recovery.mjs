@@ -104,6 +104,7 @@ try {
   await page.locator('.req-footer .primary-action').click()
   await page.getByTestId('design-btn').click()
   await layers(2)
+  await page.getByTestId('model-review').click()
   const upper = await stl('upper','upper-solid')
   const lower = await stl('lower','lower-solid')
   await changeDie('可拆卸代型')

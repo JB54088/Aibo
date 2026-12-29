@@ -56,9 +56,30 @@ const icons: Record<Tool, IconName> = {
   export: 'download',
 };
 export type Detector = 'thickness' | 'occlusion' | 'slice' | 'contacts';
+const refineGlyphs: Partial<Record<Tool, ReactNode>> = {
+  model: <>
+    <path d="M2 4q10 3.5 20 0v4Q12 12 2 8zm0 12q10 4 20 0v4q-10 4-20 0z" />
+    <path d="M2 11q10 4 20 0" fill="none" stroke="currentColor" strokeDasharray="1.5 1.4" strokeWidth="1.5" />
+  </>,
+  margin: <>
+    <path d="M6 12c1-2 11-2 12 0l-1.6 8q-4.4 3-8.8 0z" opacity=".4" />
+    <path d="M6 11 7 4q5-3 10 0l1 7q-6 3-12 0Z" />
+    <ellipse cx="12" cy="11" rx="10" ry="3.2" fill="none" stroke="currentColor" strokeWidth="1.1" />
+  </>,
+  axis: <>
+    <ellipse cx="12" cy="18" rx="10" ry="3.5" opacity=".22" />
+    <path d="M5 15C-7 23 31 23 19 15M14 2q6-1 6 5" fill="none" stroke="currentColor" strokeWidth="1.3" />
+    <path d="M8.5 1h7v11h3L12 19l-6.5-7h3z" />
+  </>,
+  sink: <>
+    <path d="M2 22q5-9 14-19l3 3Q10 20 2 22Z" />
+    <path d="m12 7 4 4m3 3v7m-3-3 3 3 3-3" fill="none" stroke="currentColor" strokeWidth="2" />
+  </>,
+};
+
 export function ToolPanel({
   group, tool, select, open, children, direct, hasCrown, actions, collapse,
-  overview, detection, detect, detectionBody, undercut, groove, pendingTransform,
+  overview, detection, detect, detectionBody, undercut, groove, pendingTransform, refineOptions,
 }: {
   group: number;
   tool: Tool | null;
@@ -69,6 +90,7 @@ export function ToolPanel({
   hasCrown: boolean;
   pendingTransform: boolean;
   actions: ReactNode;
+  refineOptions?: ReactNode;
   collapse: () => void;
   overview: boolean;
   detection: Detector | null;
@@ -89,21 +111,29 @@ export function ToolPanel({
   }, [detection]);
   const trim = !overview && group === 0;
   const detail = tool === 'export' || tool === 'result';
+  const refining = trim && !detail;
   const heading = (name: string, buttons?: ReactNode) => (
     <div className="trim-heading">
-      <strong>{name}</strong>
+      <strong>{name}{refining && name === groups[0].name && refineOptions}</strong>
       {buttons}
-      <button type="button" aria-expanded={folded !== name} title="收起或展开" aria-label={'切换' + name}
-        onClick={() => setFolded(folded === name ? '' : name)}>
-        <Icon name="next" size={16} />
-      </button>
+      {refining && name === groups[0].name ?
+        <button type="button" className="refine-collapse" title="收起工具" aria-label="折叠工具" onClick={collapse}>
+          <Icon name="next" size={17} />
+        </button> :
+        <button type="button" aria-expanded={folded !== name} title="收起或展开" aria-label={'切换' + name}
+          onClick={() => setFolded(folded === name ? '' : name)}>
+          <Icon name="next" size={16} />
+        </button>}
     </div>
   );
   const row = (t: Tool, active: boolean, click: () => void, body: ReactNode, reason = '') => (
     <div key={t} className={active ? 'trim-item expanded' : 'trim-item'} title={reason || undefined}>
       <button type="button" className="trim-row" aria-expanded={active} disabled={!!reason}
         aria-label={tools[t]} onClick={click}>
-        <Icon name={icons[t]} size={20} />
+        {refining && refineGlyphs[t] ?
+          <svg width="26" height="26" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
+            {refineGlyphs[t]}
+          </svg> : <Icon name={icons[t]} size={20} />}
         {tools[t]}
         {t === 'sink' && <small>Beta</small>}
         <Icon name="next" size={13} />
@@ -126,7 +156,8 @@ export function ToolPanel({
   );
   const editRow = (t: Tool) => row(t, tool === t, () => open(tool === t ? null : t), children);
   return (
-    <aside className="right-dock trim-dock" aria-label={overview ? '工作台工具' : groups[group].name + '工具'}>
+    <aside className={'right-dock trim-dock' + (refining ? ' refine-dock' : '')}
+      aria-label={overview ? '工作台工具' : groups[group].name + '工具'}>
       {detail ? (
         <div className="float-card tool-body">
           <button className="tool-heading" onClick={() => open(null)}>
@@ -163,12 +194,12 @@ export function ToolPanel({
             </details>}
           </>}
         </section>
-        {trim && (tool === 'model' || tool === 'margin') && checks}
+        {trim && (tool === 'model' || (tool === 'margin' && detection === 'occlusion')) && checks}
         {trim && tool === 'axis' && <section className="float-card tool-body">
           {heading('检测工具')}{folded !== '检测工具' && undercut}
         </section>}
       </>}
-      <button className="dock-hide" aria-label="折叠工具" onClick={collapse}><Icon name="next" size={14}/></button>
+      {!refining && <button className="dock-hide" aria-label="折叠工具" onClick={collapse}><Icon name="next" size={14}/></button>}
     </aside>
   );
 }
@@ -224,6 +255,7 @@ export function BrushIcon({index}: {index:number}) {
 
 export function MarginHelp() {
   const [open, setOpen] = useState(false);
+  const [hint, setHint] = useState(true);
   const container = useRef<HTMLDivElement>(null);
   const trigger = useRef<HTMLButtonElement>(null);
   useEffect(() => {
@@ -246,8 +278,12 @@ export function MarginHelp() {
   }, [open]);
   return (
     <div className="margin-help" ref={container}>
+      {hint && <div className="shortcut-nudge">
+        <button type="button" aria-label="查看边缘线快捷操作" onClick={()=>{setHint(false); setOpen(true)}}>快捷操作说明</button>
+        <button type="button" aria-label="关闭快捷提示" onClick={()=>setHint(false)}><Icon name="close" size={10}/></button>
+      </div>}
       <button ref={trigger} aria-label="快捷操作说明" aria-expanded={open}
-        onClick={() => setOpen(!open)} title="快捷操作说明">
+        onClick={() => {setHint(false); setOpen(!open)}} title="快捷操作说明">
         <span aria-hidden="true">?</span>
       </button>
       {open && <section className="float-card" aria-label="边缘线快捷操作">
@@ -258,8 +294,10 @@ export function MarginHelp() {
         <dl>
           <dt>查看剖面</dt><dd>悬停在牙面，黄箭头指示光标，红点标记边缘线</dd>
           <dt>点模式</dt><dd>拖动蓝点，精调一个控制点</dd>
-          <dt>线模式</dt><dd>拖动蓝线，带动两侧弧段</dd>
-          <dt>自动吸附</dt><dd>靠近折角时吸附，取消勾选可沿牙面微调</dd>
+          <dt>线模式</dt><dd>从蓝线上按下，沿牙颈描一段，接回原线后松开。横向短拖可局部推拉。</dd>
+          <dt>自动吸附</dt><dd>点「数据修整」旁的滑杆，可调整自动吸附或重新识别。</dd>
+          <dt>模型图层</dt><dd>图层展开时，X 切换上颌，N 切换下颌，F 切换预备体。</dd>
+          <dt>模型设置</dt><dd>点「原始模型文件」旁的滑杆，可重新定位、追加模型或设置视角。</dd>
           <dt>翻转视图</dt><dd>左键拖动牙面，按住 Alt 可从蓝点开始翻转</dd>
           <dt>平移和缩放</dt><dd>右键拖动平移，滚轮缩放</dd>
           <dt>取消拖动</dt><dd>松手前按 Esc</dd>
@@ -270,28 +308,55 @@ export function MarginHelp() {
   );
 }
 
+function JawIcon({ lower, printed }: { lower:boolean; printed:boolean }) {
+  return <svg width="38" height="26" viewBox="0 0 40 26" aria-hidden="true">
+    <g transform={lower ? 'translate(0 26) scale(1 -1)' : undefined}>
+      <path d="M3 5Q20 9 37 5L36 13Q20 22 4 13Z"
+        fill={printed ? '#a9bfeb' : '#e5a39a'} stroke={printed ? '#7a92c4' : '#bd8d8a'} strokeWidth=".8"/>
+      {[-3,-2,-1,0,1,2,3].map(i=>
+        <path key={i} transform={'translate('+(20+i*4.7)+' '+(14-i*i*.39)+') rotate('+(-i*5)+')'}
+          d="M-2.35 -1 Q0 -3 2.35 -1 L2 5 Q0 6.8 -2 5Z"
+          fill="#fffdfa" stroke="#8795ad" strokeWidth=".75"/>)}
+      <path d="M5 17Q20 24 35 17" fill="none" stroke="#9caac2" strokeWidth=".7"/>
+    </g>
+  </svg>
+}
+
 export function Layer({
   label,
   value,
   onChange,
+  shortcut,
+  kind,
   icon = 'arch',
 }: {
   label: string;
   value: number;
   onChange: (v: number) => void;
+  shortcut?: string;
+  kind?: string;
   icon?: IconName;
 }) {
+  const jaw = icon === 'arch' && /^(上颌|下颌)/.test(label);
+  const title = (value ? '隐藏' : '显示') + label;
+  const previous = useRef(100);
+  if (value) previous.current = value;
   return (
-    <div className={'layer ' + (value === 0 ? 'dim' : '')}>
+    <div className={'layer ' + (value === 0 ? 'dim' : '')} title={label} data-layer={kind}>
       <button
-        aria-label={(value ? '隐藏' : '显示') + label}
-        title={(value ? '隐藏' : '显示') + label}
-        onClick={() => onChange(value ? 0 : 100)}
+        aria-label={title} aria-keyshortcuts={shortcut}
+        title={title+(shortcut ? ' ('+shortcut+')' : '')}
+        onClick={() => onChange(value ? 0 : previous.current)}
       >
         <Icon name={value ? 'eye' : 'hide'} size={16} />
+        {shortcut && <kbd aria-hidden="true">{shortcut}</kbd>}
       </button>
-      <Icon name={icon} size={18} />
-      <span title={label}>{label}</span>
+      <div className="layer-icon" aria-hidden="true">
+        {jaw ? <JawIcon lower={label.startsWith('下颌')} printed={kind?.startsWith('print-') ?? false}/> :
+          kind === 'crown' ? <b>{label.split(' ')[0]}</b> : <Icon name={icon} size={21} />}
+      </div>
+      <span className={jaw || shortcut || kind==='crown' || kind==='inner' || icon==='cube' ? 'sr-only' : undefined}
+        title={label}>{label}</span>
       <input
         type="range"
         aria-label={label + '不透明度'}

@@ -3,6 +3,7 @@ import { scanBundle, scanTexture, selectJawScans, selectPreparationScans } from 
 import { locatePreparation, preparationAxes } from './lib/preparationAxis';
 import { lazy, Suspense, useEffect, useMemo, useRef, useState } from 'react';
 import { MarginStroke, marginHandles, moveMarginAt, rememberMargin, restoreMargin, type MarginHistory } from './lib/margin';
+import { finalizeRedraw, redrawMargin } from './lib/marginRedraw';
 import { CoreClient } from './services/coreClient';
 import { storeCrown, listCrowns, forgetCrown, readCrown, type DraftHeader } from './services/crownDrafts';
 import { makeChannel, throughPoint, type Tilt } from './lib/channel';
@@ -338,6 +339,8 @@ export default function App() {
   const [workingSide, setWorkingSide] = useState(-1);
   const [alpha, setAlpha] = useState<Record<string, number>>({});
   const [layerOpen, setLayerOpen] = useState(window.innerWidth > 760);
+  const [layerOptions, setLayerOptions] = useState(false);
+  const [reviewOpen, setReviewOpen] = useState(false);
   const [toolsOpen, setToolsOpen] = useState(window.innerWidth > 760);
   const [wide, setWide] = useState(false);
   const [sourceNames, setSourceNames] = useState<string[]>([]);
@@ -379,6 +382,9 @@ export default function App() {
   const [marginPoints, setMarginPoints] = useState<Float32Array | null>(null);
   const [marginHistory, setMarginHistory] = useState<MarginHistory>({ past: [], future: [] });
   const marginStroke = useRef<MarginStroke | null>(null);
+  // Keep previews out of the committed rim used for generation, surveys and print jobs.
+  const [rimPreview, setRimPreview] = useState<Float32Array | null>(null);
+  const ink = useRef<{ start: number; axis: number[]; path: [number,number,number][]; error?: string } | null>(null);
   const generatedForSelection = useRef(false);
   const [projectingMargin, setProjectingMargin] = useState(false);
   const [marginMeta, setMarginMeta] = useState<MarginMeta | null>(null);
@@ -460,7 +466,7 @@ export default function App() {
   const [reconSteps, setReconSteps] = useState(0);
   const [reconCanUndo, setReconCanUndo] = useState(false);
   // 数据修整：边缘线编辑模式
-  const [marginTool, setMarginTool] = useState<MarginTool>('point');
+  const [marginTool, setMarginTool] = useState<MarginTool>('line');
   const [marginSnap, setMarginSnap] = useState(true);
   const [marginExtras, setMarginExtras] = useState(false);
   const initialMargin = useRef<Float32Array | null>(null);
@@ -546,8 +552,6 @@ export default function App() {
   const reconStrengthRef = useRef(0.6);
   reconStrengthRef.current = reconStrength;
   const reconBusyRef = useRef(false);
-  const marginToolRef = useRef<MarginTool>('point');
-  marginToolRef.current = marginTool;
 
   // 就位方向变化时同步编辑草稿
   useEffect(() => {
@@ -586,6 +590,8 @@ export default function App() {
   useEffect(() => {
     marginStroke.current?.cancel();
     marginStroke.current = null;
+    ink.current = null;
+    setRimPreview(null);
     generatedForSelection.current = false;
     initialMargin.current = null;
     setMarginExtras(false);
@@ -840,7 +846,7 @@ export default function App() {
     reconStatus: null,
     reconSteps: 0,
     reconCanUndo: false,
-    marginTool: 'point',
+    marginTool: 'line',
     axisInfo: null,
     axisBusy: false,
     axisStatus: null,
@@ -1135,6 +1141,8 @@ export default function App() {
 
   /** 任务 9：清空叠加建模 / 牙位选择 / 数据修整 / 冠编辑相关状态。 */
   const resetTask9State = () => {
+    setLayerOptions(false);
+    setReviewOpen(false);
     draftId.current = null;
     setSources([]);
     setCaseFiles([]);
@@ -1157,7 +1165,7 @@ export default function App() {
     setReconStatus(null);
     setReconSteps(0);
     setReconCanUndo(false);
-    setMarginTool('point');
+    setMarginTool('line');
     setAxisDraft([0, 0, -1]);
     setAxisInfo(null);
     setAxisBusy(false);
@@ -1826,7 +1834,7 @@ export default function App() {
       setDetection(null);
       setDrawing(false);
       setMarginEditMode(true);
-      setMarginTool('point');
+      setMarginTool('line');
       setReconBrushMode(false);
       setLayerOpen(window.innerWidth > 760);
       setToolsOpen(window.innerWidth > 760);
@@ -3106,49 +3114,78 @@ export default function App() {
     setSculptMode(true);
   };
 
-  const handleMoveHandle = (sample: number, pos: [number, number, number]) => {
+  const handleMoveHandle = (sample: number, pos: [number, number, number], batch?: [number,number,number][]) => {
     const client = clientRef.current;
     const origin = marginStroke.current?.origin ?? marginPointsRef.current;
-    if (locked || !client || !origin || !marginEditMode) return;
+    if (locked || !client || !origin || !marginEditMode || !axis) return;
     if (!marginStroke.current) {
       const version = marginVersionRef.current;
+      ink.current = marginTool === 'line' ? { start:sample, axis, path:[] } : null;
+      setMarginStatus(null);
       marginStroke.current = new MarginStroke(origin,
         after => client.call<Float32Array>('project_margin_edit', { before: origin, after }),
         points => {
           if (version !== marginVersionRef.current) return;
-          marginPointsRef.current = points;
-          setMarginPoints(points);
+          setRimPreview(points);
         });
     }
-    marginStroke.current.update(moveMarginAt(origin, handles, sample, pos, marginToolRef.current));
+    const trace = ink.current;
+    if (!trace) {
+      marginStroke.current.update(moveMarginAt(origin, handles, sample, pos, 'point'));
+      return;
+    }
+    for (const point of batch?.length ? batch : [pos]) {
+      const last = trace.path.at(-1);
+      if (!last || point.some((v,i)=>v!==last[i])) trace.path.push(point);
+    }
+    try {
+      const next = redrawMargin(origin,trace.start,trace.path,trace.axis);
+      trace.error = undefined;
+      marginStroke.current.update(next);
+    } catch (error) {
+      // A rejected last sample must never commit an older, shorter preview.
+      trace.error = error instanceof Error ? error.message : String(error);
+    }
   };
 
-  const finishMarginDrag = async (cancelled: boolean) => {
+  const finishMarginDrag = async (cancelled: boolean, reason?: string) => {
     const stroke = marginStroke.current;
+    if (cancelled && reason) setMarginStatus(reason);
     if (!stroke) return;
     const origin = stroke.origin;
-    const revert = () => {
-      marginPointsRef.current = origin;
-      setMarginPoints(origin);
-    };
-    if (cancelled || locked) {
+    const trace = ink.current;
+    if (cancelled || locked || trace?.error || origin !== marginPointsRef.current) {
       stroke.cancel();
       marginStroke.current = null;
-      return revert();
+      ink.current = null;
+      setRimPreview(null);
+      if (!cancelled && trace?.error) setMarginStatus(trace.error);
+      return;
     }
     const version = marginVersionRef.current;
     setProjectingMargin(true);
     try {
-      const points = await stroke.finish();
+      let points = await stroke.finish();
       if (version !== marginVersionRef.current || stroke !== marginStroke.current) return;
-      if (points.every((v, i) => v === origin[i]) || !confirmMarginChange()) return revert();
+      if (points.every((v, i) => v === origin[i])) return;
+      if (trace) {
+        const client = clientRef.current;
+        if (!client) return;
+        points = await finalizeRedraw(origin,points,trace.axis, after =>
+          client.call<Float32Array>('project_margin_edit',{before:origin,after}));
+        if (version !== marginVersionRef.current || stroke !== marginStroke.current) return;
+      }
+      if (!confirmMarginChange()) return;
       changeMargin(points, origin);
     } catch (error) {
       if (version !== marginVersionRef.current || stroke !== marginStroke.current) return;
-      revert();
       setMarginStatus(error instanceof Error ? error.message : String(error));
     } finally {
-      if (stroke === marginStroke.current) marginStroke.current = null;
+      if (stroke === marginStroke.current) {
+        marginStroke.current = null;
+        ink.current = null;
+        setRimPreview(null);
+      }
       setProjectingMargin(false);
     }
   };
@@ -3291,10 +3328,6 @@ export default function App() {
         }}>
         <Icon name="reset" />
       </button>
-      {tool === 'margin' && <button type="button" title="边缘线详情与重新识别" aria-label="边缘线详情"
-        aria-expanded={marginExtras} onClick={() => setMarginExtras(!marginExtras)}>
-        <Icon name="sliders" size={16} />
-      </button>}
     </div>
   );
   const direct = importMode === 'crown';
@@ -3413,6 +3446,9 @@ export default function App() {
   };
   const chooseGroup = (i: number) => {
     if (locked || (i === 0 && direct) || (i === 1 && !crownBuffers)) return;
+    setReviewOpen(false);
+    setLayerOptions(false);
+    setMarginExtras(false);
     setOverview(false);
     activateCheck(null);
     if (alignedJaws) setAlpha(a=>({...a,['source'+oppositeIndex]:0,['source'+(1-oppositeIndex)]:100}));
@@ -3721,6 +3757,8 @@ export default function App() {
       draftTooth,files.length,sampleActive,designDisabled,tooth]);
 
   const inOverview = overview && !inspectBoth;
+  // Match the operator's X/N key order without changing the imported mesh ranges.
+  const layerOrder = alignedJaws && zCenters[1] > zCenters[0] ? [1,0] : sources.map((_,i)=>i);
   const hasDesign = !!design;
   const pendingModels = designBusy && !hasDesign ? buildingModels : undefined;
   const canBuildArch = multiTooth && !direct && !crownBuffers && !hasDesign && !pendingModels &&
@@ -3780,6 +3818,28 @@ export default function App() {
     showOverview();
     setView({id:11, animate:true});
   };
+  // The same shortcuts are used by the eye controls and the keyboard. File
+  // order varies by scanner so the upper/lower shortcuts follow registration.
+  const shortcutFor = (key:string) => {
+    if (key === 'focus') return 'F';
+    if (alignedJaws && (key === 'source0' || key === 'source1')) {
+      return key === 'source' + (zCenters[0]>zCenters[1] ? 0 : 1) ? 'X' : 'N';
+    }
+  };
+  useEffect(() => {
+    if (showSetup || wide || !layerOpen || inspectBoth) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.defaultPrevented || e.altKey || e.ctrlKey || e.metaKey || e.shiftKey || e.repeat ||
+          e.isComposing || marginStroke.current || document.querySelector('dialog[open]') ||
+          (e.target instanceof HTMLElement && e.target.closest('input, select, textarea, [contenteditable]'))) return;
+      const key = e.key.toUpperCase();
+      if (key !== 'X' && key !== 'N' && key !== 'F') return;
+      const eye = document.querySelector<HTMLButtonElement>('.scan-layers button[aria-keyshortcuts="'+key+'"]');
+      if (eye) { e.preventDefault(); eye.click(); }
+    };
+    window.addEventListener('keydown',onKey);
+    return () => window.removeEventListener('keydown',onKey);
+  }, [showSetup,wide,layerOpen,inspectBoth]);
   const row = (
     key: string,
     label: string,
@@ -3791,6 +3851,8 @@ export default function App() {
     return (
       <Layer
         key={key}
+        shortcut={shortcutFor(key)}
+        kind={key}
         icon={icon}
         label={label}
         value={v}
@@ -4361,7 +4423,7 @@ export default function App() {
               arapCore={activeArap ? coreRatio : 0}
               sculptStrength={sculptStrength}
               axisVector={tool === 'axis' ? axis : null}
-              survey={(tool === 'axis' || tool === 'margin') && !inOverview && !projectingMargin && alpha.focus > 0
+              survey={(tool === 'axis' || tool === 'margin') && !inOverview && !rimPreview && !projectingMargin && alpha.focus > 0
                 ? axisInfo : null}
               workingSide={workingSide}
               tooth={tooth}
@@ -4379,7 +4441,8 @@ export default function App() {
               marginPoints={inspectBoth || (inOverview && (!assembly || showCrown ||
                 !models.layers.some(l=>l.key===dieKey(models.arch) && (visibleAlpha[l.key] ?? 100)>0))) ||
                 (tool === 'margin' && !marginEditMode) ? null :
-                tool === 'sink' ? sinkLayers[0] ? appliedSink?.before ?? marginPoints : null : marginPoints}
+                tool === 'sink' ? sinkLayers[0] ? appliedSink?.before ?? marginPoints : null :
+                tool === 'margin' ? rimPreview ?? marginPoints : marginPoints}
               marginTool={marginTool}
               marginSnap={marginSnap}
               marginPending={projectingMargin}
@@ -4452,23 +4515,32 @@ export default function App() {
             </button>
           </div>
           {!wide && layerOpen && (
-            <aside className="left-dock float-card">
-              {!inOverview && <div className="fixed-fdi">
-                <span>目标牙位</span>
-                <strong>{tooth} 号牙</strong>
-                <button disabled={locked} onClick={settings}>
-                  更换
+            <aside className="left-dock float-card scan-layers" aria-label="模型图层">
+              {!inOverview && <div className="layer-target">
+                <span>目标</span>
+                <button className="target-value" disabled={locked} onClick={settings}
+                  title="更换目标牙位" aria-label={'更换目标牙位，当前 '+tooth+' 号牙'}>
+                  {tooth}<Icon name="next" size={13}/>
+                </button>
+                <button aria-label="折叠图层" title="折叠图层" onClick={() => setLayerOpen(false)}>
+                  <Icon name="back" size={18} />
                 </button>
               </div>}
               <div className="dock-title">
                 原始模型文件
-                <button aria-label="折叠图层" onClick={() => setLayerOpen(false)}>
-                  <Icon name="back" size={15} />
-                </button>
+                <div className="layer-actions">
+                  <button type="button" title="模型与视角设置" aria-label="模型与视角设置"
+                    aria-expanded={layerOptions} onClick={()=>setLayerOptions(v=>!v)}>
+                    <Icon name="sliders" size={16}/>
+                  </button>
+                  {inOverview && <button aria-label="折叠图层" title="折叠图层" onClick={() => setLayerOpen(false)}>
+                    <Icon name="back" size={16}/>
+                  </button>}
+                </div>
               </div>
               {(!editCrown || pairedCrown) &&
                 (!focus || multiTooth) &&
-                sources.map((_, i) =>
+                layerOrder.map(i =>
                   row(
                     'source' + i,
                     (models.parts.some(p => p.index === i)
@@ -4484,134 +4556,147 @@ export default function App() {
                   ),
                 )}
               {focus && row('focus', '预备体', 'tooth')}
-              {!direct && !(inOverview && alignedJaws) && (
-                <button
-                  className="append"
-                  data-testid="append-btn"
-                  disabled={locked || !mesh}
-                  onClick={() => appendInputRef.current?.click()}
-                >
-                  <Icon name="add" size={15} />
-                  追加模型
-                </button>
-              )}
+              {layerOptions && <section className="layer-options" aria-label="模型与视角设置">
+                {!direct && !(inOverview && alignedJaws) && (
+                  <button
+                    className="append"
+                    data-testid="append-btn"
+                    disabled={locked || !mesh}
+                    onClick={() => appendInputRef.current?.click()}
+                  >
+                    <Icon name="add" size={15} />
+                    追加模型
+                  </button>
+                )}
+                <details className="view-preferences">
+                  <summary>视角设置</summary>
+                  <label>旋转方式
+                    <select value={orbitMode} onChange={event => setOrbitMode(event.target.value)}>
+                      <option value="auto">自动</option>
+                      <option value="free">自由翻转</option>
+                      <option value="jaw">绕牙弓轴</option>
+                    </select>
+                  </label>
+                  <label>旋转速度
+                    <select value={rotationSpeed} onChange={event => setRotationSpeed(Number(event.target.value))}>
+                      <option value={0.5}>精细</option><option value={1}>标准</option><option value={1.5}>快速</option>
+                    </select>
+                  </label>
+                  <label>滚轮缩放
+                    <select value={zoomSpeed} onChange={event => setZoomSpeed(Number(event.target.value))}>
+                      <option value={0.5}>精细</option><option value={1}>标准</option><option value={1.5}>快速</option>
+                    </select>
+                  </label>
+                  <p>自动模式下，编辑单牙时可自由翻转，总览时绕牙弓轴旋转。浏览时双击牙面可设为旋转中心。</p>
+                </details>
+                {mesh?.scanColors && <p className="hint" data-testid="scan-color">{colorLabel}</p>}
+                {pairedCrown && <p className="warn-box">已关联双颌。导入冠未分内外面，检测取整冠顶点。</p>}
+                {caseRef?.tooth===tooth && <details className="check-info">
+                  <summary>病例记录 · {caseRef.margin.length/3} 点原线</summary>
+                  <p className="hint">就位轴 {caseRef.axis.map(n=>n.toFixed(3)).join(' / ')}<br/>
+                    近中轴 {caseRef.mesial.map(n=>n.toFixed(3)).join(' / ')}<br/>
+                    {caseRef.modelOrigin && <>原牙库中心 {caseRef.modelOrigin.map(n=>n.toFixed(2)).join(' / ')} mm<br/></>}
+                    原牙库变换仅供对照。{!direct && '初始使用自动识别线，载入原线后可撤销。'}</p>
+                  {trimView && tool==='margin' && <button className="btn" disabled={locked||!marginPoints}
+                    onClick={()=>void useRecordedMargin()}>载入病例边缘线</button>}
+                </details>}
+                {multiTooth && !direct && !inspectBoth && !inOverview && (
+                  <div className="tooth-list">
+                    {!awaitingPick && dentStatus && <p className="hint">{dentStatus}</p>}
+                    {selected && (
+                      <p className="hint">
+                        {patchFaces ? '局部网格 · ' + tooth + ' 号牙' : '目标分片 · ' + tooth + ' 号牙'}
+                        {!selected.isPrep ? ' · 请核对预备体' : ''}
+                      </p>
+                    )}
+                    {selected && (
+                      <button
+                        className="btn"
+                        disabled={locked}
+                        onClick={() => {
+                          if (
+                            (design || reconSteps) &&
+                            !window.confirm('重新定位会清除当前设计，继续吗？')
+                          )
+                            return;
+                          setLayerOptions(false);
+                          startPickTarget();
+                        }}
+                      >
+                        重新定位 {tooth} 号牙
+                      </button>
+                    )}
+                  </div>
+                )}
+              </section>}
               <Views onView={(id) => setView({ id, animate: true })} />
-              <details className="view-preferences">
-                <summary>视角设置</summary>
-                <label>旋转方式
-                  <select value={orbitMode} onChange={event => setOrbitMode(event.target.value)}>
-                    <option value="auto">自动</option>
-                    <option value="free">自由翻转</option>
-                    <option value="jaw">绕牙弓轴</option>
-                  </select>
-                </label>
-                <label>旋转速度
-                  <select value={rotationSpeed} onChange={event => setRotationSpeed(Number(event.target.value))}>
-                    <option value={0.5}>精细</option><option value={1}>标准</option><option value={1.5}>快速</option>
-                  </select>
-                </label>
-                <label>滚轮缩放
-                  <select value={zoomSpeed} onChange={event => setZoomSpeed(Number(event.target.value))}>
-                    <option value={0.5}>精细</option><option value={1}>标准</option><option value={1.5}>快速</option>
-                  </select>
-                </label>
-                <p>自动模式下，编辑单牙时可自由翻转，总览时绕牙弓轴旋转。浏览时双击牙面可设为旋转中心。</p>
-              </details>
-              <div className="dock-title">
-                {models.parts.length ? '联合设计结果' : '设计结果'}
-                <button
-                  disabled={!mesh || locked}
-                  onClick={() => openTool('result')}
-                  aria-label="查看设计结果"
-                >
-                  <Icon name="file" size={16} />
+              {(canBuildArch || design || crownBuffers || models.parts.length>0) && <>
+                <div className="dock-title result-title">
+                  AI设计结果
+                  {crownBuffers && <button disabled={locked} onClick={() => openTool('result')}
+                    aria-label="查看设计结果" title="查看设计结果">
+                    <Icon name="file" size={16} />
+                  </button>}
+                </div>
+                {!trimView && crownBuffers && row('crown', tooth + ' · 单冠', 'tooth')}
+                {!trimView && design && row('inner', '内表面', 'layers')}
+                {assembly && models.parts.map(({arch,job})=>job.valid &&
+                  row(printKey(arch), names[arch]+'牙模', 'arch'))}
+                {assembly && models.parts.map(({arch,job})=>job.valid?.die &&
+                  row(dieKey(arch), plan.die, 'cube', plan.die === '额外代型' ? 0 : 100))}
+              </>}
+              {canBuildArch && <button type="button" className="build-from-scan" data-testid="build-arch-only"
+                title={plan.range !== '全颌' && !marginPoints && !(selected && toothRegion)
+                  ? '半颌或局部需先点选目标牙' : '先生成一体牙模。分离代型随牙冠设计生成。'}
+                disabled={locked || !!pendingEdit || (plan.range !== '全颌' && !marginPoints && !(selected && toothRegion))}
+                onClick={()=>setAdjustArch(models.arch)}><Icon name="cube" size={17}/>先生成牙模<Icon name="next" size={14}/></button>}
+              {models.issue && <p className="warn-box">{models.issue}
+                {archOnly && <button className="line-action" onClick={()=>setAdjustArch(undefined)}>关闭</button>}</p>}
+              {(!!design || !!contactSummary || (!archOnly && models.parts.length > 0)) && <>
+                <button type="button" className="review-toggle" data-testid="model-review"
+                  aria-expanded={reviewOpen} onClick={()=>setReviewOpen(v=>!v)}>
+                  {models.parts.length ? '牙模检查与调整' : '设计核查'}
+                  {(blocked || needsContactReview || models.warnings.length>0) &&
+                    <strong role="status">{blocked ? '未封闭' : '需复核'}</strong>}
+                  <Icon name="next" size={14}/>
                 </button>
-              </div>
-              {design && row('inner', '内表面', 'layers')}
-              {crownBuffers ? (
-                row('crown', tooth + ' · 单冠', 'tooth')
-              ) : (
-                <p className="hint">{locked ? '正在处理模型…' : '等待设计'}</p>
-              )}
-              {canBuildArch && <div>
-                <button type="button" className="btn" data-testid="build-arch-only"
-                  disabled={locked || !!pendingEdit || (plan.range !== '全颌' && !marginPoints && !(selected && toothRegion))}
-                  onClick={()=>setAdjustArch(models.arch)}>先生成牙模</button>
-                <p className="hint">{plan.range !== '全颌' && !marginPoints ? (selected && toothRegion
-                  ? '按当前选点裁剪一体牙模，请核对范围。' : '半颌或局部需先点选目标牙，无需先生成牙冠。') :
-                  '仅生成一体牙模。分离代型随牙冠设计生成。'}</p>
-              </div>}
-              {archOnly && models.issue ? <p className="warn-box">{models.issue}
-                <button className="line-action" onClick={()=>setAdjustArch(undefined)}>关闭</button></p> :
-              !archOnly && <ModelLayers models={models} row={row} adjust={setAdjustArch}
-                edit={() => { settings(); showPrinting(true); }} fit={showModels}
-                overview={assembly} locked={locked || !!pendingEdit} />}
-              {design && (
-                <p className="generated">
-                  {blocked ? '网格未封闭' : needsContactReview ? '装配待复核' : '封闭网格'}　{resultCount?.toLocaleString()} 面
-                </p>
-              )}
-              {contactSummary && <details className="check-info" key={String(needsContactReview)} open={needsContactReview || undefined}><summary>当前冠测距与复核提示</summary>
-                <p className={/复核|重新检测/.test(contactSummary) ? 'warn-box' : 'hint'}>
-                  {contactSummary}
-                  {design?.contactReport&&<small style={{display:'block'}}>生成时三维测距（历史） · {design.contactReport}</small>}
-                </p>
-              </details>}
-              {design && <details className="check-info" data-testid="prescription-report">
-                <summary>设计需求与生成核查</summary>
-                {design.manufacturingReport.split('\n').map((line,i)=>
-                  <p key={i} className={/请复核|无法核查/.test(line)?'warn-box':'hint'}>{line}</p>)}
-                <p className="hint">{modelCheck}</p>
-                <small>冠颈部干涉在生成或调整开沟参数时核查，其余为生成时的采样结果。编辑后请重新检测。</small>
-              </details>}
+                {reviewOpen && <section className="layer-reports">
+                  {!archOnly && !models.issue && <ModelLayers models={models} adjust={setAdjustArch}
+                    edit={() => { settings(); showPrinting(true); }} fit={showModels}
+                    overview={assembly} locked={locked || !!pendingEdit} />}
+                  {design && (
+                    <p className="generated">
+                      {blocked ? '网格未封闭' : needsContactReview ? '装配待复核' : '封闭网格'}　{resultCount?.toLocaleString()} 面
+                    </p>
+                  )}
+                  {contactSummary && <details className="check-info" key={String(needsContactReview)} open={needsContactReview || undefined}><summary>当前冠测距与复核提示</summary>
+                    <p className={/复核|重新检测/.test(contactSummary) ? 'warn-box' : 'hint'}>
+                      {contactSummary}
+                      {design?.contactReport&&<small style={{display:'block'}}>生成时三维测距（历史） · {design.contactReport}</small>}
+                    </p>
+                  </details>}
+                  {design && <details className="check-info" data-testid="prescription-report">
+                    <summary>设计需求与生成核查</summary>
+                    {design.manufacturingReport.split('\n').map((line,i)=>
+                      <p key={i} className={/请复核|无法核查/.test(line)?'warn-box':'hint'}>{line}</p>)}
+                    <p className="hint">{modelCheck}</p>
+                    <small>冠颈部干涉在生成或调整开沟参数时核查，其余为生成时的采样结果。编辑后请重新检测。</small>
+                  </details>}
+                </section>}
+              </>}
               {textureWarning && <p className="warn-box">{textureWarning}</p>}
-              {mesh?.scanColors && <p className="hint" data-testid="scan-color">{colorLabel}</p>}
-              {pairedCrown && <p className="warn-box">已关联双颌。导入冠未分内外面，检测取整冠顶点。</p>}
-              {caseRef?.tooth===tooth && <details className="check-info">
-                <summary>病例记录 · {caseRef.margin.length/3} 点原线</summary>
-                <p className="hint">就位轴 {caseRef.axis.map(n=>n.toFixed(3)).join(' / ')}<br/>
-                  近中轴 {caseRef.mesial.map(n=>n.toFixed(3)).join(' / ')}<br/>
-                  {caseRef.modelOrigin && <>原牙库中心 {caseRef.modelOrigin.map(n=>n.toFixed(2)).join(' / ')} mm<br/></>}
-                  原牙库变换仅供对照。{!direct && '初始使用自动识别线，载入原线后可撤销。'}</p>
-                {trimView && tool==='margin' && <button className="btn" disabled={locked||!marginPoints}
-                  onClick={()=>void useRecordedMargin()}>载入病例边缘线</button>}
-              </details>}
               {editMultiSource && editCrown && (
                 <button className="btn" onClick={repickCrownShell}>
                   重新选择牙冠
                 </button>
               )}
-              {multiTooth && !direct && !inspectBoth && !inOverview && (
-                <div className="tooth-list">
-                  {dentStatus && <p className="hint">{dentStatus}</p>}
-                  {awaitingPick && !sampleActive && <label className="hint">
-                    <input type="checkbox" checked={exactPick} onChange={e=>setExactPick(e.target.checked)}/>
-                    保留原始选点，不吸附平台中心
-                  </label>}
-                  {selected && (
-                    <p className="hint">
-                      {patchFaces ? '局部网格 · ' + tooth + ' 号牙' : '目标分片 · ' + tooth + ' 号牙'}
-                      {!selected.isPrep ? ' · 请核对预备体' : ''}
-                    </p>
-                  )}
-                  {selected && (
-                    <button
-                      className="btn"
-                      disabled={locked}
-                      onClick={() => {
-                        if (
-                          (design || reconSteps) &&
-                          !window.confirm('重新定位会清除当前设计，继续吗？')
-                        )
-                          return;
-                        startPickTarget();
-                      }}
-                    >
-                      重新定位 {tooth} 号牙
-                    </button>
-                  )}
-                </div>
-              )}
+              {multiTooth && !direct && !inspectBoth && !inOverview && awaitingPick && <>
+                {dentStatus && <p className="hint">{dentStatus}</p>}
+                {!sampleActive && <label className="hint">
+                  <input type="checkbox" checked={exactPick} onChange={e=>setExactPick(e.target.checked)}/>
+                  保留原始选点，不吸附平台中心
+                </label>}
+              </>}
             </aside>
           )}
           {!wide && toolsOpen && !inspectBoth && (
@@ -4622,6 +4707,19 @@ export default function App() {
               direct={direct}
               select={chooseGroup}
               actions={historyTools}
+              refineOptions={!showMissing && (tool === 'margin' ? (
+                <button type="button" className="refine-settings" title="自动吸附、咬合检测与边缘线详情"
+                  aria-label="边缘线详情" aria-expanded={marginExtras}
+                  onClick={() => setMarginExtras(!marginExtras)}>
+                  <Icon name="sliders" size={16} />
+                </button>
+              ) : tool === 'model' && (
+                <button type="button" className="refine-brush" data-testid="recon-brush-toggle" disabled={locked}
+                  title={tooth + ' 号预备体 · 已编辑 ' + reconSteps + ' 步'}
+                  onClick={() => setReconBrushMode(!reconBrushMode)}>
+                  {reconBrushMode ? '暂停笔刷' : '开启模型笔刷'}
+                </button>
+              ))}
               overview={inOverview}
               detection={detection}
               pendingTransform={transformBusy || !!pendingEdit}
@@ -4633,10 +4731,17 @@ export default function App() {
               }}
               detectionBody={inspectionPanel}
               undercut={<div className="inspect-body">
-                <strong>水平倒凹深度</strong>
+                <strong>倒凹检测</strong>
                 <div className="scale-bar undercut"/>
                 <div className="map-label"><span>0.00</span><span>0.50 mm</span></div>
-                {axisInfo && <p className="hint">倒凹占比 {(axisInfo.ratio*100).toFixed(2)}% · 面积判定 {axisInfo.mapLimit.toFixed(2)} mm，灰色为选区外。</p>}
+                {!seatBlocked && !surveyError && worst && <details>
+                  <summary>边缘就位检查通过</summary>
+                  {surveyPanel}
+                </details>}
+                <button type="button" className="line-action" data-testid="axis-optimize"
+                  disabled={locked || !selected} onClick={() => void optimizeAxis()}>
+                  {marginPoints ? '按边缘线优化就位道' : '自动优化就位道'}
+                </button>
               </div>}
               groove={<>
                 <div className="map-label"><span>开沟</span><strong>{plan.groove}</strong></div>
@@ -4872,11 +4977,7 @@ export default function App() {
                             </button>)}
                         </div>
                         <BrushControls radius={reconRadius} strength={reconStrength} setRadius={setReconRadius} setStrength={setReconStrength} model/>
-                        <button className="line-action" data-testid="recon-brush-toggle" disabled={locked}
-                          onClick={()=>setReconBrushMode(!reconBrushMode)}>
-                          {reconBrushMode ? '暂停笔刷' : '开启模型笔刷'}
-                        </button>
-                        <p className="hint" data-testid="recon-state">点击调整 {tooth} 号预备体 · 已编辑 {reconSteps} 步</p>
+                        <p className="sr-only" role="status" data-testid="recon-state">{tooth} 号预备体 · 已编辑 {reconSteps} 步</p>
                         {reconStatus && <p className="warn-box" data-testid="recon-status">{reconStatus}</p>}
                       </div>
                     </>
@@ -4888,15 +4989,12 @@ export default function App() {
                         <button className="line-action" disabled={locked || !selected} onClick={()=>{
                           const direction = directionRef.current?.();
                           if (direction) void applyAxis(direction);
-                        }}><Icon name="target" size={16}/>设定当前视角为就位道</button>
+                        }}><Icon name="sliders" size={16}/>设定当前视图为就位道</button>
                         {axisStatus && <p className="hint" data-testid="axis-status">{axisStatus}</p>}
-                        {surveyPanel}
+                        {(seatBlocked || surveyError) && surveyPanel}
                         {axisBusy && <p className="hint" role="status">正在检查预备体与候选方向…</p>}
-                        <button type="button" className="btn primary" data-testid="axis-optimize"
-                          disabled={locked || !selected} onClick={() => void optimizeAxis()}>
-                          {marginPoints ? '按边缘线优化就位道' : '自动优化就位道'}
-                        </button>
                         <details><summary>手动设置方向与详细测量</summary>
+                        {axisInfo && <p className="hint">倒凹占比 {(axisInfo.ratio*100).toFixed(2)}% · 面积判定 {axisInfo.mapLimit.toFixed(2)} mm，灰色为选区外。</p>}
                         <label className="field">
                           <span>就位方向 X</span>
                           <input
@@ -4993,13 +5091,13 @@ export default function App() {
                       value={sinkDepth} change={n=>{setSinkApplied(null);setSinkDepth(n)}}/>
                     <Stepper label="外扩距离" min={0} max={1} step={0.05}
                       value={sinkExpansion} change={n=>{setSinkApplied(null);setSinkExpansion(n)}}/>
-                    <div className="rim-views"><span>边缘线视图</span>
+                    <details className="rim-views"><summary>边缘线视图</summary>
                       {['原始边缘线','预览边缘线','下沉后边缘线'].map((l,i)=>
                         <label key={l}><input type="checkbox" checked={sinkLayers[i]}
                           disabled={i===2 ? !appliedSink : i===1 && !!appliedSink}
                           onChange={()=>setSinkLayers(list=>list.map((v,k)=>k===i?!v:v))}/>
                           <i/>{l}</label>)}
-                    </div>
+                    </details>
                     <button className="line-action" data-testid="sink-btn" disabled={locked || sinkBusy || (!appliedSink && !preview)}
                       onClick={()=>{if(appliedSink) setSinkApplied(null); else applySink()}}>
                       <Icon name="margin" size={16}/>{appliedSink ? '继续下沉' : sinkBusy ? '计算预览中…' : '应用边缘线下沉'}
@@ -5014,25 +5112,36 @@ export default function App() {
                         <div className="margin-modes" role="group" aria-label="边缘线编辑模式">
                           <button type="button" aria-pressed={marginTool === 'point'}
                             title="拖动蓝点，相邻控制点保持不动" data-testid="margin-mode-point"
-                            onClick={() => setMarginTool('point')}>
+                            onClick={() => { setMarginExtras(false); setMarginTool('point'); }}>
                             <Icon name="point" size={18} />
                             点模式
                           </button>
                           <button type="button" aria-pressed={marginTool === 'line'}
-                            title="拖动蓝线，平滑调整一段轮廓" data-testid="margin-mode-line"
-                            onClick={() => setMarginTool('line')}>
+                            title="沿牙面描画，替换对应弧段" data-testid="margin-mode-line"
+                            onClick={() => { setMarginExtras(false); setMarginTool('line'); }}>
                             <Icon name="curve" size={18} />
                             线模式
                           </button>
-                          <label title="拖动时吸附到附近牙面折角，关闭后按鼠标位置贴面移动">
+                        </div>
+                        {marginExtras && <div className="margin-options">
+                          <label title="靠近牙面折角时吸附，关闭后沿牙面微调">
                             <input type="checkbox" checked={marginSnap} data-testid="margin-snap"
                               onChange={e => setMarginSnap(e.target.checked)} />
                             自动吸附
                           </label>
-                        </div>
+                          <button type="button" className="line-action" disabled={locked || !!pendingEdit}
+                            aria-pressed={detection === 'occlusion'} onClick={checkOcclusion}>
+                            <Icon name="inspect" size={16}/>{detection === 'occlusion' ? '关闭咬合' : '查看咬合'}
+                          </button>
+                        </div>}
                       </div>
-                      {marginStatus && <div className="warn-box" data-testid="margin-status">{marginStatus}</div>}
-                      {marginPoints && surveyPanel}
+                      {marginStatus && <div className="warn-box" role="alert" data-testid="margin-status">{marginStatus}</div>}
+                      {marginPoints && (marginExtras || seatBlocked || surveyError ? surveyPanel :
+                        worst && !status && !marginStatus && (
+                          <div className="margin-confirmation" role="status">
+                            <Icon name="check" size={16}/>边缘就位检查通过
+                          </div>
+                        ))}
                       {mesh && importMode === 'prep' && (marginExtras || !marginPoints) ? (
                         <section className="panel section" data-testid="margin-panel">
                           <h2>
@@ -5600,7 +5709,7 @@ export default function App() {
         </main>
       )}
       {!showSetup && !wide && (
-        <footer className="case-bar">
+        <footer className={'case-bar' + (trimView && editing ? ' refine-bar' : '')}>
           {inOverview ? <span role="status" className={'case-note' + (savedVersion && savedVersion === crownBuffers?.positions ? ' saved' : '')}>
             {tooth} 号牙 · {pendingEdit ? pendingEdit + '未应用' : savedVersion && savedVersion === crownBuffers?.positions ? '单冠草稿已保存至此浏览器' : '本地案例'}
           </span>
@@ -5623,7 +5732,7 @@ export default function App() {
               {pendingEdit}未应用，请应用后保存
               <button disabled={locked} onClick={discardDraft}>放弃未应用修改</button>
             </aside>}
-          {(crownBuffers || selected) && <button
+          {!trimView && (crownBuffers || selected) && <button
             className="occlusion-entry" disabled={locked || !!pendingEdit} aria-pressed={detection==='occlusion'}
             onClick={checkOcclusion}>
             <Icon name="inspect" size={16}/>{detection==='occlusion' ? '关闭咬合' : '查看咬合'}
@@ -5633,9 +5742,9 @@ export default function App() {
             <button disabled={locked||!!pendingEdit} onClick={showPair} className="motion-entry"
               title="模型开合、前伸与左右侧移">动态咬合</button>}
           {trimView && !direct && selected && <button className="primary-action" data-testid="design-btn"
+            title={'保存并生成 ' + tooth + ' 号牙冠' + (multiTooth ? '与牙模' : '')}
             disabled={locked || designDisabled} onClick={() => void runDesign()}>
-            {designBusy ? '生成中…' : (design || generatedForSelection.current) ? '保存并重新生成' :
-              '保存并生成 ' + tooth + ' 号牙冠' + (multiTooth ? '与牙模' : '')}
+            {designBusy ? '生成中…' : (design || generatedForSelection.current) ? '保存并重新生成' : '保存并生成'}
           </button>}
           {editing && !trimView && <button className="primary-action" disabled={locked || !crownBuffers || !!pendingEdit}
             data-testid="save-crown-draft" title="在此浏览器保存当前单冠及保护区，可从设计需求继续编辑。上下颌、牙模和撤销历史不随草稿保存。"

@@ -1,0 +1,153 @@
+/* Compact scan, result and camera controls for the floating left panel. */
+.studio .scan-layers {
+  padding: clamp(10px, 1vw, 19px);
+  color: #606d86;
+  border: 1px solid #edf0f5;
+  border-radius: 11px;
+  box-shadow: 0 4px 18px #2137630c;
+  overscroll-behavior: contain;
+  scrollbar-width: thin;
+}
+.scan-layers .layer-target,
+.scan-layers .layer-actions,
+.scan-layers .target-value,
+.scan-layers .layer-icon,
+.scan-layers .review-toggle,
+.scan-layers .build-from-scan {
+  display: flex;
+  align-items: center;
+}
+.scan-layers .layer-target {
+  border-bottom: 1px solid #d8dee8;
+  font-size: clamp(14px, .90vw, 17px);
+  gap: 9px;
+  padding-bottom: clamp(10px,.78vw,15px);
+  margin-bottom: 5px;
+}
+.scan-layers .layer-target > button:last-child { color: #6c7792; padding: 4px }
+.scan-layers .target-value {
+  margin-left:auto;
+  width:48%;
+  padding: 6px 11px;
+  background: #f7f9fd;
+  border:1px solid #e5eaf2;
+  border-radius: 5px;
+  justify-content:space-between;
+  color:#44536e;
+  min-height:34px;
+}
+.scan-layers .target-value svg { transform:rotate(90deg); color:#69758c }
+.scan-layers .dock-title { min-height: 31px; margin:0 0 5px; font-weight: 500; color:#62708a; font-size:clamp(13px,.78vw,15px) }
+.scan-layers .dock-title button { width: 28px; height: 28px; border-radius:5px }
+.scan-layers .layer-actions { gap: 2px }
+.scan-layers .layer-actions button:first-child { background: #edf2ff; color: #587de0 }
+.scan-layers .dock-title button[aria-expanded=true],
+.scan-layers .dock-title button:hover,
+.scan-layers .layer-target button:hover { background:#dfe8ff; color:#315dcd }
+.studio .scan-layers .layer {
+  min-height: clamp(36px,2.35vw,45px);
+  padding-inline: clamp(5px,.68vw,13px);
+  gap:clamp(5px,.62vw,12px);
+  margin: 0 0 6px;
+  background: #f7f8fb;
+  border-radius: 4px;
+}
+.studio .scan-layers .layer[data-layer=crown] { background:#ecf1ff }
+.studio .scan-layers .layer:hover { background: #edf2ff }
+.studio .scan-layers .layer.dim { opacity:1 }
+.scan-layers .layer button { position:relative; flex:0 0 24px; height:30px; color:#303b53 }
+.scan-layers .layer button:hover { color:#235ae2 }
+.scan-layers .layer kbd {
+  position:absolute;
+  top:-4px;
+  right:-8px;
+  border-radius: 2px;
+  padding: 1px 3px;
+  font:bold 9px/11px Arial,sans-serif;
+  background:#6186dc;
+  color:white;
+  pointer-events:none;
+}
+.scan-layers .layer-icon { width:38px; justify-content:center; flex:none; color:#6681af }
+.scan-layers .layer-icon b { border:1px solid #83a4dc; background:white; border-radius:38% 38% 48% 48%; padding:1px 5px; color:#4f6aa0 }
+.scan-layers .layer.dim :is(.layer-icon,span,button>svg) { opacity:.56 }
+.studio .scan-layers .layer input[type=range] { flex: 1 1 40%; width:0; margin:0 3px 0 0; height:4px }
+.scan-layers .layer input[type=range]::-webkit-slider-thumb {
+  height:14px;
+  width:14px;
+  border-color:#596881;
+}
+.scan-layers .layer input[type=range]::-webkit-slider-runnable-track { padding-block:6px }
+.scan-layers .layer.dim input { opacity:.60 }
+.studio .scan-layers .views {
+  display:grid;
+  grid-template-columns: repeat(6, minmax(0,1fr));
+  gap: 3px;
+  padding: 10px 0;
+  margin:10px 0 4px;
+  border-top:1px solid #d9dee8;
+  border-bottom:0;
+}
+.studio .scan-layers .views button { width:100%; height:30px; color:#6b7890 }
+.studio .scan-layers .views button:hover { color:#315dcd }
+.scan-layers .build-from-scan, .scan-layers .review-toggle {
+  color:#566886;
+  width:100%;
+  font-size:13px;
+  gap:8px;
+  min-height:36px;
+  border-radius:5px;
+  padding:6px 9px;
+  justify-content:flex-start;
+}
+.scan-layers .build-from-scan { color:#3965c4; background:#eef3ff }
+.scan-layers :is(.build-from-scan,.review-toggle) svg:last-child { margin-left:auto }
+.scan-layers .review-toggle[aria-expanded=true] svg { transform:rotate(90deg) }
+.scan-layers .review-toggle strong { color:#ac5029; font-size:12px }
+.scan-layers :is(.build-from-scan,.review-toggle):hover { background:#e8efff; color:#315dcd }
+.scan-layers .layer-options { padding:4px 0 8px; font-size:13px }
+.scan-layers .layer-options .tooth-list { padding:0; border:none }
+.scan-layers .layer-reports { border-top:1px solid #e4e8ef; padding-top:6px }
+.scan-layers .result-title:last-child { display:none }
+.margin-studio .margin-profile::before { display:none }
+.margin-help .shortcut-nudge {
+  position:absolute;
+  display:flex;
+  align-items:center;
+  bottom:56px;
+  right:-12px;
+  padding:9px 22px 9px 13px;
+  background:white;
+  box-shadow:0 3px 12px #31426519;
+  color:#46536b;
+  font-size:13px;
+  border-radius:4px;
+  white-space:nowrap;
+}
+.shortcut-nudge::after {
+  content:'';
+  position:absolute;
+  bottom:-5px;
+  right:24px;
+  width:11px;
+  height:11px;
+  transform:rotate(45deg);
+  background:white;
+}
+.shortcut-nudge button:last-child { position:absolute; right:3px; top:4px; border:1px solid #b5bbca; border-radius:50%; width:16px; height:16px }
+.shortcut-nudge button:hover { color:#335cf4 }
+@media (max-height:700px), (max-width:950px) {
+  .margin-help .shortcut-nudge { display:none }
+}
+.studio:has(.refine-dock .edit-card .margin-options) .shortcut-nudge,
+.studio:has(.refine-dock .edit-card .section) .shortcut-nudge { display:none }
+@media (max-width:1190px) {
+  .studio .scan-layers { padding:10px }
+  .studio .scan-layers .layer { gap:5px; padding:0 6px }
+  .scan-layers .layer-icon { width:30px }
+  .scan-layers .layer kbd { right:-6px }
+}
+@media (max-height:665px) {
+  .studio .scan-layers .views { margin:6px 0; padding-block:5px }
+  .studio .scan-layers .layer { min-height:32px; height:32px; margin:4px 0 }
+}

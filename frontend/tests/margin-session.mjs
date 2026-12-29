@@ -6,6 +6,8 @@ import { BufferAttribute, BufferGeometry, Group, Mesh, PerspectiveCamera, Vector
 import init, { demo_jaw, make_margin_tracer, open_mesh } from '../generated/wasm/aier_core.js';
 import { DentalCameraControls } from '../src/viewer/DentalCameraControls.ts';
 import { MarginProbe } from '../src/viewer/MarginProbe.ts';
+import { StrokeSampler, strokeMetric } from '../src/viewer/StrokeSampler.ts';
+import { redrawMargin, finalizeRedraw } from '../src/lib/marginRedraw.ts';
 import { marginHandles, MarginStroke, moveMarginAt, rememberMargin, restoreMargin } from '../src/lib/margin.ts';
 
 await init({module_or_path:readFileSync(new URL('../generated/wasm/aier_core_bg.wasm',import.meta.url))});
@@ -70,6 +72,28 @@ for (const code of [26,46]) {
     const p = new Vector3().fromArray(state.marginPoints,i*3).add(content.position).project(camera);
     return new Vector2(p.x,p.y);
   };
+  // Trace a curved section through the seam, using the actual screen-space
+  // hit tests, snap, redraw and WASM projection in the same order as Viewport.
+  state.marginTool = 'line';
+  const n = original.length/3, start = n-9;
+  const drag = {sample:start,start:probe.pick(screen(start)).point,loop:original};
+  const sampler = new StrokeSampler(screen(start),strokeMetric(camera,drag.start.clone().add(content.position)),0.08);
+  const path = [];
+  for(let j=1;j<=6;j++) {
+    const cursor = screen((start+j*3)%n).multiplyScalar(1-0.06*Math.sin(Math.PI*j/6));
+    sampler.append(cursor,point=>path.push(probe.inspect(point,drag,false,false).toArray()));
+    path.push(probe.inspect(cursor,drag).toArray());
+  }
+  const project = async points=>tracer.project_margin_edit(new Float64Array(original),new Float64Array(points));
+  const preview = await project(redrawMargin(original,start,path,axis));
+  const done = await finalizeRedraw(original,preview,axis,project);
+  assert.notDeepEqual(done.subarray(0,3),original.subarray(0,3));
+  assert.deepEqual(done.subarray(3*12,3*(n-12)),original.subarray(3*12,3*(n-12)));
+  for (let i=0;i<done.length;i+=3) {
+    if (done.subarray(i,i+3).some((v,j)=>v!==original[i+j]))
+      assert(tracer.surface_distance(...done.subarray(i,i+3))<0.00001);
+  }
+  console.log('PASS',code,'visible traced path with automatic snapping across seam');
   let history = {past:[],future:[]};
   const coverage = [];
   let maxDistance = 0;

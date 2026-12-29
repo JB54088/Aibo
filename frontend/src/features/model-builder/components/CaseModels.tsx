@@ -1,8 +1,7 @@
-import type { ReactNode } from 'react'
 import type { CaseModels } from '../hooks/useCaseModels'
 import type { Arch, Report } from '../types'
 import type { FitState } from '../geometry/crownFit'
-import { dieKey, names, printKey } from '../casePlan'
+import { names } from '../casePlan'
 import { pathText, volumeText } from '../format'
 import '../styles/caseModels.css'
 
@@ -44,8 +43,8 @@ function DieSummary({ report }: { report?: Report }) {
   </small>
 }
 
-export function ModelLayers({ models, row, adjust, edit, fit, overview, locked }: {
-  models: CaseModels; row: (key:string,label:string,icon:'arch'|'cube',initial?:number) => ReactNode
+export function ModelLayers({ models, adjust, edit, fit, overview, locked }: {
+  models: CaseModels
   adjust: (side: Arch) => void; edit: () => void; fit: () => void; overview: boolean; locked: boolean
 }) {
   const { plan, parts, layers, issue } = models
@@ -55,8 +54,6 @@ export function ModelLayers({ models, row, adjust, edit, fit, overview, locked }
     <div className="model-title"><strong>3D 模型</strong><button disabled={locked} onClick={edit}>修改需求</button></div>
     <p>{plan.range} · {plan.model}{plan.model !== '实心' && ' '+plan.wall+' mm'}<br/>{plan.base} · {plan.die}</p>
     {parts.map(({ arch, job }) => <div key={arch} data-testid={'print-'+arch}>
-      {overview && job.valid && row(printKey(arch), names[arch]+'牙模','arch')}
-      {overview && job.valid?.die && row(dieKey(arch), plan.die,'cube',plan.die === '额外代型' ? 0 : 100)}
       <div className="model-title" role="status">
         <span>{names[arch]} · {job.error ? '检查未通过' : job.valid?.report.baseNotice ? '备用实心牙模已封闭' :
           job.valid?.report.dieError ? '一体牙模已封闭' : job.valid ?

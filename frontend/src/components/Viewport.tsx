@@ -1,6 +1,7 @@
 import { useEffect, useRef } from 'react';
 import * as THREE from 'three';
 import { MarginProbe, type MarginScene } from '../viewer/MarginProbe';
+import { MarginTube } from '../viewer/MarginTube';
 import { DentalCameraControls } from '../viewer/DentalCameraControls';
 import { SurfacePicker } from '../viewer/SurfacePicker';
 import { PrintAssembly, type PrintLayer } from '../viewer/PrintAssembly';
@@ -57,7 +58,7 @@ interface ViewportProps {
   marginSnap: boolean;
   marginPending: boolean;
   sampleArch: boolean;
-  onMarginEnd: (cancelled: boolean) => void;
+  onMarginEnd: (cancelled: boolean, reason?: string) => void;
   /** 任务 6：边缘线编辑模式——即使牙冠不透明也强制显示边缘线与控制点 */
   marginEditMode: boolean;
   /** 牙冠当前算法就位原点（模型坐标，毫米），作为变换手柄的旋转/缩放枢轴 */
@@ -95,7 +96,7 @@ interface ViewportProps {
   onChannelPick?: (p: Point3) => void;
   onChannelTilt?: (tilt: Tilt) => void;
   onPickSeed?: (point: [number, number, number]) => void;
-  onMoveHandle: (pointIndex: number, point: [number, number, number]) => void;
+  onMoveHandle: (pointIndex: number, point: Point3, batch?: Point3[]) => void;
   onTransformChange: (t: CrownTransform) => void;
   onSculpt: (hit: Point3, delta: Point3, pick?: BrushPick, gesture?: [number,number]) => void;
   /** 一笔雕刻开始（按下）/结束（抬起），用于把多次形变合并为一条撤销记录 */
@@ -128,7 +129,8 @@ interface Live extends MarginScene {
   /** 雕刻笔刷光标 */
   brush: BrushPreview | null;
   modelRadius: number;
-  onMarginEnd: (cancelled: boolean) => void;
+  onMarginEnd: ViewportProps['onMarginEnd'];
+  cancelMargin?: () => void;
   crownOuterOffset: number;
   brushStamp: boolean;
   singleDab: boolean;
@@ -140,7 +142,7 @@ interface Live extends MarginScene {
   onChannelPick?: ViewportProps['onChannelPick'];
   onChannelTilt?: ViewportProps['onChannelTilt'];
   onPickSeed?: ViewportProps['onPickSeed'];
-  onMoveHandle: (pointIndex: number, point: [number, number, number]) => void;
+  onMoveHandle: ViewportProps['onMoveHandle'];
   onTransformChange: (t: CrownTransform) => void;
   onSculpt: ViewportProps['onSculpt'];
   onSculptStart: () => void;
@@ -287,7 +289,7 @@ export default function Viewport({
     reconBrushMode: false,
     onReconBrush: () => {},
   });
-  const lineRef = useRef<THREE.Mesh | null>(null);
+  const lineRef = useRef<MarginTube | null>(null);
   const focusRef = useRef<THREE.Mesh | null>(null);
   const sectionRef = useRef<THREE.LineSegments | null>(null);
   const probeRef = useRef<MarginProbe | null>(null);
@@ -305,6 +307,10 @@ export default function Viewport({
   // 原生指针事件读取最新回调
   useEffect(() => {
     const live = liveRef.current;
+    if (!marginEditMode || !marginPoints || marginTool !== live.marginTool) {
+      live.cancelMargin?.();
+      probeRef.current?.hide();
+    }
     live.marginPoints = marginPoints;
     live.marginAxis = marginAxis;
     live.marginHandles = marginHandles;
@@ -321,7 +327,6 @@ export default function Viewport({
     const changed = live.readings !== readings;
     if (changed && readingRef.current) readingRef.current.hidden = true;
     live.readings = readings;
-    if (!marginEditMode || !marginPoints) probeRef.current?.hide();
     live.onMarginEnd = onMarginEnd;
     live.onPickSeed = onPickSeed;
     live.onChannelPick = onChannelPick;
@@ -466,14 +471,6 @@ export default function Viewport({
     let lastPointer: MouseEvent | null = null;
     let pendingHover = false;
     live.onPrepared = () => { if (pendingHover) invalidate(); };
-    let pendingDrag: THREE.Vector2 | null = null;
-    const flushDrag = () => {
-      const drag = dragRef.current;
-      if (!drag || !pendingDrag) return;
-      const p = probe.inspect(pendingDrag, drag);
-      pendingDrag = null;
-      if (p) live.onMoveHandle(drag.sample, [p.x, p.y, p.z]);
-    };
     function draw() {
       frame = null;
       flushDrag();
@@ -512,11 +509,13 @@ export default function Viewport({
       }
       return hit;
     };
-    const dragRef: {
-      current: { sample: number; start: THREE.Vector3; origin: THREE.Vector2;
-        pointerId: number; loop: Float32Array;
-        offset: THREE.Vector2; moved: boolean } | null;
-    } = { current: null };
+    type MarginDrag = {
+      pointerId: number; sample: number; start: THREE.Vector3; loop: Float32Array;
+      origin: THREE.Vector2; offset: THREE.Vector2; moved: boolean;
+      last: THREE.Vector2; pending: THREE.Vector2[]; dirty: boolean;
+      previous: THREE.Vector3; sampler?: StrokeSampler; focus: THREE.Mesh | null;
+    };
+    const dragRef: { current: MarginDrag | null } = { current: null };
     const clickRef: { current: { x: number; y: number } | null } = { current: null };
     type Stroke = {
       pointerId: number; sampler: StrokeSampler; stamp: boolean; singleDab: boolean;
@@ -566,6 +565,66 @@ export default function Viewport({
       invalidate();
     };
     live.refreshHover = queueHover;
+    function closeDrag(cancelled: boolean, reason?: string) {
+      const drag = dragRef.current;
+      if (!drag) return;
+      dragRef.current = null;
+      controls.enabled = true;
+      if (renderer.domElement.hasPointerCapture(drag.pointerId)) renderer.domElement.releasePointerCapture(drag.pointerId);
+      if (cancelled || !lastPointer) hideHover();
+      else queueHover();
+      live.onMarginEnd(cancelled, reason);
+    }
+    live.cancelMargin = () => closeDrag(true);
+
+    // Accumulate coalesced pointer events before the next render. Raycast
+    // samples along the screen path, never interpolate across a hidden surface.
+    function advanceMargin(drag: MarginDrag, event: PointerEvent) {
+      const rect = renderer.domElement.getBoundingClientRect();
+      const append = (e: MouseEvent) => {
+        if (!drag.moved && Math.hypot(e.clientX-drag.origin.x, e.clientY-drag.origin.y)<2) return;
+        const next = toNdc(e, renderer, rect).add(drag.offset);
+        if (drag.last.equals(next)) return;
+        if (!(Math.abs(next.x)<=1 && Math.abs(next.y)<=1)) {
+          closeDrag(true);
+          return;
+        }
+        drag.moved = drag.dirty = true;
+        drag.sampler?.append(next, cursor => drag.pending.push(cursor));
+        drag.last.copy(next);
+      };
+      if (drag.sampler) for (const part of event.getCoalescedEvents?.() ?? []) {
+        append(part);
+        if (!dragRef.current) return;
+      }
+      append(event);
+    }
+    function flushDrag() {
+      const drag = dragRef.current;
+      if (!drag?.dirty) return;
+      drag.dirty = false;
+      if (!probe.enabled || live.focusObj !== drag.focus) return closeDrag(true);
+      if (!drag.sampler) {
+        const point = probe.inspect(drag.last,drag);
+        if (!point) return closeDrag(true,'控制点已离开可见牙面，已恢复原边缘线。');
+        live.onMoveHandle(drag.sample, point.toArray());
+        return;
+      }
+      const pending = drag.pending;
+      if (!pending.length || pending[pending.length-1].distanceToSquared(drag.last)>1e-16) pending.push(drag.last);
+      const batch: Point3[] = [];
+      for (let i=0; i<pending.length; i++) {
+        const hit = probe.inspect(pending[i],drag,false,i===pending.length-1);
+        // A large depth change across a 0.08 mm screen step can be a jump
+        // to a different tooth wall. Never bridge it with a fitted curve.
+        if (!hit || hit.distanceTo(drag.previous)>0.8)
+          return closeDrag(true,'重描跨过遮挡或离开牙面，已恢复原线。请旋转至可见角度后分段描画。');
+        batch.push(hit.toArray());
+        drag.previous.copy(hit);
+      }
+      pending.length = 0;
+      live.onMoveHandle(drag.sample, batch[batch.length-1], batch);
+    }
     controls.onNavigationChange = moving => {
       if (moving) hideHover();
       else queueHover();
@@ -683,8 +742,13 @@ export default function Viewport({
         const pick = probe.pick(cursor, touch);
         if (pick) {
           pendingHover = false;
+          const last = cursor.clone().add(pick.offset);
+          const sampler = st.marginTool === 'line'
+            ? new StrokeSampler(last, strokeMetric(camera,pick.point.clone().add(content.position)),0.08)
+            : undefined;
           dragRef.current = { sample: pick.sample, start: pick.point, offset: pick.offset,
-            pointerId: e.pointerId, loop: st.marginPoints!,
+            pointerId: e.pointerId, loop: st.marginPoints!, focus: st.focusObj,
+            sampler, last, pending: [], dirty: false, previous: pick.point.clone(),
             origin: new THREE.Vector2(e.clientX, e.clientY), moved: false };
           probe.inspect(cursor, undefined, touch);
           invalidate();
@@ -772,9 +836,7 @@ export default function Viewport({
         return;
       }
       if (drag.pointerId !== e.pointerId) return;
-      if (!drag.moved && Math.hypot(e.clientX - drag.origin.x, e.clientY - drag.origin.y) < 2) return;
-      drag.moved = true;
-      pendingDrag = toNdc(e, st.renderer).add(drag.offset);
+      advanceMargin(drag,e);
       invalidate();
     };
 
@@ -816,13 +878,11 @@ export default function Viewport({
         if (drag.pointerId !== e.pointerId) return;
         const end = toNdc(e, renderer);
         const cancel = e.type === 'pointercancel' || Math.abs(end.x) > 1 || Math.abs(end.y) > 1;
-        if (!cancel) flushDrag();
-        pendingDrag = null;
-        dragRef.current = null;
-        st.onMarginEnd(cancel);
-        if (st.controls) st.controls.enabled = true;
-        if (cancel || e.pointerType === 'touch') hideHover();
-        else queueHover();
+        if (!cancel) {
+          advanceMargin(drag,e);
+          flushDrag();
+        }
+        closeDrag(cancel);
         return;
       }
       if (st.sculptMode) return;
@@ -883,14 +943,7 @@ export default function Viewport({
       }
       const drag = dragRef.current;
       if (!drag || (event instanceof PointerEvent && event.pointerId !== drag.pointerId)) return;
-      dragRef.current = null;
-      pendingDrag = null;
-      hideHover();
-      controls.enabled = true;
-      if (renderer.domElement.hasPointerCapture(drag.pointerId)) {
-        renderer.domElement.releasePointerCapture(drag.pointerId);
-      }
-      liveRef.current.onMarginEnd(true);
+      closeDrag(true);
     };
 
     const onPointerLeave = () => {
@@ -938,6 +991,8 @@ export default function Viewport({
           crown: st.crownObj?.visible ?? false,
           hasInner: !!st.innerObj,
           hasCrown: !!st.crownObj,
+          marginVisible: !!lineRef.current?.visible,
+          handlesVisible: !!handleGroupRef.current?.visible,
         };
       },
       handleScreenPositions: () => {
@@ -1144,7 +1199,7 @@ export default function Viewport({
       window.removeEventListener('keydown', cancelDrag);
       renderer.domElement.removeEventListener('lostpointercapture', cancelDrag);
       delete (window as unknown as Record<string, unknown>).__aierViewport;
-      live.invalidate = live.onPrepared = live.refreshHover = undefined;
+      live.invalidate = live.onPrepared = live.refreshHover = live.cancelMargin = undefined;
       live.channel = undefined;
       renderer.domElement.removeEventListener('webglcontextrestored', invalidate);
       transformControls.removeEventListener('change', invalidate);
@@ -1256,39 +1311,25 @@ export default function Viewport({
     const content = live.content;
     if (!content) return;
 
-    if (lineRef.current) {
+    const count = marginPoints ? marginPoints.length/3 : 0;
+    if (lineRef.current && lineRef.current.count !== count) {
       content.remove(lineRef.current);
       lineRef.current.geometry.dispose();
-      (lineRef.current.material as THREE.Material).dispose();
+      lineRef.current.material.dispose();
       lineRef.current = null;
     }
-    if (handleGroupRef.current && (!marginPoints || live.handles.length !== marginHandles.length)) {
+    if (handleGroupRef.current && (count<3 || live.handles.length !== marginHandles.length)) {
       content.remove(handleGroupRef.current);
       disposeObject(handleGroupRef.current);
       handleGroupRef.current = null;
       live.handles = [];
     }
-    if (!marginPoints || marginPoints.length < 9) return;
-
-    const n = Math.floor(marginPoints.length / 3);
-    const loop: THREE.Vector3[] = [];
-    for (let i = 0; i < n; i++) {
-      loop.push(
-        new THREE.Vector3(marginPoints[i * 3], marginPoints[i * 3 + 1], marginPoints[i * 3 + 2]),
-      );
+    if (!marginPoints || count<3 || !Number.isInteger(count)) return;
+    if (!lineRef.current) {
+      lineRef.current = new MarginTube(count);
+      content.add(lineRef.current);
     }
-    const curve = new THREE.CatmullRomCurve3(loop, true, 'centripetal');
-    const perimeter = loop.reduce((sum, p, i) => sum + p.distanceTo(loop[(i + 1) % n]), 0);
-    const radius = THREE.MathUtils.clamp(perimeter * 0.0050, 0.065, 0.16);
-    const tubeGeo = new THREE.TubeGeometry(curve, Math.max(n * 2, 128), radius * 0.29, 8, true);
-    const tubeMat = new THREE.MeshBasicMaterial({
-      color: 0x2218c9, transparent: true, depthWrite: false,
-    });
-    const tube = new THREE.Mesh(tubeGeo, tubeMat);
-    content.add(tube);
-    lineRef.current = tube;
-
-    // Reuse the sphere buffers during a drag. Only the closed tube has to be rebuilt.
+    const radius = lineRef.current.update(marginPoints,marginAxis);
     if (!handleGroupRef.current) {
       const group = new THREE.Group();
       const geo = new THREE.SphereGeometry(1, 20, 14);
@@ -1305,11 +1346,11 @@ export default function Viewport({
     }
     for (const [index, i] of marginHandles.entries()) {
       const m = live.handles[index];
-      m.position.copy(loop[i]);
+      m.position.fromArray(marginPoints,i*3);
       m.userData.radius = radius;
     }
     probeRef.current?.syncHandles();
-  }, [marginPoints, marginHandles]);
+  }, [marginPoints, marginHandles, marginAxis]);
 
   // 内表面（真实算法：倒凹填补 + 粘接间隙 + 边缘封闭）
   useEffect(() => {
@@ -1469,9 +1510,9 @@ export default function Viewport({
       lineRef.current.renderOrder = marginView ? 25 : 5;
       lineRef.current.visible = !hide;
     }
-    if (handleGroupRef.current) handleGroupRef.current.visible = !hide && marginEditMode;
+    if (handleGroupRef.current) handleGroupRef.current.visible = !hide && marginEditMode && marginTool === 'point';
     if (seedRef.current) seedRef.current.visible = !hide && !!seed;
-  }, [showCrown, crown, crownXray, marginPoints, marginHandles, seed, marginEditMode, marginView, alpha.focus]);
+  }, [showCrown, crown, crownXray, marginPoints, marginHandles, seed, marginEditMode, marginTool, marginView, alpha.focus]);
 
   // The preparation and margin use the same parent and model coordinates.
   // Depth-test sample points; only the two endpoints stay visible through the die.
