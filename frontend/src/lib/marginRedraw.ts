@@ -35,13 +35,47 @@ function smoothstep(x:number) {
   return t*t*(3-2*t)
 }
 
-/** Rebuild from the immutable mouse-down loop, not the preceding preview.
- * Keep the sample count for project_margin_edit and keep the untouched
- * complement byte-identical. The WASM tracer handles final surface projection. */
-export function redrawMargin(source: Float32Array, start: number, path: readonly Point[], axis: number[]): Float32Array {
+// Follow the pencil on the circular arclength coordinate of the original
+// loop. Endpoints alone cannot distinguish a short correction, a major arc
+// or a complete lap. Crossings with the OLD loop do not end the stroke.
+function followRing(ring:Vector3[], d:number[], start:number, stroke:Vector3[], endSample?:number) {
+  const n=ring.length, circumference=d[n]
+  let last=start, progress=0
+  for (let j=1;j<stroke.length;j++) {
+    const p=stroke[j]
+    let next=last, best=p.distanceToSquared(ring[last])
+    for (let i=0;i<n;i++) {
+      const r=p.distanceToSquared(ring[i])
+      if (r<best) { next=i; best=r }
+    }
+    if (j===stroke.length-1 && endSample!==undefined &&
+        p.distanceTo(ring[endSample])<=0.35) next=endSample
+    const delta=d[next]-d[last]
+    progress+=delta-Math.round(delta/circumference)*circumference
+    last=next
+    if (Math.abs(progress)>circumference+0.35)
+      throw Error('这一笔超过一整圈，请在回到起笔处时松开。')
+  }
+  const direction=progress<0?-1:1
+  let span=Math.abs(progress)
+  // Close at the start if the pointer returns there within the pick radius.
+  const closed=span>circumference/2 && (last===start ||
+    (Math.abs(span-circumference)<=0.35 && stroke.at(-1)!.distanceTo(ring[start])<=0.22))
+  if (closed) { last=start; span=circumference }
+  const count=closed?n:((last-start)*direction+n)%n
+  if (span>circumference+1e-6) throw Error('请回到起笔处收线，避免重复描画。')
+  return {target:last,direction,span,count}
+}
+
+/** Splice the open pencil stroke only on release. Keep the sample count for
+ * project_margin_edit and keep the untouched complement byte-identical. */
+export function redrawMargin(source: Float32Array, start: number, path: readonly Point[], axis: number[],
+  endSample?:number): Float32Array {
   if (!path.length) return source
   const ring = frame(source,axis), n=ring.length
   if (!Number.isInteger(start) || start<0 || start>=n) throw Error('边缘线起点已变化，请重新描画。')
+  if (endSample!==undefined && (!Number.isInteger(endSample) || endSample<0 || endSample>=n))
+    throw Error('边缘线落点已变化，请重新描画。')
   const stroke = [ring[start]]
   let travel = 0
   for (const p of path) {
@@ -59,27 +93,21 @@ export function redrawMargin(source: Float32Array, start: number, path: readonly
   const circumference = d[n]
   if (circumference<1e-5) throw Error('边缘线长度无效。')
   const pitch = circumference/n
-  // Locate the other end by physical distance, not the number of samples.
-  // The original loop can have an arbitrary seam and uneven point spacing.
-  let target=start
-  for (let i=0;i<n;i++) {
-    if (end.distanceToSquared(ring[i])<end.distanceToSquared(ring[target])) target=i
-  }
-  const delta = d[target]-d[start]
-  const arc = delta-Math.round(delta/circumference)*circumference
-  const span = Math.abs(arc)
+  const {target,span,direction,count}=followRing(ring,d,start,stroke,endSample)
   const offset = end.clone().sub(ring[target])
-  if (offset.length()>2.5 || span>circumference*0.46 || travel>circumference*0.65)
-    throw Error('单次重描范围过大，请沿边缘线分段描画。')
+  if (offset.length()>2.5) throw Error('落点离原边缘线过远，请接回蓝线后松开。')
   if (travel>2*span+2*offset.length()+0.75) throw Error('描画轨迹折返过多，请沿同一方向重描。')
 
   // A short drag normal to the margin remains a push/pull. As the user
   // follows the line, replace the actual traced arc, including any bends.
-  const direction = arc<0 ? -1 : 1
-  const count = ((target-start)*direction+n)%n
   if (count<3 || span<Math.max(0.28,0.6*offset.length()))
     return moveMarginAt(source,marginHandles(n),start,end.toArray(),'line')
 
+  const reconnect = offset.length()<=Math.max(pitch,0.10) ||
+    ((target===endSample || count===n) && offset.length()<=0.35)
+  if (!reconnect && circumference-span<=Math.max(0.5,1.6*offset.length())+pitch)
+    throw Error('请将细线接回蓝色边缘线，画整圈时在起点松开。')
+  if (reconnect) stroke[stroke.length-1]=ring[target]
   const index = (i:number)=>(start+direction*i+n)%n
   const step = Math.min(0.1,Math.max(0.035,pitch*0.75))
   const samples = resample(stroke, Math.max(3,Math.ceil(travel/step)))
@@ -102,7 +130,6 @@ export function redrawMargin(source: Float32Array, start: number, path: readonly
   })
   const curve = resample(filtered,count)
   const join = Math.min(0.4,span/3)
-  const reconnect = offset.length()<=Math.max(pitch,0.10)
   for (let i=1;i<=count;i++) {
     const s=span*i/count
     const weight=smoothstep(s/join)*(reconnect ? smoothstep((span-s)/join) : 1)

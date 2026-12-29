@@ -53,6 +53,10 @@ export class MarginProbe {
     return st.marginEditMode && !!st.marginPoints && !!st.focusObj?.visible && !!st.marginAxis;
   }
 
+  get sectionVisible() {
+    return this.trace.visible && !this.lens.hidden;
+  }
+
   private surface(object: THREE.Mesh) {
     return getSurface(object.geometry);
   }
@@ -192,7 +196,9 @@ export class MarginProbe {
     }
     attr.needsUpdate = true;
     this.trace.geometry.setDrawRange(0, profile.length);
-    this.draw(profile, hit, axis, outward, normal, active >= 0 ? position : null);
+    // In freehand mode the old margin stays put. The red marker shows
+    // its section crossing while the yellow pointer follows the pencil.
+    this.draw(profile, hit, axis, outward, normal, active >= 0 && st.marginTool === 'point' ? position : null);
     return position;
   }
 

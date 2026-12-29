@@ -384,7 +384,7 @@ export default function App() {
   const marginStroke = useRef<MarginStroke | null>(null);
   // Keep previews out of the committed rim used for generation, surveys and print jobs.
   const [rimPreview, setRimPreview] = useState<Float32Array | null>(null);
-  const ink = useRef<{ start: number; axis: number[]; path: [number,number,number][]; error?: string } | null>(null);
+  const ink = useRef<{ start: number; axis: number[]; path: [number,number,number][] } | null>(null);
   const generatedForSelection = useRef(false);
   const [projectingMargin, setProjectingMargin] = useState(false);
   const [marginMeta, setMarginMeta] = useState<MarginMeta | null>(null);
@@ -468,6 +468,7 @@ export default function App() {
   // 数据修整：边缘线编辑模式
   const [marginTool, setMarginTool] = useState<MarginTool>('line');
   const [marginSnap, setMarginSnap] = useState(true);
+  const [lineSnap, setLineSnap] = useState(false);
   const [marginExtras, setMarginExtras] = useState(false);
   const initialMargin = useRef<Float32Array | null>(null);
   // 数据修整：就位道
@@ -3125,7 +3126,7 @@ export default function App() {
       marginStroke.current = new MarginStroke(origin,
         after => client.call<Float32Array>('project_margin_edit', { before: origin, after }),
         points => {
-          if (version !== marginVersionRef.current) return;
+          if (version !== marginVersionRef.current || ink.current) return;
           setRimPreview(points);
         });
     }
@@ -3138,33 +3139,27 @@ export default function App() {
       const last = trace.path.at(-1);
       if (!last || point.some((v,i)=>v!==last[i])) trace.path.push(point);
     }
-    try {
-      const next = redrawMargin(origin,trace.start,trace.path,trace.axis);
-      trace.error = undefined;
-      marginStroke.current.update(next);
-    } catch (error) {
-      // A rejected last sample must never commit an older, shorter preview.
-      trace.error = error instanceof Error ? error.message : String(error);
-    }
+    // Viewport draws an independent, open surface stroke. Leave the original
+    // loop intact until the pointer is released, including at crossings.
   };
 
-  const finishMarginDrag = async (cancelled: boolean, reason?: string) => {
+  const finishMarginDrag = async (cancelled: boolean, reason?: string, endSample?: number) => {
     const stroke = marginStroke.current;
     if (cancelled && reason) setMarginStatus(reason);
     if (!stroke) return;
     const origin = stroke.origin;
     const trace = ink.current;
-    if (cancelled || locked || trace?.error || origin !== marginPointsRef.current) {
+    if (cancelled || locked || origin !== marginPointsRef.current) {
       stroke.cancel();
       marginStroke.current = null;
       ink.current = null;
       setRimPreview(null);
-      if (!cancelled && trace?.error) setMarginStatus(trace.error);
       return;
     }
     const version = marginVersionRef.current;
     setProjectingMargin(true);
     try {
+      if (trace) stroke.update(redrawMargin(origin,trace.start,trace.path,trace.axis,endSample));
       let points = await stroke.finish();
       if (version !== marginVersionRef.current || stroke !== marginStroke.current) return;
       if (points.every((v, i) => v === origin[i])) return;
@@ -4444,7 +4439,7 @@ export default function App() {
                 tool === 'sink' ? sinkLayers[0] ? appliedSink?.before ?? marginPoints : null :
                 tool === 'margin' ? rimPreview ?? marginPoints : marginPoints}
               marginTool={marginTool}
-              marginSnap={marginSnap}
+              marginSnap={marginTool === 'point' ? marginSnap : lineSnap}
               marginPending={projectingMargin}
               marginHandles={handles}
               marginAxis={axis}
@@ -5117,18 +5112,23 @@ export default function App() {
                             点模式
                           </button>
                           <button type="button" aria-pressed={marginTool === 'line'}
-                            title="沿牙面描画，替换对应弧段" data-testid="margin-mode-line"
+                            title="从蓝线起笔，沿牙面画出细线，接回蓝线后松开。可画整圈。" data-testid="margin-mode-line"
                             onClick={() => { setMarginExtras(false); setMarginTool('line'); }}>
                             <Icon name="curve" size={18} />
                             线模式
                           </button>
-                        </div>
-                        {marginExtras && <div className="margin-options">
-                          <label title="靠近牙面折角时吸附，关闭后沿牙面微调">
+                          {marginTool === 'point' && <label title="拖动控制点时自动吸附到附近的牙面折角">
                             <input type="checkbox" checked={marginSnap} data-testid="margin-snap"
                               onChange={e => setMarginSnap(e.target.checked)} />
                             自动吸附
-                          </label>
+                          </label>}
+                        </div>
+                        {marginExtras && <div className="margin-options">
+                          {marginTool === 'line' && <label title="开启后细线会贴近牙面折角，点模式的设置单独保留">
+                            <input type="checkbox" checked={lineSnap} data-testid="line-snap"
+                              onChange={e => setLineSnap(e.target.checked)} />
+                            自动吸附
+                          </label>}
                           <button type="button" className="line-action" disabled={locked || !!pendingEdit}
                             aria-pressed={detection === 'occlusion'} onClick={checkOcclusion}>
                             <Icon name="inspect" size={16}/>{detection === 'occlusion' ? '关闭咬合' : '查看咬合'}

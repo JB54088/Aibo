@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import { BoxGeometry, Group, Mesh, PerspectiveCamera, Vector2, Vector3 } from 'three';
 import { MarginProbe } from '../src/viewer/MarginProbe.ts';
 import { MarginTube } from '../src/viewer/MarginTube.ts';
+import { MarginInk } from '../src/viewer/MarginInk.ts';
 
 const arcs = [], strokes = [];
 const context = {
@@ -89,6 +90,29 @@ checkLayout(1920,830,330,346);
 checkLayout(1280,615,245,280);
 checkLayout(1275,548,264,300);
 checkLayout(462,520,0,0);
+scene.marginTool='line';
+scene.marginSnap=false;
+const start=new Vector3(7.94,3,1);
+const pencil=probe.inspect(cursor(2.55),{sample:0,start,loop:scene.marginPoints});
+assert.ok(probe.sectionVisible && strokes.includes('#171d25') && strokes.includes('#ffdf19'));
+assert.ok(arcs[0][0]>130,'the original rim marker must stay separate from the pencil');
+assert.ok(Math.abs(pencil.x-7.55)<1e-6);
+const ink=new MarginInk();
+ink.append(start,[[7.55,3,1]]);
+const tail=Array.from({length:660},(_,i)=>[7.55,3+i/1000,1]);
+ink.append(pencil,tail);
+assert.equal(ink.geometry.instanceCount,661);
+const edge=i=>new Vector3().fromBufferAttribute(ink.geometry.getAttribute('instanceStart'),i);
+assert.ok(edge(0).distanceTo(start)<1e-5 && edge(1).distanceTo(pencil)<1e-5);
+assert.ok(new Vector3().fromBufferAttribute(ink.geometry.getAttribute('instanceEnd'),660)
+  .distanceTo(new Vector3(...tail.at(-1)))<1e-5);
+ink.reset();
+assert.ok(!ink.visible && !ink.geometry.instanceCount);
+ink.append(pencil,[start.toArray()]);
+assert.equal(ink.geometry.instanceCount,1);
+assert.ok(edge(0).distanceTo(pencil)<1e-5);
+ink.geometry.dispose();
+ink.material.dispose();
 scene.focusObj.visible = false;
 assert.equal(probe.pick(cursor(2.94)),null);
 probe.dispose();

@@ -2,6 +2,7 @@ import { useEffect, useRef } from 'react';
 import * as THREE from 'three';
 import { MarginProbe, type MarginScene } from '../viewer/MarginProbe';
 import { MarginTube } from '../viewer/MarginTube';
+import { MarginInk } from '../viewer/MarginInk';
 import { DentalCameraControls } from '../viewer/DentalCameraControls';
 import { SurfacePicker } from '../viewer/SurfacePicker';
 import { PrintAssembly, type PrintLayer } from '../viewer/PrintAssembly';
@@ -58,7 +59,7 @@ interface ViewportProps {
   marginSnap: boolean;
   marginPending: boolean;
   sampleArch: boolean;
-  onMarginEnd: (cancelled: boolean, reason?: string) => void;
+  onMarginEnd: (cancelled: boolean, reason?: string, endSample?: number) => void;
   /** 任务 6：边缘线编辑模式——即使牙冠不透明也强制显示边缘线与控制点 */
   marginEditMode: boolean;
   /** 牙冠当前算法就位原点（模型坐标，毫米），作为变换手柄的旋转/缩放枢轴 */
@@ -468,6 +469,8 @@ export default function Viewport({
 
     const probe = new MarginProbe(live, content, camera, renderer.domElement);
     probeRef.current = probe;
+    const ink = new MarginInk();
+    content.add(ink);
     let lastPointer: MouseEvent | null = null;
     let pendingHover = false;
     live.onPrepared = () => { if (pendingHover) invalidate(); };
@@ -568,18 +571,22 @@ export default function Viewport({
     function closeDrag(cancelled: boolean, reason?: string) {
       const drag = dragRef.current;
       if (!drag) return;
+      const anchor = !cancelled && drag.sampler && drag.moved ? probe.pick(drag.last) : null;
+      ink.reset();
       dragRef.current = null;
       controls.enabled = true;
       if (renderer.domElement.hasPointerCapture(drag.pointerId)) renderer.domElement.releasePointerCapture(drag.pointerId);
       if (cancelled || !lastPointer) hideHover();
       else queueHover();
-      live.onMarginEnd(cancelled, reason);
+      live.onMarginEnd(cancelled, reason, anchor?.sample);
+      invalidate();
     }
     live.cancelMargin = () => closeDrag(true);
 
     // Accumulate coalesced pointer events before the next render. Raycast
     // samples along the screen path, never interpolate across a hidden surface.
     function advanceMargin(drag: MarginDrag, event: PointerEvent) {
+      lastPointer = event.pointerType === 'touch' ? null : event;
       const rect = renderer.domElement.getBoundingClientRect();
       const append = (e: MouseEvent) => {
         if (!drag.moved && Math.hypot(e.clientX-drag.origin.x, e.clientY-drag.origin.y)<2) return;
@@ -613,6 +620,7 @@ export default function Viewport({
       const pending = drag.pending;
       if (!pending.length || pending[pending.length-1].distanceToSquared(drag.last)>1e-16) pending.push(drag.last);
       const batch: Point3[] = [];
+      const previous = drag.previous.clone();
       for (let i=0; i<pending.length; i++) {
         const hit = probe.inspect(pending[i],drag,false,i===pending.length-1);
         // A large depth change across a 0.08 mm screen step can be a jump
@@ -623,6 +631,7 @@ export default function Viewport({
         drag.previous.copy(hit);
       }
       pending.length = 0;
+      ink.append(previous,batch);
       live.onMoveHandle(drag.sample, batch[batch.length-1], batch);
     }
     controls.onNavigationChange = moving => {
@@ -746,7 +755,9 @@ export default function Viewport({
           const sampler = st.marginTool === 'line'
             ? new StrokeSampler(last, strokeMetric(camera,pick.point.clone().add(content.position)),0.08)
             : undefined;
-          dragRef.current = { sample: pick.sample, start: pick.point, offset: pick.offset,
+          // The pencil starts on the picked edge but then follows the actual
+          // cursor. Only a control handle keeps its original grab offset.
+          dragRef.current = { sample: pick.sample, start: pick.point, offset: sampler ? new THREE.Vector2() : pick.offset,
             pointerId: e.pointerId, loop: st.marginPoints!, focus: st.focusObj,
             sampler, last, pending: [], dirty: false, previous: pick.point.clone(),
             origin: new THREE.Vector2(e.clientX, e.clientY), moved: false };
@@ -992,6 +1003,8 @@ export default function Viewport({
           hasInner: !!st.innerObj,
           hasCrown: !!st.crownObj,
           marginVisible: !!lineRef.current?.visible,
+          inkSegments: ink.visible ? ink.geometry.instanceCount : 0,
+          sectionVisible: probe.sectionVisible,
           handlesVisible: !!handleGroupRef.current?.visible,
         };
       },

@@ -62,6 +62,12 @@
   gap: 10px;
   font-size: 13px;
 }
+.refine-dock .margin-modes:has(label) {
+  grid-template-columns: repeat(2,minmax(0,88px)) max-content;
+  column-gap: clamp(5px,.5vw,10px);
+}
+.refine-dock .margin-modes label { display:flex; align-items:center; gap:6px; font-size:13px }
+.refine-dock .margin-modes input { width:17px; height:17px; accent-color:#567de8 }
 .refine-dock .margin-modes button,
 .refine-dock .trim-content .brush-grid button {
   height: 50px;

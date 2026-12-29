@@ -291,7 +291,11 @@ function pickedPoint(crown,[face,...weights]) {
   send('pointerdown',...screen(2,0),{buttons:1});
   send('pointermove',...screen(2.2,.1),{buttons:1});
   frame();
+  assert.ok(api.visibility().inkSegments>1 && api.visibility().marginVisible,
+    'the open pencil and original loop should both be visible before release');
+  assert.ok(api.visibility().sectionVisible,'red surface trace and black profile should stay visible');
   send('pointerup',...screen(3.2,.1));
+  assert.equal(api.visibility().inkSegments,0);
   assert.equal(ends.at(-1).cancel,true);
   assert.match(ends.at(-1).reason,/牙面/);
   for (const type of ['blur','lostpointercapture','pointercancel','keydown']) {
@@ -300,6 +304,7 @@ function pickedPoint(crown,[face,...weights]) {
     frame();
     if (type==='keydown') window.dispatchEvent(Object.assign(new KeyboardEvent(type),{key:'Escape'}));
     else send(type);
+    assert.equal(api.visibility().inkSegments,0,'cancelled strokes must not leave any ink');
     send('pointerup',...screen(2.5,.15));
   }
   assert.deepEqual(ends.map(e=>e.cancel),[false,true,true,true,true,true]);

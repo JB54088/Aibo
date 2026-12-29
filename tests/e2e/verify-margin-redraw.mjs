@@ -22,6 +22,7 @@ const id=key=>page.getByTestId(key)
 const snap=async key=>{if(out) await page.screenshot({path:join(out,key+'.png')})}
 const waitFrame=async()=>page.evaluate(()=>new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(()=>resolve(true)))))
 const points=()=>page.evaluate(()=>window.__aierState().marginPoints)
+const visibility=()=>page.evaluate(()=>window.__aierViewport.visibility())
 const screen=()=>page.evaluate(()=>{
  const pts=window.__aierState().marginPoints
  return Array.from({length:pts.length/3},(_,i)=>window.__aierViewport.modelScreenPoint(pts.slice(i*3,i*3+3)))
@@ -71,6 +72,86 @@ function diff(a,b){
  return {count:d.filter(x=>x>0).length,peak:Math.max(...d)}
 }
 
+// Replay the long stroke in the reference: the pencil crosses the old
+// contour, runs past the halfway point, then comes back to the very start.
+async function verifyLoop(tooth,before) {
+ const pts=await screen(), n=pts.length, first=17
+ const center=[0,1].map(k=>pts.reduce((s,p)=>s+p[k],0)/n)
+ const path=Array.from({length:81},(_,i)=>{
+   const t=i/80, p=pts[(first+Math.round(t*n))%n]
+   const delta=Math.sin(t*Math.PI)*(tooth===46 ? -0.045 : 0.065*Math.cos(3*Math.PI*t))
+   return p.map((v,k)=>v+(v-center[k])*delta)
+ })
+ await page.mouse.move(...path[0])
+ await waitFrame()
+ await page.mouse.down()
+ let segments=0
+ for(let i=1;i<path.length;i++){
+   await page.mouse.move(...path[i])
+   if(![12,45,75].includes(i)) continue
+   await waitFrame()
+   const v=await visibility()
+   assert.ok(v.marginVisible && !v.handlesVisible && v.sectionVisible && v.inkSegments>segments,
+     'original rim, increasing pencil length and both sections expected at step '+i)
+   segments=v.inkSegments
+   assert.deepEqual(await points(),before)
+   assert.ok(await id('margin-undo').isDisabled())
+   await snap(tooth+'-loop-'+i)
+ }
+ await page.mouse.up()
+ await page.waitForFunction(()=>document.querySelector('[data-testid=margin-undo]:enabled, [data-testid=margin-status]'),undefined,{timeout:5000})
+ assert.equal((await visibility()).inkSegments,0)
+ const edited=await points()
+ const {count}=diff(before,edited)
+ assert.ok(count>n*0.9 && edited.every(Number.isFinite),'full stroke did not commit: '+await id('margin-status').allTextContents())
+ assert.deepEqual(edited.slice(first*3,first*3+3),before.slice(first*3,first*3+3))
+ await snap(tooth+'-loop-result')
+ await id('margin-undo').click()
+ await waitFrame()
+ assert.deepEqual(await points(),before)
+ assert.ok(await id('margin-undo').isDisabled())
+ console.log('PASS',tooth,'open pencil, sections and full loop',count,'changed samples, single undo')
+}
+
+async function verifyPointMode(tooth,before) {
+ await btn('点模式').click()
+ await page.waitForFunction(()=>window.__aierViewport.visibility().handlesVisible)
+ const snapBox=page.locator('.margin-modes [data-testid=margin-snap]')
+ assert.ok(await snapBox.isVisible() && await snapBox.isChecked())
+ if(tooth>=40){
+   const [x,y]=await page.evaluate(()=>window.__aierViewport.handleScreenPositions()[2])
+   await page.mouse.move(x,y)
+   await page.mouse.down()
+   await page.mouse.move(x+12,y+5,{steps:6})
+   await waitFrame()
+   const v=await visibility()
+   assert.ok(v.handlesVisible && v.sectionVisible && !v.inkSegments)
+   await snap(tooth+'-point-drag')
+   await page.keyboard.press('Escape')
+   await page.mouse.up()
+   await waitFrame()
+   assert.deepEqual(await points(),before)
+ }
+ await snap(tooth+'-points')
+ await snapBox.uncheck()
+ await btn('线模式').click()
+ assert.equal(await snapBox.count(),0)
+ await btn('边缘线详情').click()
+ assert.equal(await id('line-snap').isChecked(),false)
+ await id('line-snap').check()
+ await btn('点模式').click()
+ assert.equal(await snapBox.isChecked(),false)
+ await snapBox.check()
+ await btn('线模式').click()
+ await btn('边缘线详情').click()
+ assert.ok(await id('line-snap').isChecked())
+ await id('line-snap').uncheck()
+ await btn('边缘线详情').click()
+ await page.waitForFunction(()=>!window.__aierViewport.visibility().handlesVisible)
+ assert.deepEqual(await points(),before)
+ console.log('PASS',tooth,'inline point snap and independent line preferences')
+}
+
 // Optional full workflow on the lower arch. Compare the committed coordinates
 // rather than a screenshot, both on the overview and after reopening the editor.
 async function verifyRegeneration(tooth, before) {
@@ -117,6 +198,7 @@ try{
    await page.keyboard.press('f')
    await page.waitForFunction(()=>window.__aierViewport.visibility().marginVisible)
    await snap(tooth+'-base')
+   if(tooth>=40) await verifyLoop(tooth,before)
    // Hover must acquire a visible arc before pressing. Hidden arcs may only
    // become editable after rotation and a blocked path must keep the old rim.
    let completed=false
@@ -152,12 +234,7 @@ try{
      break
    }
    assert.ok(completed,'no visible local redraw committed')
-   await btn('点模式').click()
-   await page.waitForFunction(()=>window.__aierViewport.visibility().handlesVisible)
-   await snap(tooth+'-points')
-   await btn('线模式').click()
-   await page.waitForFunction(()=>!window.__aierViewport.visibility().handlesVisible)
-   assert.deepEqual(await points(),before)
+   await verifyPointMode(tooth,before)
    await btn('折叠图层').click()
    await btn('展开图层').click()
    await btn('快捷操作说明').click()

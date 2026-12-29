@@ -59,10 +59,27 @@ test('沿线重描结束在旧轮廓外时局部接回，短距离径向手势�
   assert.equal(redrawMargin(ring,20,[at(ring,20)],z),ring)
 })
 
+test('自由笔保留跨过原线的轨迹，支持正反向半圈、大弧和整圈，不会用较短的补弧代替',()=>{
+  for (const sign of [-1,1]) for (const count of [120,178,231,240]) {
+    const start=193
+    const atIndex=i=>(start+i*sign+n)%n
+    const path=arc(start,count,sign)
+    const next=redrawMargin(ring,start,path,z,atIndex(count))
+    validateRedraw(ring,next,z)
+    assert.deepEqual(at(next,start),at(ring,start))
+    for (let i=count;i<n;i++) assert.deepEqual(at(next,atIndex(i)),at(ring,atIndex(i)))
+    const radius=i=>Math.hypot(...at(next,atIndex(Math.round(count*i))).slice(0,2))
+    assert.ok(radius(.25)>4.29)
+    assert.ok(radius(.75)<3.71)
+  }
+  assert.throws(()=>redrawMargin(ring,0,arc(0,n+20),z),/整圈/)
+  assert.throws(()=>redrawMargin(ring,0,arc(0,40),z,n),/落点/)
+})
+
 test('拒绝跳到另一侧、非有限命中点、局部塌陷及新增交叉，旧异常不阻断另一侧重描',()=>{
   assert.throws(()=>redrawMargin(ring,0,[point(n/2)],z),/跨越/)
   assert.throws(()=>redrawMargin(ring,0,[[NaN,0,0]],z),/牙面/)
-  assert.throws(()=>redrawMargin(ring,0,arc(0,120),z),/范围/)
+  assert.throws(()=>redrawMargin(ring,0,[...arc(0,40),...arc(40,40,-1)],z),/折返/)
   const folded=ring.slice()
   folded.set(at(ring,11),30)
   assert.throws(()=>validateRedraw(ring,folded,z),/重合点|折返/)
