@@ -1062,6 +1062,7 @@ export default function Viewport({
         }
         return {
           crownColored: !!crownMat?.vertexColors,
+          scanColorCount: st.meshObj?.geometry.getAttribute('color')?.count ?? 0,
           crownColorCount: crownGeo?.getAttribute('color')?.count ?? 0,
           focusColored: !!focusMat?.vertexColors,
           focusColorCount: focusGeo?.getAttribute('color')?.count ?? 0,

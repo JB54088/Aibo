@@ -3,6 +3,7 @@ import { createPortal } from 'react-dom'
 import { defaults, type Arch, type Options, type Finish, type XY } from '../types'
 import { useBuilder, type Builder } from '../hooks/useBuilder'
 import type { Plan } from '../../../lib/prescription'
+import { scanTexture } from '../../../lib/scanSelection'
 import type { Assignment } from '../scanAssignment'
 import type { CaseModels } from '../hooks/useCaseModels'
 import { volumeText } from '../format'
@@ -102,6 +103,8 @@ function Jaw({ job, visible, fit, raw }: { job: Builder; visible: boolean; fit?:
       <section>
         <h3>{names[arch]}口扫 · 当前病例</h3>
         <div className="mb-name" title={name}>{name || '未选择文件'}</div>
+        {preview?.colors && <p data-testid="mb-scan-color">口扫原色 · {info?.colorSource} · STL 仅保留几何</p>}
+        {info?.colorWarning && <p role="status">{info.colorWarning}，口扫使用单色显示。</p>}
         {report?.baseNotice && <p role="status"><strong>{report.baseNotice}</strong></p>}
         {info && <p>原始 {info.original.toLocaleString()} 面 · 移除 {info.removed} 面 · 补 {info.patched} 面
           {info.repaired > 0 && <strong>已局部修复 {info.repaired} 个自交顶点，位移 ≤ 0.10 mm，请复核。</strong>}</p>}
@@ -268,19 +271,19 @@ function Jaw({ job, visible, fit, raw }: { job: Builder; visible: boolean; fit?:
 
 // A raw print needs no FDI identification, jaw-to-jaw transform or margin.
 // Each worker only sees its own user-assigned original scan.
-function useRawJaw(arch:Arch, files:File[], map:Assignment, plan:Plan) {
+function useRawJaw(arch:Arch, files:File[], map:Assignment, plan:Plan, images?:File[]) {
   const file=files[map[arch]]
-  const job=useMemo(()=>file ? { file, tooth:0, sample:false,
+  const job=useMemo(()=>file ? { file, texture:scanTexture(file,images ?? []), tooth:0, sample:false,
     initial:printOptions({...plan,range:'全颌',die:'一体代型'},false,undefined,[]) } : undefined,
-    [file,plan])
+    [file,images,plan])
   return useBuilder(arch,files,job)
 }
 
-export function ScanPrint({files,map,plan,close}: {
-  files:File[]; map:Assignment; plan:Plan; close:()=>void
+export function ScanPrint({files,images,map,plan,close}: {
+  files:File[]; images?:File[]; map:Assignment; plan:Plan; close:()=>void
 }) {
-  const upper=useRawJaw('upper',files,map,plan)
-  const lower=useRawJaw('lower',files,map,plan)
+  const upper=useRawJaw('upper',files,map,plan,images)
+  const lower=useRawJaw('lower',files,map,plan,images)
   const parts=[upper,lower].filter(job=>map[job.arch]>=0).map(job=>({arch:job.arch,job}))
   return <PrintDialog parts={parts} initial={parts[0].arch} close={close} title="完整口扫 · 一体牙模" raw />
 }

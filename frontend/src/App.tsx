@@ -1,5 +1,5 @@
 import { patchColors, readReference, scanColors, type CaseReference } from './lib/scanCase';
-import { scanBundle, selectJawScans, selectPreparationScans } from './lib/scanSelection';
+import { scanBundle, scanTexture, selectJawScans, selectPreparationScans } from './lib/scanSelection';
 import { locatePreparation, preparationAxes } from './lib/preparationAxis';
 import { lazy, Suspense, useEffect, useMemo, useRef, useState } from 'react';
 import { MarginStroke, marginHandles, moveMarginAt, rememberMargin, restoreMargin, type MarginHistory } from './lib/margin';
@@ -283,12 +283,14 @@ export default function App() {
   // The pending chooser is cleared on submit. Print jobs retain exactly the
   // scan files successfully opened by the crown worker, in source order.
   const [caseFiles, setCaseFiles] = useState<File[]>([]);
+  const [caseImages, setCaseImages] = useState<File[]>([]);
   const [adjustArch, setAdjustArch] = useState<Arch>();
   const [pendingCase, setPendingCase] = useState<{
     reference?:CaseReference; referenceIssue?:string; images:File[]; crown?:File; bites?:number; skipped?:number; cadResults?:number
   }>({images:[]});
   const [caseRef,setCaseRef] = useState<CaseReference>();
   const [textureWarning,setTextureWarning] = useState('');
+  const [colorLabel,setColorLabel] = useState('');
   const [pairedCrown,setPairedCrown] = useState(false);
   const choiceId = useRef(0);
   const demoCrownFile = useRef<File | null>(null);
@@ -1136,6 +1138,9 @@ export default function App() {
     draftId.current = null;
     setSources([]);
     setCaseFiles([]);
+    setCaseImages([]);
+    setTextureWarning('');
+    setColorLabel('');
     setAdjustArch(undefined);
     setPatchFaces(undefined);
     setDentition(null);
@@ -1726,6 +1731,11 @@ export default function App() {
       ]);
       if (token !== pickTokenRef.current) return;
       const elapsedMs = performance.now() - started;
+      const appearance = await scanColors([...caseFiles, file],caseImages,result,result.sources);
+      if (token !== pickTokenRef.current) return;
+      result.scanColors = appearance.colors;
+      setTextureWarning(appearance.warning ?? '');
+      setColorLabel(appearance.label ?? '');
       setMesh(result);
       setSources(result.sources);
       setCaseFiles(prev => [...prev, file]);
@@ -2444,15 +2454,15 @@ export default function App() {
         result = combined;
       }
       const elapsedMs = performance.now() - started;
-      if (bundle?.images.length) {
-        try {
-          result.scanColors=await scanColors(entries,bundle.images,result);
-        } catch(e) {
-          setTextureWarning((e instanceof Error ? e.message : '纹理读取失败')+'，已使用单色显示。');
-        }
-      }
-      setSourceNames(entries.map((f) => f.name));
       if (token !== detectTokenRef.current) return;
+      const images = bundle?.images ?? [];
+      const appearance = await scanColors(entries,images,result,parts);
+      if (token !== detectTokenRef.current) return;
+      result.scanColors = appearance.colors;
+      setTextureWarning(appearance.warning ?? '');
+      setColorLabel(appearance.label ?? '');
+      setCaseImages(images);
+      setSourceNames(entries.map((f) => f.name));
       setSampleActive(example);
       setMesh(result);
       setSources(parts);
@@ -3335,7 +3345,7 @@ export default function App() {
         setDraftTooth(reference.tooth);
         if(draftMode==='prep') setDraft(d=>({...d,...reference.parameters}));
       }
-      const textures=images.filter(img=>!bites.some(f=>f.name+'.png'===img.name));
+      const textures=scans.map(f=>scanTexture(f,images)).filter((f):f is File=>!!f);
       setPendingCase({reference,referenceIssue,images:textures,crown,bites:bites.length,skipped,cadResults:ignored.length});
       setFiles(scans);
     } catch (e) {
@@ -3737,7 +3747,7 @@ export default function App() {
   }, [mesh, targetPoint, direct, focus, selected, patchFaces, sources, archOnly]);
   const models = useCaseModels(caseFiles, sources, tooth, archOnly ? {...plan,die:'一体代型'} : pendingModels ?? plan, sampleActive, targetPoint,
     direct ? null : marginPoints, prep, crownBuffers, inOverview || tool === 'export' || tool === 'result' || !!adjustArch,
-    direct ? null : axis, !!pendingModels, archOnly);
+    direct ? null : axis, !!pendingModels, archOnly, caseImages);
   // Only the assembly hides duplicate scans by default. Editing, contact
   // analysis and jaw motion retain their existing original-mesh inputs.
   const assembly = inOverview && !detection;
@@ -4300,6 +4310,7 @@ export default function App() {
           mode={draftMode}
           file={fileLabel}
           scanFiles={!useDemo && (draftMode === 'prep' || pendingCase.crown) ? files : undefined}
+          scanImages={pendingCase.images}
           referenceIssue={files.length ? pendingCase.referenceIssue : undefined}
           switchMode={(m) => {
             setDraftMode(m);
@@ -4462,6 +4473,8 @@ export default function App() {
                     'source' + i,
                     (models.parts.some(p => p.index === i)
                       ? names[models.parts.find(p => p.index === i)!.arch]+'口扫'
+                      : alignedJaws && !sampleActive
+                      ? (zCenters[i] > zCenters[1-i] ? '上颌口扫' : '下颌口扫')
                       : sourceNames[i]?.includes('mouth-upper')
                       ? '上颌'
                       : sourceNames[i]?.includes('mouth-lower')
@@ -4552,7 +4565,7 @@ export default function App() {
                 <small>冠颈部干涉在生成或调整开沟参数时核查，其余为生成时的采样结果。编辑后请重新检测。</small>
               </details>}
               {textureWarning && <p className="warn-box">{textureWarning}</p>}
-              {mesh?.scanColors && <p className="hint">扫描纹理 · 顶点采样</p>}
+              {mesh?.scanColors && <p className="hint" data-testid="scan-color">{colorLabel}</p>}
               {pairedCrown && <p className="warn-box">已关联双颌。导入冠未分内外面，检测取整冠顶点。</p>}
               {caseRef?.tooth===tooth && <details className="check-info">
                 <summary>病例记录 · {caseRef.margin.length/3} 点原线</summary>

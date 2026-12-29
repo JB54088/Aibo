@@ -196,7 +196,9 @@ impl ModelBuilder {
             .map(|&i| m.positions[i as usize])
             .collect();
         let scan_faces = m.triangles.len();
+        let frame_to_scan = DMat4::from_rotation_translation(q.inverse(), center);
         let info = json!({
+            "sourceToScan":frame_to_scan.to_cols_array(),
             "removed":removed, "patched":patched, "repaired":repair,
             "votes":votes, "closed":rim.is_empty(), "original":original,"peripheralOpening":has_opening,
             "peripheralCount":openings.len()
@@ -205,7 +207,7 @@ impl ModelBuilder {
         Ok(Self {
             source: m,
             edited,
-            frame_to_scan: DMat4::from_rotation_translation(q.inverse(), center),
+            frame_to_scan,
             field,
             has_opening,
             band_limit,

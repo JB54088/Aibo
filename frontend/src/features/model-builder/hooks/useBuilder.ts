@@ -56,6 +56,7 @@ export function useBuilder(arch: Arch, files: File[], request?: Job) {
   const latest = useRef(settings)
   latest.current = settings
   const file = job?.file
+  const texture = job?.texture
   const preparation = job?.preparation
   const focus = (item?: Job) => item?.sample && (item.tooth < 30 ? 'upper' : 'lower') === arch
     ? item.initial.finish.target?.point : undefined
@@ -63,7 +64,7 @@ export function useBuilder(arch: Arch, files: File[], request?: Job) {
   const focusKey = (point?: number[]) => point && sampleCell(point[0])+','+sampleCell(point[1])
   const cell = focusKey(sampleFocus)
   const current = !!file && loaded?.file === file && loaded.preparation === preparation &&
-    loaded.sample === job?.sample && focusKey(focus(loaded)) === cell
+    loaded.sample === job?.sample && loaded.texture === texture && focusKey(focus(loaded)) === cell
   const error = failure && (!failure.settings || failure.settings === settings) ? failure.message : ''
   const valid = current && !error && output?.requested === settings &&
     (!active.current || 'download' in active.current) ? output : undefined
@@ -83,7 +84,7 @@ export function useBuilder(arch: Arch, files: File[], request?: Job) {
       worker.current?.terminate()
       worker.current = null
     }
-  }, [file, sample, cell, revision, preparation])
+  }, [file, texture, sample, cell, revision, preparation])
 
   function build(w: Worker, attempt: BuildAttempt) {
     const options = attempt.recovery?.settings ?? attempt.requested
@@ -154,7 +155,7 @@ export function useBuilder(arch: Arch, files: File[], request?: Job) {
           }
         }
       }
-      const req: Request = { action: 'open', bytes, preparation, sample: sample ? arch : undefined, sampleFocus,
+      const req: Request = { action: 'open', bytes, texture, preparation, sample: sample ? arch : undefined, sampleFocus,
         kind: file.name.split('.').pop()!.toLowerCase(), id }
       w.postMessage(req, [bytes])
     } catch (e) {

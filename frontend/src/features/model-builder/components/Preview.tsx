@@ -101,6 +101,10 @@ function sceneFor(canvas: HTMLCanvasElement, select: (i: number) => void, locate
       if (current !== data) {
         const g = new T.BufferGeometry()
         g.setAttribute('position', new T.BufferAttribute(data.positions, 3))
+        if (data.colors) g.setAttribute('color', new T.BufferAttribute(data.colors, 3))
+        materials[0].vertexColors = !!data.colors
+        materials[0].color.set(data.colors ? 0xffffff : 0xf8d49a)
+        materials[0].needsUpdate = true
         g.setIndex(new T.BufferAttribute(data.indices, 1))
         g.computeVertexNormals()
         g.computeBoundingBox()

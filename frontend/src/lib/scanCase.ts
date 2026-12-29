@@ -1,4 +1,5 @@
 import type { Plan } from './prescription';
+import { scanTexture } from './scanSelection';
 import type { OpenStlResult } from '../workers/worker';
 
 type Point = [number, number, number];
@@ -61,58 +62,30 @@ export async function readReference(file: File): Promise<CaseReference> {
     modelOrigin:origin.every(Number.isFinite)? origin as Point : undefined};
 }
 
-// The scanner stores texture coordinates per triangle corner, including UV
-// seams. Sample them at the actual PLY indices without changing CAD topology.
-export async function scanColors(files:File[], images:File[], scan:OpenStlResult) {
-  const colors=new Float32Array(scan.positions.length);
-  const linear=Float32Array.from({length:256},(_,i)=>i<=10 ? i/3294.6 : ((i/255+0.055)/1.055)**2.4);
-  let offset=0;
-  for(const file of files) {
-    const image=images.find(f=>f.name.toLowerCase()===file.name.toLowerCase()+'.png');
-    if(!image) throw Error('请同时选择各颌对应的 .ply.png 纹理');
-    const data=await file.arrayBuffer();
-    const header=new TextDecoder('ascii').decode(data.slice(0,4096)).match(/^ply[\s\S]*?end_header\r?\n/)?.[0];
-    if(!header || !header.includes('format binary_little_endian') ||
-       !header.includes('property list uchar float texcoord') ||
-       (header.match(/^property /gm)?.length!==5)) throw Error('不支持此 PLY 纹理格式');
-    const n=Number(header.match(/element vertex (\d+)/)?.[1]);
-    const faces=Number(header.match(/element face (\d+)/)?.[1]);
-    if(!n || !faces || header.length+12*n+38*faces>data.byteLength || offset+n>colors.length/3)
-      throw Error('PLY 纹理索引与扫描不匹配');
-    const view=new DataView(data);
-    for(let i=0;i<3*n;i++){
-      if(view.getFloat32(header.length+4*i,true)!==scan.positions[3*offset+i])
-        throw Error('扫描顶点顺序已变化，不能加载纹理');
-    }
-    const bitmap=await createImageBitmap(image);
-    const canvas=document.createElement('canvas');
-    const w=canvas.width=bitmap.width, h=canvas.height=bitmap.height;
-    const ctx=canvas.getContext('2d',{willReadFrequently:true})!;
-    ctx.drawImage(bitmap,0,0);
-    bitmap.close();
-    const raw=ctx.getImageData(0,0,w,h).data;
-    canvas.width=canvas.height=1;
-    const weights=new Uint32Array(n);
-    for(let j=header.length+n*12,k=0;k<faces;k++,j+=38){
-      if(view.getUint8(j)!==3 || view.getUint8(j+13)!==6) throw Error('仅支持带 UV 的三角网格');
-      for(let t=0;t<3;t++){
-        const vi=view.getUint32(j+1+4*t,true);
-        const u=view.getFloat32(j+14+8*t,true),v=view.getFloat32(j+18+8*t,true);
-        if(vi>=n || u<0 || v<0 || u>1 || v>1 || !Number.isFinite(u+v)) continue;
-        const pixel=4*(Math.min(w-1,Math.floor(u*w))+w*Math.min(h-1,Math.floor((1-v)*h)));
-        if(!raw[pixel+3]) continue;
-        weights[vi]++;
-        for(let l=0;l<3;l++) colors[(vi+offset)*3+l]+=linear[raw[pixel+l]];
-      }
-    }
-    for(let k=0;k<n*3;k++) {
-      const weight=weights[Math.floor(k/3)];
-      colors[offset*3+k]=weight?colors[offset*3+k]/weight:0.65;
-    }
-    offset+=n;
-  }
-  if(offset*3!==colors.length) throw Error('纹理与扫描模型不匹配');
-  return colors;
+export type ScanColorRequest = {
+  files: { file: File; texture?: File; vertexCount: number }[]
+  positions: Float32Array
+}
+export type ScanColorReply = { colors?: Float32Array; label?: string; warning?: string }
+
+// One temporary worker per import. Never transfer the live CAD position
+// buffer or turn an appearance failure into a failed geometry import.
+export async function scanColors(files: File[], images: File[], scan: OpenStlResult,
+  parts: {vertexCount:number}[]): Promise<ScanColorReply> {
+  if (!files.some(f=>/\.ply$/i.test(f.name))) return {}
+  let worker: Worker | undefined
+  try {
+    if (files.length!==parts.length) throw Error()
+    const w = worker = new Worker(new URL('../workers/scanColorWorker.ts',import.meta.url), {type:'module'})
+    return await new Promise<ScanColorReply>((resolve,reject)=>{
+      w.onmessage = ({ data }: MessageEvent<ScanColorReply>)=>resolve(data)
+      w.onerror = w.onmessageerror = ()=>reject()
+      w.postMessage({ files:files.map((file,i)=>({file,texture:scanTexture(file,images),vertexCount:parts[i].vertexCount})),
+        positions:scan.positions } satisfies ScanColorRequest)
+    })
+  } catch {
+    return { warning:'口扫颜色读取失败，已使用单色显示。' }
+  } finally { worker?.terminate() }
 }
 
 export function patchColors(scan:OpenStlResult,part:OpenStlResult) {

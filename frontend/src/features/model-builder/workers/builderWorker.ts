@@ -1,8 +1,10 @@
 import init, { ModelBuilder } from '../../../../generated/wasm/aier_core.js'
 import { registeredFinish } from '../geometry/range'
-import type { Request, Reply, Geometry, Report } from '../types'
+import type { Request, Reply, Geometry, Report, Scan } from '../types'
+import { colorMapper, readAppearance } from '../../../lib/scanAppearance'
 
 let builder: ModelBuilder | undefined
+let mapColors: ReturnType<typeof colorMapper> | undefined
 let key = '', cachedReport = ''
 let approved = false, preparationVertices = 0
 let baseBytes: Uint8Array | undefined, dieBytes: Uint8Array | undefined
@@ -59,6 +61,17 @@ function send(message: Reply) {
       part.normals = n
     }
   }
+  if ('geometry' in message && mapColors) {
+    const transform = message.action === 'open' ? message.info.sourceToScan : message.report.toScan
+    try {
+      const colors = transform && mapColors(message.geometry.positions,transform)
+      if (colors) message.geometry.colors = colors
+    } catch {
+      // An optional preview attribute must not invalidate an audited solid.
+      mapColors = undefined
+    }
+    if (!message.geometry.colors && message.action === 'open') message.info.colorWarning = '口扫颜色无法与网格对齐'
+  }
   const buffers = 'geometry' in message ? Object.values(message.geometry).map(a => a.buffer)
     : 'bytes' in message ? [message.bytes.buffer] : []
   if ('die' in message && message.die) buffers.push(...Object.values(message.die).map(a => a.buffer))
@@ -83,6 +96,7 @@ self.onmessage = async ({ data }: MessageEvent<Request>) => {
       key = ''
       builder?.free()
       builder = undefined
+      mapColors = undefined
       let raw = new Uint8Array(data.bytes) as Uint8Array
       const edit = data.preparation
       preparationVertices = 0
@@ -97,7 +111,16 @@ self.onmessage = async ({ data }: MessageEvent<Request>) => {
         ? ModelBuilder.with_preparation(scan, data.kind, edit.ids, edit.before, edit.after, edit.vertexCount, edit.triangleCount)
         : new ModelBuilder(scan, data.kind)
       preparationVertices = edit?.ids.length ?? 0
-      send({ id, action, info: JSON.parse(builder.details()), geometry: read(builder) })
+      const info: Scan = JSON.parse(builder.details())
+      if (data.kind === 'ply' && !data.sample) {
+        const { cloud, warning } = await readAppearance(scan,data.texture)
+        if (cloud) {
+          mapColors = colorMapper(cloud)
+          info.colorSource = cloud.kind
+        }
+        info.colorWarning = warning
+      }
+      send({ id, action, info, geometry: read(builder) })
       return
     }
     if (!builder) throw Error('请先导入口扫文件')

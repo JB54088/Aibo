@@ -119,6 +119,7 @@ interface Props {
   choose: (n: number) => void;
   file: string;
   scanFiles?: File[];
+  scanImages?: File[];
   referenceIssue?: string;
   upload: () => void;
   importFolder: (files:File[]) => void;
@@ -143,6 +144,7 @@ export default function Requirements({
   choose,
   file,
   scanFiles,
+  scanImages,
   referenceIssue,
   upload,
   importFolder,
@@ -434,7 +436,7 @@ export default function Requirements({
                   type="button"
                   className="file-choice"
                   onClick={upload}
-                  title={file || (direct ? '可同时选择一个牙冠 STL 和已配准的上下颌 PLY' : '可同时选择上下颌 PLY、同名 .ply.png 和 .scanInfo')}
+                  title={file || (direct ? '可同时选择一个牙冠 STL 和已配准的上下颌 PLY' : '支持上下颌 PLY 内嵌 RGB 或同名 .ply.png 纹理，可附带 .scanInfo')}
                 >
                   <Icon name={file ? 'file' : 'upload'} />
                   <span>{file || (direct ? '选择牙冠文件' : '导入扫描模型')}</span>
@@ -447,7 +449,8 @@ export default function Requirements({
                     importFolder(Array.from(e.target.files ?? []));
                     e.target.value = '';
                   }} />
-                  <button type="button" className="link" disabled={pending} onClick={() => folder.current?.click()}>
+                  <button type="button" className="link" disabled={pending} onClick={() => folder.current?.click()}
+                    title="一次选择一个病例。自动匹配上下颌，读取 PLY 顶点色或同目录的 .ply.png 纹理。">
                     选择口扫文件夹
                   </button>
                 </>}
@@ -483,7 +486,7 @@ export default function Requirements({
                 <button type="button" className="link" disabled={!ready||pending} onClick={()=>manageDraft(currentDraft.id,true)}>删除草稿</button>
                 <small>仅含牙冠和保护区，不含上下颌、牙模及撤销历史。清除浏览器数据会移除草稿。</small>
               </div>}
-              {!direct && !!scanFiles?.length && <ScanPrintEntry files={scanFiles}
+              {!direct && !!scanFiles?.length && <ScanPrintEntry files={scanFiles} images={scanImages}
                 checks={checked?.files === scanFiles ? checked.result : undefined}
                 tooth={tooth} plan={plan} pending={pending || inspecting} />}
               <div className={'design-grid' + (direct && !modelTab ? ' direct-grid' : '')}>

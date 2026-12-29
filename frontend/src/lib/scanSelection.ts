@@ -8,11 +8,11 @@ export function scanDirectory(file: File) {
 }
 
 export function scanRole(file: File) {
-  const m = /^(.*?)(upperjaw|lowerjaw|totaljaw|上颌|下颌|咬合|(?:^|[-_ .])(?:upper|lower|maxilla|mandible|bite|occlusion))([_ -]?\d*)\.(ply|stl|obj)$/i.exec(file.name)
+  const m = /^(.*?)(upper[-_ .]?jaw|lower[-_ .]?jaw|total[-_ .]?jaw|上颌|下颌|咬合|(?:^|[-_ .])(?:upper|lower|maxilla|maxillary|mandible|mandibular|bite|occlusion))([_ -]?\d*)\.(ply|stl|obj)$/i.exec(file.name)
   if (!m) return
-  const suffix = m[2].toLowerCase().replace(/^[-_ .\/]/,'')
-  const role: Role = /^(upper|upperjaw|maxilla|上颌)$/.test(suffix) ? 'upper'
-    : /^(lower|lowerjaw|mandible|下颌)$/.test(suffix) ? 'lower' : 'bite'
+  const suffix = m[2].toLowerCase().replace(/[-_ .]/g,'')
+  const role: Role = /^(upper|upperjaw|maxilla|maxillary|上颌)$/.test(suffix) ? 'upper'
+    : /^(lower|lowerjaw|mandible|mandibular|下颌)$/.test(suffix) ? 'lower' : 'bite'
   return {role, group: scanDirectory(file) + m[1].replace(/[-_ .]+$/, '') + '.' + m[4].toLowerCase()}
 }
 
@@ -56,6 +56,14 @@ export function selectPreparationScans(files: File[]): { scans: File[]; bites: F
     }
   }
   return { ...selectJawScans(files), ignored: [] }
+}
+
+// Resolve companions before posting File objects to workers. Structured
+// cloning may drop webkitRelativePath, and different folders can share names.
+export function scanTexture(file: File, images: File[]) {
+  const key = (file.webkitRelativePath || file.name).toLowerCase()+'.png'
+  const matches = images.filter(image => (image.webkitRelativePath || image.name).toLowerCase() === key)
+  return matches.length === 1 ? matches[0] : undefined
 }
 
 export function scanBundle(entries: File[]) {

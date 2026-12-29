@@ -50,7 +50,11 @@ export const defaults = (): Options => ({
   automatic: true, trim: 0.4, profile: Array(16).fill(0), tilt: [0, 0, 0], flip: false,
   height: 6, thickness: 2, outset: 1.5, plate: false,
 })
-export type Scan = { removed: number; patched: number; repaired: number; votes: number; closed: boolean; original: number; peripheralOpening?: boolean; peripheralCount?: number }
+export type Scan = {
+  removed: number; patched: number; repaired: number; votes: number; closed: boolean; original: number
+  peripheralOpening?: boolean; peripheralCount?: number
+  sourceToScan?: number[]; colorSource?: string; colorWarning?: string
+}
 export type Report = {
   toScan: number[]
   bandDepth?: number | null
@@ -89,12 +93,13 @@ export type Report = {
 export type Geometry = {
   positions: Float32Array; indices: Uint32Array; boundary: Float32Array; handles: Float32Array
   normals?: Float32Array
+  colors?: Float32Array
   // Only for the floor crease in the preview. Each added vertex maps to
   // its source index in the validated print mesh.
   floorSources?: Uint32Array
 }
 export type Request = { id: number } & (
-  | { action: 'open'; bytes: ArrayBuffer; kind: string; sample?: Arch; sampleFocus?: number[]; preparation?: PreparationDelta }
+  | { action: 'open'; bytes: ArrayBuffer; kind: string; texture?: File; sample?: Arch; sampleFocus?: number[]; preparation?: PreparationDelta }
   | { action: 'build'; settings: Options }
   | { action: 'export'; die?: boolean }
 )

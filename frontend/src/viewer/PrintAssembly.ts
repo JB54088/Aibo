@@ -14,13 +14,15 @@ type Part = Mesh<BufferGeometry, MeshStandardMaterial>;
 function makePart(key: string, data: Geometry): Part {
   const geometry = new BufferGeometry();
   geometry.setAttribute('position', new BufferAttribute(data.positions, 3));
+  if (data.colors) geometry.setAttribute('color', new BufferAttribute(data.colors, 3));
   geometry.setIndex(new BufferAttribute(data.indices, 1));
   if (data.normals) geometry.setAttribute('normal', new BufferAttribute(data.normals, 3));
   else geometry.computeVertexNormals();
   geometry.computeBoundingBox();
   const die = /die/i.test(key);
   const material = new MeshStandardMaterial({
-    color: die ? 0xb6c4d5 : 0xbcbfc4,
+    color: data.colors ? 0xffffff : die ? 0xb6c4d5 : 0xbcbfc4,
+    vertexColors: !!data.colors,
     roughness: 0.83,
     // The scan, printed arch and extra die can have identical surface patches.
     // Resolve these in the depth buffer without offsetting any actual geometry.

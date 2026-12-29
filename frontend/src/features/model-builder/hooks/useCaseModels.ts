@@ -1,6 +1,7 @@
 import { useMemo } from 'react'
 import type { PrintLayer } from '../../../viewer/PrintAssembly'
 import type { Plan } from '../../../lib/prescription'
+import { scanTexture } from '../../../lib/scanSelection'
 import type { Arch } from '../types'
 import type { PreparationDelta } from '../preparationSync'
 import { fitSummary, fitWarnings, type Surface } from '../geometry/crownFit'
@@ -12,7 +13,7 @@ import { useBuilder } from './useBuilder'
 export function useCaseModels(files: File[], sources: { bounds: number[] }[], tooth: number,
   plan: Plan, sample: boolean, target: number[] | undefined, margin: Float32Array | null,
   prep: PreparationDelta | string | undefined, crown: Surface | null, inspectFit: boolean, axis: number[] | null,
-  prebuilding = false, archOnly = false) {
+  prebuilding = false, archOnly = false, images?: File[]) {
   const arch: Arch = tooth < 30 ? 'upper' : 'lower'
   const { range, base, die, model, wall, groove, width, gingival, top } = plan
   const [x,y,z] = target ?? []
@@ -35,10 +36,11 @@ export function useCaseModels(files: File[], sources: { bounds: number[] }[], to
         side === arch, target ? [x,y,z] : undefined, mid, margin)
       if (initial.finish.extra && initial.finish.groove && initial.finish.target?.margin && az != null)
         initial.finish.removalAxis = [ax,ay,az]
-      jobs[side] = { file: files[index], sample, tooth, preparation:side === arch ? prep : undefined, initial }
+      jobs[side] = { file: files[index], texture: scanTexture(files[index], images ?? []),
+        sample, tooth, preparation:side === arch ? prep : undefined, initial }
     }
     return { inputs, jobs }
-  }, [files, sources, arch, tooth, sample, range, base, die, model, wall, x, y, z,
+  }, [files, images, sources, arch, tooth, sample, range, base, die, model, wall, x, y, z,
     margin, groove, width, gingival, top, prep, archOnly, ax,ay,az])
   const upper = useBuilder('upper', files, jobs.upper)
   const lower = useBuilder('lower', files, jobs.lower)
