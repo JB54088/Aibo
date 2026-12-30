@@ -60,6 +60,7 @@ npm run dev
 | `npm run build:all` | 顺序构建 Rust WASM 与前端 |
 | `npm run preview -- --host 127.0.0.1` | 在本机预览生产构建，默认端口为 4174 |
 | `npm run test:core` | 运行 Aibo 计算核心的 Rust 原生测试 |
+| `npm run test:refit` | 验证[调整间距与保留雕刻](docs/设计需求与工作台.md)及导出重载 |
 | `npm run test:builder` | 使用已构建的打印模型 Worker 验证实心、空心、蜂窝、范围、代型和 STL |
 | `npm run test:vendor` | 单独运行六个 DentCraft 算法库的测试 |
 | `npm test` | 使用已生成的 WASM 构建前端，运行前端测试和工作台集成验证 |

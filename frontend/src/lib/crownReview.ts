@@ -17,6 +17,10 @@ export type CrownReview = {
   revision:number; tooth:number; closed:boolean; faces:number; vertices:number;
   selfIntersection?:[number,number];
   mesial:Neighbor|null; distal:Neighbor|null; antagonist:number|null;
+  opposingValues?:Float32Array;
+  shadow?:{minimum:number|null;sides:number;interrupted:boolean;local:boolean;
+    point?:number[];rim:number|null};
+  shadowValues?:Float32Array;
   target:Pick<ReviewRequest,'proximal'|'occlusal'|'minimum'>;
   wall?:{min:number|null; failed:number; valid:number; total:number; zoned:boolean; belowRatio:number};
   staticGap?:{min:number|null; valid:number; total:number};
@@ -119,8 +123,38 @@ export function reviewCrown(editor:CrownEditor,tracer:MarginTracerHandle|null,
     side.area=contactArea(side.values,indices,positions);
     if(Math.abs(side.minimum-proximal)>=0.0005)issues.push(label+'偏离目标');
   }
+  // One signed sample pass serves both the live target comparison and export.
+  // Never infer a gap from a missing antagonist or an unregistered second scan.
+  const opposite=opposing===undefined?undefined:sources[opposing];
+  if(opposite && sources.length===2) {
+    const side=neighbor(samples(2),offset);
+    if(side){
+      report.antagonist=side.minimum;
+      report.opposingValues=side.values;
+      if(side.minimum<occlusal-0.0005)issues.push('对颌三维距离不足');
+      if(side.minimum>occlusal+0.0005)issues.push('对颌三维距离大于目标');
+    }else issues.push('对颌三维距离未测');
+  }
   if(!full) return report;
 
+  if(tracer){
+    const samples=editor.current_shadow(tracer);
+    if(samples.length){
+      if(samples.length!==8+total)throw Error('就位道复核点数与当前冠不一致');
+      const gaps=samples.slice(0,2).filter(Number.isFinite);
+      const minimum=gaps.length?Math.min(...gaps):null;
+      const rim=Number.isFinite(samples[7])?samples[7]:null;
+      const point=minimum===null?undefined:Array.from(samples.subarray(4,7));
+      report.shadow={minimum,sides:gaps.length,interrupted:!!samples[2],local:!!samples[3],point,rim};
+      if(minimum!==null) {
+        report.shadowValues=new Float32Array(positions.length/3).fill(NaN);
+        report.shadowValues.set(samples.subarray(8),offset);
+      }
+      if(gaps.length<2||report.shadow.interrupted)issues.push('邻牙倒凹覆盖不完整');
+      if(rim!==null&&rim<-.0005)issues.push('固定颈缘存在干涉，请复核边缘线与就位道');
+      else if(minimum!==null&&minimum<-.0005)issues.push('沿就位道超出邻间距目标');
+    }
+  }
   const crossing=editor.self_intersection();
   if(crossing.length===2) {
     report.selfIntersection=[crossing[0],crossing[1]];
@@ -146,18 +180,15 @@ export function reviewCrown(editor:CrownEditor,tracer:MarginTracerHandle|null,
   if(!zoned)issues.push('独立牙冠缺少内外壁分区');
   if(tracer && !editor.matches_template(tracer))
     issues.push('切割后需人工检查通道及边缘');
-  const opposite=opposing===undefined?undefined:sources[opposing];
   if(!opposite || sources.length!==2) {
     issues.push('未配准双颌，缺少静态和动态咬合');
   } else {
     const upper=tooth<30;
-    report.antagonist=samples(2)[0]??null;
     const heat=editor.occlusion_map(opposite,0,0,upper?-1:1,Math.min(2,Math.max(0.01,occlusal)));
     report.staticGap={min:heat.count?heat.min_value:null,valid:heat.count,total};
     heat.free();
     if(report.staticGap.valid<total||!report.staticGap.valid)issues.push('静态投影覆盖不完整');
     if(report.staticGap.min!==null&&report.staticGap.min<occlusal-0.0005)issues.push('静态间隙不足');
-    if(report.antagonist!==null&&report.antagonist<occlusal-0.0005)issues.push('对颌三维距离不足');
     report.guidance=guidance;
     report.paths=simulateReview({upper,xyz:opposite.positions(),triangles:opposite.indices(),
       points:positions.subarray(offset*3)},Array.from(sources[upper?opposing!:1-opposing!].bounds()),guidance,
@@ -175,12 +206,27 @@ export function reviewCrown(editor:CrownEditor,tracer:MarginTracerHandle|null,
 
 export function reviewTicket(r:CrownReview) {
   const compact=(side:Neighbor|null)=>side?{minimum:side.minimum,area:side.area}:null;
-  return {...r,mesial:compact(r.mesial),distal:compact(r.distal),unit:'mm',areaUnit:'mm²',
+  const {opposingValues:_,shadowValues:_shadow, ...summary}=r;
+  return {...summary,mesial:compact(r.mesial),distal:compact(r.distal),unit:'mm',areaUnit:'mm²',
     status:r.selfIntersection||!r.closed?'禁止导出':r.complete&&!r.issues.length?'自动检查完成':'待复核草稿'};
 }
 
 export function contactOverlay(side:Neighbor|null,target:number) {
   return side?contactColors(side.values,target):null;
+}
+
+export function shadowOverlay(values:Float32Array,positions:Float32Array,point?:number[]) {
+  if(positions.length!==values.length*3)return null;
+  const colors=new Float32Array(positions.length);
+  for(let i=0;i<values.length;i++){
+    const j=3*i,d=values[i];
+    // The worst face sample can be between vertices. Mark its neighbourhood
+    // separately so the user can still locate it on a coarse triangle.
+    const near=point && Math.hypot(positions[j]-point[0],positions[j+1]-point[1],positions[j+2]-point[2])<.28;
+    colors.set(near?[.58,.03,.82]:!Number.isFinite(d)?[1,.95,.8]:
+      d<-.0005?[.97,.065,.025]:[.14,.64,.70],j);
+  }
+  return {values,colors};
 }
 
 export function contactColors(values:Float32Array,target:number,previous?:{values:Float32Array;colors:Float32Array}) {

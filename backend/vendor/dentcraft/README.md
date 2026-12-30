@@ -12,6 +12,7 @@
 - [inner.rs](dentcraft-design/src/inner.rs) 公开生成前检查，和内表面共用超限判定。[margin_overhang.rs](dentcraft-design/src/margin_overhang.rs) 允许回传超限采样位置。[polygon.rs](dentcraft-design/src/polygon.rs) 对射线交点和最近边查询增加索引，并以逐边遍历核对结果。详见[就位道集成报告](../../../docs/就位道与内冠生成检查.md)。
 - [inner.rs](dentcraft-design/src/inner.rs) 增加可选轴向补偿并再次校验间隙。[contacts.rs](dentcraft-design/src/contacts.rs) 支持额外的单向净距约束，保留原来的三项接触测量和安全检查。原始接口默认关闭这两项扩展。球头包络和邻牙倒凹投影位于 [Aibo 内核](../../core/src/api/manufacturing.rs)。升级时复核上述差异并保留原始许可及版权声明。
 - [bvh.rs](dentcraft-mesh/src/bvh.rs) 增加了包围盒查询和拓扑不变时的局部更新。最近点查询按中位分割树的深度上限使用栈空间，保留等距面的遍历顺序。[contacts.rs](dentcraft-design/src/contacts.rs) 在三角面顶点复用本轮已测量的距离和梯度。升级后请核对局部更新与完整重建的查询结果、接触优化前后的采样一致性，并保留原始许可及版权声明。
+- [crown.rs](dentcraft-design/src/crown.rs) 公开原有的 `face_samples`，供 Aibo 在雕刻后使用与接触适配一致的三角面采样复核邻牙倒凹。采样规则保持不变。
 - 本目录的 `Cargo.lock` 用于单独测试这六个库。Aibo 构建使用 [backend/core/Cargo.lock](../../core/Cargo.lock)。
 
 ## 验证和升级

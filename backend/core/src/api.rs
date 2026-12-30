@@ -668,6 +668,8 @@ struct SculptData {
     base_positions: Vec<DVec3>,
     /// 牙冠装配完成时的最小厚度（重置雕刻恢复）。
     base_min_thickness: f64,
+    /// 迁移作为一笔撤销时，同时恢复新处方未雕刻时的接触实测值。
+    refit_summary: Option<(String, Option<f64>)>,
 }
 
 /// 最近一次牙冠生成的真实算法中间结果：变换/形态调整/雕刻都复用它。
@@ -703,10 +705,12 @@ struct CrownBuildCache {
     stroke_entry_open: bool,
 }
 
+mod occlusal_fit;
 mod patch_fit;
 mod live_contacts;
 mod crown_quality;
 mod manufacturing;
+mod refit_edits;
 
 #[derive(Default)]
 struct Prescription {
@@ -720,10 +724,18 @@ struct Prescription {
     profile: Option<[f64; 4]>,
     contacts: dentcraft_design::AdaptParams,
     scans: [Option<TriMesh>; 3],
+    // Owned by the same prescription as its immutable reference scans. A new
+    // prescription starts empty, and a failed refit restores the old indexes.
+    scan_indexes: [std::cell::OnceCell<Bvh>; 3],
     report: String,
 }
 
 impl Prescription {
+    fn scan_bvh(&self, slot: usize) -> Option<&Bvh> {
+        let scan = self.scans.get(slot)?.as_ref()?;
+        Some(self.scan_indexes[slot].get_or_init(|| Bvh::build(scan)))
+    }
+
     /// Use a local arch tangent for the template X axis. DentCraft mirrors
     /// quadrants 2 and 4, so positive template X is distal in those quadrants.
     fn template_x(&self, fdi: Fdi, inner: &InnerSurface) -> Option<DVec3> {
@@ -892,12 +904,12 @@ impl Prescription {
     ) {
         self.shadow_gap = None;
         if self.local {
-            self.fit_patch(inner, params, crown, automatic);
+            self.fit_patch(inner, params, crown, automatic, self.shadow.is_none());
             if self.shadow.is_some() {
                 match self.adapt(crown, inner, params, &self.contacts, true) {
                     Ok((_, gap)) => {
                         self.shadow_gap = gap;
-                        self.fit_patch(inner, params, crown, None);
+                        self.fit_patch(inner, params, crown, None, true);
                     }
                     Err(e) => self
                         .report
@@ -1013,37 +1025,18 @@ impl Prescription {
                         trial = candidate;
                     }
                 }
+                // First satisfy the hard lower bound and existing contacts.
+                // Only then try to close a residual gap on a supported cusp.
+                if let Some((candidate, next, next_gap)) = self.occlusal_candidate(
+                    &trial, &crown.mesh, inner, params, &self.contacts, (r, gap),
+                ) {
+                    r = next;
+                    gap = next_gap;
+                    trial = candidate;
+                }
                 *crown = trial;
                 self.shadow_gap = gap;
-                let mm = |v: Option<f64>| {
-                    v.map_or_else(|| "未提供".to_owned(), |v| format!("{v:.3} mm"))
-                };
-                // Match the display precision. Occlusal clearance is a lower bound.
-                let target = self.contacts.proximal_contact;
-                let proximal_miss = [r.mesial_contact, r.distal_contact]
-                    .into_iter()
-                    .flatten()
-                    .any(|value| (value - target).abs() >= 0.0005);
-                let clearance = self.contacts.occlusal_clearance;
-                let occlusal_miss = r
-                    .min_occlusal_distance
-                    .is_some_and(|value| value <= clearance - 0.0005);
-                let mut notes = String::new();
-                if proximal_miss {
-                    notes.push_str(&format!("。邻间距偏离目标 {target:.3} mm，请复核"));
-                }
-                if occlusal_miss {
-                    notes.push_str(&format!("。咬合间隙低于 {clearance:.3} mm，请复核"));
-                }
-                if !r.thickness_ok {
-                    notes.push_str("。接触调整受壁厚限制，请复核");
-                }
-                format!(
-                    "近中 {} · 远中 {} · 对颌 {}{notes}",
-                    mm(r.mesial_contact),
-                    mm(r.distal_contact),
-                    mm(r.min_occlusal_distance),
-                )
+                self.segmented_report(&r)
             }
             Err(e) => format!("接触调整失败，保留未调整的牙冠。请复核间隙。{e}"),
         };
@@ -1166,14 +1159,16 @@ impl MarginTracerHandle {
     }
 
     pub fn set_contact_scan(&mut self, slot: usize, scan: &ImportedMesh) -> Result<(), JsValue> {
-        let item = self
+        let rx = self
             .pending_prescription
             .as_mut()
-            .unwrap_or(&mut self.prescription)
+            .unwrap_or(&mut self.prescription);
+        let item = rx
             .scans
             .get_mut(slot)
             .ok_or_else(|| JsValue::from_str("接触面编号错误"))?;
         *item = Some((*scan.mesh).clone());
+        rx.scan_indexes[slot].take();
         Ok(())
     }
 
@@ -1744,6 +1739,7 @@ impl MarginTracerHandle {
             vertex_thickness: thickness,
             base_positions,
             base_min_thickness,
+            refit_summary: None,
         });
     }
 }
@@ -1823,6 +1819,7 @@ impl MarginTracerHandle {
             min_wall,
             grid_step,
             fitted,
+            None,
         );
         if result.is_err()
             && let Some(previous) = previous
@@ -1843,6 +1840,7 @@ impl MarginTracerHandle {
         min_wall: f64,
         grid_step: f64,
         fitted: Option<Vec<f64>>,
+        manual_pose: Option<&CrownBuildCache>,
     ) -> Result<DesignResult, JsValue> {
         let curve = parse_points(&margin_points, "边缘线")?;
         if curve.len() < 3 {
@@ -1960,12 +1958,17 @@ impl MarginTracerHandle {
             self.prescription.set_local_frame(&self.mesh, &inner, fdi);
             self.prescription.relief = relief;
             self.prescription.shadow =
-                manufacturing::Shadow::from_scan(&self.prescription, &inner, fdi);
-            if self.prescription.local
-                && let Some(data) = fitted.as_deref()
-                && let Some((pose, mesh)) = replay_template(data, fdi, &cand.points, &template.mesh)
-                && let Ok(mut built) =
-                    build_crown(&inner, &mesh, &template.cervical, pose, &crown_params)
+                manufacturing::Shadow::from_scan(&self.prescription, &inner, fdi, &self.mesh);
+            // A confirmed manual pose is a constraint. An ordinary local fit
+            // snapshot is only an acceleration hint and may fall back to auto.
+            let replay = if let Some(old) = manual_pose {
+                Some((old.placement, old.template_mesh.clone()))
+            } else {
+                fitted.as_deref().filter(|_| self.prescription.local)
+                    .and_then(|data| replay_template(data, fdi, &cand.points, &template.mesh))
+            };
+            if let Some((pose, mesh)) = replay
+                && let Ok(mut built) = build_crown(&inner, &mesh, &template.cervical, pose, &crown_params)
             {
                 self.prescription.fit(&inner, &crown_params, &mut built);
                 occlusal::sample_cap(&mut built.mesh, inner.mesh.vertex_count());
@@ -1977,12 +1980,15 @@ impl MarginTracerHandle {
                     mesh,
                     template.landmarks,
                     template.cervical,
-                    pose,
+                    manual_pose.map_or(pose, |old| old.base_placement),
                     pose,
                     built,
                     crown_params,
                 );
                 return Ok(result);
+            }
+            if manual_pose.is_some() {
+                return Err(JsValue::from_str("新参数下无法安全保留已确认的牙冠位置，已保留原设计"));
             }
             let (mut placement, mut built) = match self.prescription.assemble(
                 fdi,
@@ -2535,6 +2541,13 @@ impl MarginTracerHandle {
         sculpt
             .surface
             .refit(&cache.built.mesh, entry.iter().map(|x| x.0));
+        if cache.undo.is_empty()
+            && cache.built.mesh.positions[offset..] == sculpt.base_positions
+            && let Some((report, gap)) = sculpt.refit_summary.take()
+        {
+            self.prescription.report = report;
+            self.prescription.shadow_gap = gap;
+        }
         let vertex_min = sculpt
             .vertex_thickness
             .iter()
@@ -2551,13 +2564,17 @@ impl MarginTracerHandle {
         }
         Self::ensure_sculpt_data(self.crown_cache.as_mut().unwrap());
         let cache = self.crown_cache.as_mut().unwrap();
-        if cache.undo.is_empty() {
-            return self.design_result_from_cache();
-        }
         let offset = cache.outer_offset;
         let sculpt = cache.sculpt.as_mut().unwrap();
+        if cache.undo.is_empty() && cache.built.mesh.positions[offset..] == sculpt.base_positions {
+            return self.design_result_from_cache();
+        }
         cache.built.mesh.positions[offset..].copy_from_slice(&sculpt.base_positions);
         cache.built.report.min_thickness = sculpt.base_min_thickness;
+        if let Some((report, gap)) = sculpt.refit_summary.take() {
+            self.prescription.report = report;
+            self.prescription.shadow_gap = gap;
+        }
         cache.sculpt = None;
         cache.undo.clear();
         cache.stroke_active = false;

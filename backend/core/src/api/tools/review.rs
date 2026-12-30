@@ -250,7 +250,9 @@ impl CrownEditor {
         self.constrain_shell(&mut moved);
         limit_deformation(&self.mesh, &mut moved);
         if !moved.iter().any(|&(i, _, _)| i as usize == seed) {
-            return Err(JsValue::from_str("标志点受到遮罩、边缘或壁厚保护，请检查保护区或减小调整量"));
+            return Err(JsValue::from_str(
+                "标志点受到遮罩、边缘或壁厚保护，请检查保护区或减小调整量",
+            ));
         }
         check_no_fold(&self.mesh, &moved)?;
         Ok(self.apply_vertex_moves(&moved))
@@ -286,9 +288,11 @@ impl CrownEditor {
         let Some(scan) = &tracer.prescription.scans[slot] else {
             return vec![];
         };
-        let bvh = Bvh::build(scan);
+        let Some(bvh) = tracer.prescription.scan_bvh(slot) else {
+            return vec![];
+        };
         let ids: Vec<_> = (self.outer_offset as u32..self.mesh.positions.len() as u32).collect();
-        let values = dentcraft_design::signed_distance_map(&self.mesh, &ids, scan, &bvh);
+        let values = dentcraft_design::signed_distance_map(&self.mesh, &ids, scan, bvh);
         if values.iter().any(|v| !v.is_finite()) {
             return vec![];
         }
@@ -319,16 +323,9 @@ impl CrownEditor {
                     min = min.min(sign * h.distance);
                 }
             };
-            for i in 0..3 {
-                probe((p[i] + p[(i + 1) % 3]) * 0.5);
-            }
-            probe((p[0] + p[1] + p[2]) / 3.);
-            let n = ((edge / 0.1).ceil() as usize).clamp(3, 64);
-            for i in 0..=n {
-                for j in 0..=n - i {
-                    probe(
-                        (p[0] * i as f64 + p[1] * j as f64 + p[2] * (n - i - j) as f64) / n as f64,
-                    );
+            for w in dentcraft_design::crown::face_samples(p) {
+                if !w.contains(&1.) {
+                    probe(p[0] * w[0] + p[1] * w[1] + p[2] * w[2]);
                 }
             }
         }
@@ -364,8 +361,19 @@ impl CrownEditor {
             max_move: 0.35,
             ..rx.contacts
         };
-        rx.adapt(&mut trial, &c.inner, &c.build_params, &settings, false)
+        let baseline = rx
+            .adapt(&mut trial, &c.inner, &c.build_params, &settings, false)
             .map_err(|e| JsValue::from_str(&format!("接触适配未应用，保留原冠。{e}")))?;
+        if let Some((next, _, _)) = rx.occlusal_candidate(
+            &trial,
+            &self.mesh,
+            &c.inner,
+            &c.build_params,
+            &settings,
+            baseline,
+        ) {
+            trial = next;
+        }
         let mut moved: Vec<_> = self
             .mesh
             .positions
@@ -391,6 +399,22 @@ impl CrownEditor {
             return Err(JsValue::from_str("适配影响内壁，已取消"));
         }
         check_no_fold(&self.mesh, &moved)?;
+        if self.paint.has_protection() {
+            // A weighted mask can introduce a steeper transition than the
+            // original candidate. Recheck the actual result without moving it.
+            trial.mesh.positions.clone_from(&self.mesh.positions);
+            for &(id, _, point) in &moved {
+                trial.mesh.positions[id as usize] = point;
+            }
+            let verify = dentcraft_design::AdaptParams {
+                max_move: 0.,
+                ..settings
+            };
+            rx.adapt(&mut trial, &c.inner, &c.build_params, &verify, false)
+                .map_err(|e| {
+                    JsValue::from_str(&format!("保护区过渡未通过几何复核，保留原冠。{e}"))
+                })?;
+        }
         Ok(self.apply_vertex_moves(&moved))
     }
 }

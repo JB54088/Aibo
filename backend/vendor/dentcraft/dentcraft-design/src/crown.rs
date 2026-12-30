@@ -1394,7 +1394,8 @@ fn check_faces(mesh: &TriMesh, reference: &[DVec3], polar: Polar) -> Result<(), 
 }
 
 /// Triangular grid with at most 0.1 mm between adjacent samples.
-fn face_samples(p: [DVec3; 3]) -> impl Iterator<Item = [f64; 3]> {
+/// Aibo modification: expose the same barycentric samples for post-edit checks.
+pub fn face_samples(p: [DVec3; 3]) -> impl Iterator<Item = [f64; 3]> {
     let edge = (0..3)
         .map(|i| p[i].distance(p[(i + 1) % 3]))
         .fold(0.0, f64::max);

@@ -47,8 +47,9 @@ import { brushKinds, initialBrushSettings, isPull, maskOperation, protectedVerti
 import { Layer, Views, ToolPanel, MarginHelp, Stepper, BrushControls, BrushIcon, type Detector, type Tool } from './components/Workbench';
 import { defaults, type Plan, exportPlan, calculationKey, crownGeometryKey, modelReview } from './lib/prescription';
 import {initialGuidance} from './lib/jawMotion';
-import {contactOverlay,reviewTicket} from './lib/crownReview';
-import {AnatomyPanel,ContactPanel,ReviewPanel,mm,useCrownReview} from './components/CrownReview';
+import {contactOverlay,reviewTicket,shadowOverlay} from './lib/crownReview';
+import {AnatomyPanel,ContactPanel,FitComparison,ReviewPanel,mm,useCrownReview} from './components/CrownReview';
+import {fitOverlay,outerMovement,type FitView,type Movement} from './lib/refitComparison';
 
 /** 牙冠解剖形态参数（DentCraft anatomy 模板倍率）。 */
 interface CrownShape {
@@ -624,6 +625,10 @@ export default function App() {
   const numValue = (v: number, digits: number) => Number(v.toFixed(digits));
   const shapeDirty = !sameShape(shapeDraft, shape);
   const [contactDraft,setContactDraft] = useState({proximal:plan.proximal,occlusal:plan.occlusal});
+  const [fitView,setFitView]=useState<FitView|null>(null);
+  const [shadowView,setShadowView]=useState(false);
+  useEffect(()=>{setShadowView(false)},[tool]);
+  const [comparison,setComparison]=useState<{positions:Float32Array;move:Movement|null;transferred?:boolean}>();
   const contactDirty = +contactDraft.proximal !== +plan.proximal || +contactDraft.occlusal !== +plan.occlusal;
   const pendingEdit = transformPending ? '位置调整' : !!design && shapeDirty ? '牙冠形态' : !!design && contactDirty ? '间距' : '';
   const discardDraft = () => {
@@ -652,6 +657,13 @@ export default function App() {
   // Mask identity follows the worker's active crown. Never re-fetch it on
   // position-only edits, which reuse the same index array.
   const crownTopology = crownBuffers?.indices;
+  const currentComparison=comparison?.positions===crownBuffers?.positions?comparison:undefined;
+  useEffect(()=>{
+    if(comparison && comparison.positions!==crownBuffers?.positions){
+      setComparison(undefined);
+      setFitView(null);
+    }
+  },[comparison,crownBuffers?.positions]);
   useEffect(() => {
     let active = true;
     setCrownMask(null);
@@ -1290,8 +1302,14 @@ export default function App() {
     const pts = marginPointsRef.current;
     const code = toothRef.current;
     if (locked || !client || !pts || !selected || selected.fdi !== code || !code) return;
+    const refit=!!revised && !!design && designTooth===code && !direct;
+    const preserveEdits=refit && !!(sculptSteps || crownOverride || appliedCount || protectedCount);
+    if(refit && (transformPending || shapeDirty)){
+      setDesignStatus('请先应用或取消位置、形态预览，再调整参数。');
+      return;
+    }
     if (
-      !confirmed && design &&
+      !confirmed && !refit && design &&
       (sculptSteps || crownOverride || appliedCount || protectedCount) &&
       !window.confirm('重新生成会替换当前牙冠编辑，保护区也可能改变。请先保存需要保留的单冠草稿。继续吗？')
     )
@@ -1329,10 +1347,15 @@ export default function App() {
         tooth: code,
         plan: params.plan,
         gridStep: params.gridStep,
+        preserveEdits,
       });
       if (token !== designTokenRef.current) return;
       if (marginVersion !== marginVersionRef.current) return;
       invalidateSculpt();
+      const move=refit && crownBuffers ? outerMovement(crownBuffers,
+        crownOverride?.outerOffset ?? design.innerVertexCount,res.crown,res.innerVertexCount) : undefined;
+      setComparison(move===undefined?undefined:{positions:res.crown.positions,move,transferred:res.transferredSculpt});
+      setFitView(null);
       setDesign(res);
       setMarginEditMode(false);
       setReconBrushMode(false);
@@ -1342,7 +1365,7 @@ export default function App() {
       setOcclusionThreshold(Math.max(0.01, +params.plan.occlusal));
       setHeatThreshold(+params.plan.minimum);
       setGroup(1);
-      const combined = multiTooth && !inspectAfter;
+      const combined = multiTooth && !inspectAfter && (!refit || overview);
       setTool(inspectAfter || combined ? null : 'sculpt');
       setOverview(combined);
       const motionDemo=inspectAfter && demoName==='motion';
@@ -1365,14 +1388,15 @@ export default function App() {
         setShowCrown(true);
         setShowInner(false);
         setView({ id: 11 });
-      } else enterCrownView();
+      } else if(refit) setShowCrown(true);
+      else enterCrownView();
       generatedForSelection.current = true;
       setDesignTooth(code);
       setTransform(IDENTITY_TRANSFORM);
       setTransformStatus(null);
-      setAppliedCount(0);
-      setSculptSteps(0);
-      // 新牙冠生成：清除冠编辑覆盖网格与检测结果
+      if(!preserveEdits)setAppliedCount(0);
+      setSculptSteps(res.transferredSculpt?1:0);
+      // A transferred edit now belongs to the new tracer's undo stack.
       setCrownOverride(null);
       setCrownEditStatus(null);
       setHeat(null);
@@ -1382,13 +1406,13 @@ export default function App() {
       if (res.marginPoints && res.marginPoints.length >= 9) {
         if (pts.length !== res.marginPoints.length || pts.some((v, i) => v !== res.marginPoints![i])) {
           setMarginHistory(h => rememberMargin(h, pts));
+          setMarginPoints(res.marginPoints);
         }
-        setMarginPoints(res.marginPoints);
         setMarginMeta((prev) => (prev ? { ...prev, axis: res.axis } : prev));
       }
     } catch (err) {
       if (token !== designTokenRef.current) return;
-      setDesignStatus(err instanceof Error ? err.message : String(err));
+      setDesignStatus((refit?'参数未应用，已保留原冠。':'')+(err instanceof Error ? err.message : String(err)));
     } finally {
       if (token === designTokenRef.current) {
         setBuildingModels(undefined);
@@ -2298,7 +2322,7 @@ export default function App() {
     client:clientRef.current,positions:crownBuffers?.positions,tooth,sources,guidance,
     minimum:design?+plan.minimum:heatThreshold,proximal:+plan.proximal,occlusal:+plan.occlusal,
     opposing:occlusionIssue?undefined:oppositeIndex,full:tool==='export',
-    busy:geometryBusy||!!pendingEdit||busy||page==='setup',
+    busy:geometryBusy||!!(pendingEdit && pendingEdit!=='间距')||busy||page==='setup',
   });
   const applyDynamic=async ()=>{
     const client=clientRef.current;
@@ -3649,8 +3673,10 @@ export default function App() {
       inputRef.current?.click();
       return;
     }
+    const refit=!changingFile && recalc && !!design && !direct && tooth===draftTooth &&
+      designTooth===tooth && !!marginPoints;
     if (
-      (changingFile || recalc) &&
+      !refit && (changingFile || recalc) &&
       isEditing &&
       (sculptSteps || crownOverride || protectedCount || appliedCount || reconSteps || shape !== DEFAULT_SHAPE) &&
       !window.confirm('更换模型或重新生成可能清除当前牙冠编辑及保护区，确定继续？')
@@ -3670,7 +3696,7 @@ export default function App() {
         setLoadingExample(false);
       }
     }
-    if (!changingFile && recalc && design && !direct && tooth === draftTooth && marginPoints) {
+    if (refit) {
       // Commit the new prescription only if the matching crown was built.
       leaveSetup();
       await runDesign(draft, false, true);
@@ -3899,6 +3925,12 @@ export default function App() {
       打印模型: models.issue || models.ticket});
   const currentSide=detection==='contacts'?review?.[contactSide]:null;
   const neighborColors=useMemo(()=>contactOverlay(currentSide??null,+plan.proximal),[currentSide,plan.proximal]);
+  const fitVisible=tool==='sculpt'&&!detection&&!direct&&!maskMode&&!inOverview;
+  const fitMap=useMemo(()=>{
+    if(tool==='export'&&!detection&&shadowView&&crownReview?.shadowValues&&crownBuffers)
+      return shadowOverlay(crownReview.shadowValues,crownBuffers.positions,crownReview.shadow?.point);
+    return fitVisible?fitOverlay(fitView,crownReview,contactDraft,currentComparison?.move):null;
+  },[tool,detection,shadowView,crownBuffers,fitVisible,fitView,crownReview,contactDraft,currentComparison]);
   const features=design && crownBuffers?.indices.length===design.crown.indices.length?
     design.features??[]:[];
   const featureColors=useMemo(()=>{
@@ -3986,10 +4018,11 @@ export default function App() {
       setView({id:9});
     }
   };
-  const readings = useMemo(() => liveMap?{values:liveMap.values,prep:false,checkFront:inOverview && multiTooth}:
+  const readings = useMemo(() => fitMap?{values:fitMap.values,prep:false,checkFront:false}:
+    liveMap?{values:liveMap.values,prep:false,checkFront:inOverview && multiTooth}:
     currentSide?{values:currentSide.values,prep:false,checkFront:inOverview && multiTooth}:currentHeat && currentHeat.positions === measured ?
     {values:currentHeat.values,prep:prepCheck,checkFront:inOverview && multiTooth} : null,
-    [liveMap,currentSide,currentHeat,measured,prepCheck,inOverview,multiTooth]);
+    [fitMap,liveMap,currentSide,currentHeat,measured,prepCheck,inOverview,multiTooth]);
   const sinkLine = useMemo(() => tool !== 'sink' ? null :
     appliedSink && sinkLayers[2] ? {points:appliedSink.after,applied:true} :
     preview && sinkLayers[1] ? {points:preview.points,applied:false} : null,
@@ -4143,12 +4176,13 @@ export default function App() {
         </button>)}
     </div>
     <div className="mask-controls" role="group" aria-label="区域保护">
-      <button data-testid="mask-toggle" disabled={locked} aria-pressed={maskVisible && !detection}
+      <button data-testid="mask-toggle" disabled={locked} aria-pressed={maskVisible && !detection && !fitMap}
         title="隐藏保护色仍保留保护权重"
         onClick={()=>{
           if (detection) activateCheck(null);
-          setMaskVisible(!maskVisible || !!detection);
-        }}><i/>{maskVisible && !detection ? '隐藏' : '显示'}</button>
+          setFitView(null);
+          setMaskVisible(!maskVisible || !!detection || !!fitMap);
+        }}><i/>{maskVisible && !detection && !fitMap ? '隐藏' : '显示'}</button>
       <button data-testid="mask-invert" disabled={locked} onClick={()=>changeMask('invert')}>反选</button>
       <button data-testid="mask-soften" disabled={locked || !protectedCount}
         title="柔化保护边界" onClick={()=>changeMask('soften')}>柔化</button>
@@ -4159,7 +4193,7 @@ export default function App() {
     </div>
     {(!!protectedCount || maskMode) && <p className="mask-legend">
       <span data-testid="mask-count">{protectedCount.toLocaleString()} 个顶点受保护</span>
-      {maskVisible && !detection ? <span>弱<i/>强</span> : <span>保护仍生效</span>}
+      {maskVisible && !detection && !fitMap ? <span>弱<i/>强</span> : <span>保护仍生效</span>}
     </p>}
     {maskMode ? <p className="hint">在牙冠表面{maskMode==='paint'?'涂抹':'擦除'}保护权重。紫色越深，雕刻位移越小。</p>
       : brushKinds[brushIndex]==='feature' ? <p className="hint">按牙面曲率平滑，减少牙尖、嵴线和沟底的细节损失。</p>
@@ -4435,7 +4469,7 @@ export default function App() {
               reliefBrush={brushKinds[brushIndex] === 'add' || brushKinds[brushIndex] === 'remove'}
               singleDab={refineMode}
               updatingCrown={!maskMode && (strokeActive || sculptBusy)}
-              crownMask={maskVisible && !detection && (tool==='sculpt'||tool==='deform') && protectedCount ? crownMask : null}
+              crownMask={maskVisible && !detection && !fitMap && (tool==='sculpt'||tool==='deform') && protectedCount ? crownMask : null}
               painting={maskMode}
               sculptHardness={hardness}
               sculptFalloff={falloff}
@@ -4497,7 +4531,7 @@ export default function App() {
               sculptRadius={sculptRadius}
               focus={focus}
               focusColors={currentHeat?.prep ? heatColors ?? null : focusColors ?? focus?.scanColors}
-              crownColors={liveMap?.colors??neighborColors??featureColors??(currentHeat && !currentHeat.prep ? heatColors ?? null : null)}
+              crownColors={fitMap?.colors??liveMap?.colors??neighborColors??featureColors??(currentHeat && !currentHeat.prep ? heatColors ?? null : null)}
               sectionSegments={detection === 'slice' ? sliceSegments : null}
               reconBrushMode={reconBrushMode}
               onReconBrush={(p) => void handleReconBrush(p)}
@@ -4921,7 +4955,11 @@ export default function App() {
                     <section className="panel">
                       <ModelDownloads models={models} />
                       <h3>{tooth} 号牙 · 单冠</h3>
-                      {crownBuffers && <ReviewPanel r={review} error={reviewError} retry={repeatReview}/>}
+                      {crownBuffers && <ReviewPanel r={review} error={reviewError} retry={repeatReview}
+                        showShadow={!!fitMap} toggleShadow={()=>{
+                          if(!fitMap){activateCheck(null);setShowCrown(true);setAlpha(a=>({...a,crown:100}))}
+                          setShadowView(!fitMap);
+                        }}/>}
                       {blocked ? (
                         <div className="warn-box">网格未封闭，请修复后再导出。</div>
                       ) : crownBuffers ? (
@@ -5543,13 +5581,17 @@ export default function App() {
                           {refineButton}
                           {refineMode && <p className="hint">单击外冠，优化平缓、未保护区域的细长三角面。</p>}
                           {sliders}
+                          <fieldset className="fit-inputs" disabled={locked}>
                           <Stepper label="邻接距离" value={+contactDraft.proximal} min={-0.5} max={1}
                             change={n=>setContactDraft(d=>({...d,proximal:n.toFixed(2)}))}/>
                           <Stepper label="静态咬合距离" value={+contactDraft.occlusal} min={-0.5} max={2}
                             change={n=>setContactDraft(d=>({...d,occlusal:n.toFixed(2)}))}/>
-                          <button className="line-action" disabled={locked || designDisabled ||
-                            (+contactDraft.proximal===+plan.proximal && +contactDraft.occlusal===+plan.occlusal)}
-                            onClick={redoContact}><Icon name="reset" size={14}/>按间距重新生成</button>
+                          </fieldset>
+                          {fitVisible && <FitComparison report={crownReview} targets={contactDraft} dirty={contactDirty}
+                            view={fitView} select={setFitView} move={currentComparison?.move}
+                            transferred={currentComparison?.transferred} error={reviewError}/>}
+                          <button className="line-action" data-testid="apply-contact" disabled={locked || designDisabled || !contactDirty}
+                            onClick={redoContact}><Icon name="reset" size={14}/>应用间距并保留编辑</button>
                           <button className="brush-state" data-testid="sculpt-toggle" disabled={locked}
                             onClick={toggleSculptMode}>{sculptMode ? '暂停笔刷' : '开启雕刻笔刷'} · 已雕刻 {sculptSteps + (crownOverride?.brushSteps.length ?? 0)} 笔</button>
                           {sculptStatus && <p className="warn-box" data-testid="sculpt-status">{sculptStatus}</p>}
@@ -5719,7 +5761,8 @@ export default function App() {
             <div role="status" className={'notice ' + (locked ? 'working' : '')}>
               {locked && <i />}
               {status}
-              {error && <button onClick={() => setError(null)}>关闭</button>}
+              {error ? <button onClick={() => setError(null)}>关闭</button>
+                : designStatus && !locked && <button onClick={()=>setDesignStatus(null)}>关闭</button>}
             </div>
           )}
           {tool === 'margin' && <MarginHelp />}

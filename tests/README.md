@@ -8,12 +8,19 @@
 | [前端](../frontend/tests/) | `npm run test:frontend` | 运行界面逻辑、几何及 Worker 测试 |
 | [跨层验证](integration/) | `npm run test:integration` | 验证打印模型、处方、牙位、笔刷、工作台及就位路径 |
 | [牙冠保形变形](integration/verify-arap.mjs) | `npm run test:sculpt` | 牙尖、牙嵴和咬合面同位移对照，轴向约束、错误回滚、STL 重载 |
+| [参数重算](integration/verify-parameter-refit.mjs) | `npm run test:refit` | 26 号双颌测距、就位道余量、雕刻与解剖位移、保护权重、失败回滚、单步撤销和 STL 回读 |
 | [保形变形性能](integration/benchmark-sculpt.mjs) | `npm run bench:arap` | 对 10、20、50 万面分别测首帧、复用和精算的平均值及 P95 |
 | [预览服务](integration/verify-preview.mjs) | `npm run test:preview` | 使用临时端口检查重复启动、服务识别和端口冲突 |
 | [浏览器验收](e2e/) | `npm run test:e2e` | 实际操作联合设计页面并校验 STL 下载 |
 | [旧版脚本](legacy/) | 不计入当前测试 | 仅供查阅旧界面操作过程 |
 
 `npm test` 会先构建前端，再运行前端测试和跨层验证。单独运行这两组测试前，先执行 `npm run build` 以更新生产 Worker。修改 Rust 后请先运行 `npm run build:core`。例如，可从根目录执行 `node tests/integration/verify-target.mjs 26 46` 复查指定牙位。
+
+## 可选本机双颌复测
+
+使用 `node tests/integration/verify-local-refit.mjs` 复测具有可辨认磨牙预备体的已配准双颌。环境变量 `AIBO_PAIR` 指向含唯一 UpperJaw.ply 和 LowerJaw.ply 后缀文件的文件夹，`AIBO_TOOTH` 指定磨牙牙位。自动定位不明确时可通过 `AIBO_PICK` 传入已核对的扫描坐标，格式为 `x,y,z`。请勿提交病例、选点或本机路径。
+
+脚本在内存中导出 STL 并比较调整目标前后的雕刻位移。测试通过表示几何操作和约束检查正常运行。结果中的接触偏差、动态干涉及投影缺失仍须单独复核。
 
 ## 可选浏览器验收
 

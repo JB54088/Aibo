@@ -3,6 +3,7 @@ import {excursions, type Guidance} from '../lib/jawMotion';
 import type {CoreClient} from '../services/coreClient';
 import type {CrownReview,Feature} from '../lib/crownReview';
 import type {LiveOverlay} from '../lib/liveContacts';
+import {targetRows, type FitView, type Movement, type Targets} from '../lib/refitComparison';
 import {Stepper} from './Workbench';
 import '../styles/review.css';
 
@@ -35,6 +36,34 @@ export function useCrownReview(input:Input) {
 }
 
 export const mm=(d:number|null|undefined)=>d==null||!Number.isFinite(d)?'未测':d.toFixed(3)+' mm';
+
+export function FitComparison({report,targets,dirty,view,select,move,transferred,error}:{
+  report?:CrownReview;targets:Targets;dirty:boolean;view:FitView|null;select:(view:FitView|null)=>void;
+  move?:Movement|null;transferred?:boolean;error?:string;
+}){
+  const rows=targetRows(report,targets);
+  const toggle=(key:FitView)=>select(key===view?null:key);
+  return <div className="review fit-compare" data-testid="fit-comparison">
+    <small>当前冠三维测距 · mm{dirty?' · 目标待应用':''}</small>
+    <div className="fit-columns"><span>位置</span><span>目标</span><span>实测</span><span>差值</span></div>
+    {rows.map(({key,name,target,measured,delta})=>
+      <button key={key} type="button" className="fit-columns" disabled={measured===null}
+        aria-pressed={view===key} onClick={()=>toggle(key)} aria-label={name+'距离色图'}>
+        <span>{name}</span><span>{target.toFixed(3)}</span><span>{measured?.toFixed(3)??'未测'}</span>
+        <span>{delta===null?'—':Math.abs(delta)<.0005?'0.000':(delta>0?'+':'')+delta.toFixed(3)}</span>
+      </button>)}
+    {error?<small>{error}</small>:!report?<small>等待当前网格复测</small>:
+      view && view!=='movement'?<div className="contact-key"><span>偏紧</span><span>目标 ±0.02</span><span>偏松</span></div>:
+      <small>点选测量行查看色图。差值为实测减目标。</small>}
+    {move && <>
+      <button className="line-action" data-testid="movement-map" aria-pressed={view==='movement'}
+        onClick={()=>toggle('movement')}>重算前后外冠位移 · 最大 {mm(move.max)}</button>
+      {view==='movement' && <small className="movement-legend">蓝色为零，黄色为最大值 · {move.count.toLocaleString()} 点 ≥ 0.001 mm</small>}
+    </>}
+    {move===null && <small>外冠网格对应关系变化，无法逐点比较。</small>}
+    {transferred && <small role="status">已迁移雕刻，可作为一步撤销。</small>}
+  </div>;
+}
 
 export function ContactPanel({report,error,side,change,recheck,adapt,disabled,status,preview}:{
   report?:CrownReview;error?:string;side:'mesial'|'distal';change:(side:'mesial'|'distal')=>void;
@@ -88,7 +117,9 @@ export function AnatomyPanel({features,disabled,status,index,setIndex,apply}:{
   </div>;
 }
 
-export function ReviewPanel({r,error,retry}:{r?:CrownReview;error?:string;retry:()=>void}) {
+export function ReviewPanel({r,error,retry,showShadow,toggleShadow}:{
+  r?:CrownReview;error?:string;retry:()=>void;showShadow:boolean;toggleShadow:()=>void;
+}) {
   if(!r?.complete)return <div className="review" role="status">{error||'正在检查当前网格、壁厚、邻接与咬合…'}
     {error&&<button className="line-action" onClick={retry}>重新复核</button>}</div>;
   const w=r.wall!,s=r.staticGap,g=r.guidance;
@@ -97,6 +128,15 @@ export function ReviewPanel({r,error,retry}:{r?:CrownReview;error?:string;retry:
     <div className="map-label"><span>最低厚度</span><b>{mm(w.min)}</b></div>
     <small>{w.zoned?'按边缘过渡及局部下限':'独立冠法线测厚'} · 低于要求 {w.failed} 点 · 有效 {w.valid}/{w.total}</small>
     <div className="map-label"><span>近中 / 远中</span><span>{mm(r.mesial?.minimum)} / {mm(r.distal?.minimum)}</span></div>
+    {r.shadow && <><div className="map-label"><span>就位道采样净余量</span>
+      <b>{mm(r.shadow.minimum!=null&&Math.abs(r.shadow.minimum)<.0005?0:r.shadow.minimum)}</b></div>
+      <small>{r.shadow.local?'局部估计':'邻牙分片'} · 覆盖 {r.shadow.sides} 侧 · 负值表示超出邻间距目标</small>
+      {r.shadow.rim!=null&&r.shadow.rim<-.0005&&
+        <small className="negative">固定颈缘超出目标 {mm(-r.shadow.rim)}，请检查边缘线与就位方向。</small>}
+      {r.shadowValues && <button className="line-action" data-testid="shadow-map" aria-pressed={showShadow}
+        onClick={toggleShadow}>{showShadow?'隐藏':'查看'}就位道余量色图</button>}
+      {showShadow&&<small>红色为干涉，青色为已测区域，原色为未测区域。紫色标出最小余量附近。<br/>
+        XYZ · {r.shadow.point?.map(x=>x.toFixed(3)).join(' / ')} mm</small>}</>}
     <div className="map-label"><span>对颌三维距离</span><span>{mm(r.antagonist)}</span></div>
     <div className="map-label"><span>静态 Z 向间隙</span><span>{mm(s?.min)}</span></div>
     {s&&<small>静态覆盖 {s.valid}/{s.total}</small>}

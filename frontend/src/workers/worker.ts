@@ -161,6 +161,8 @@ export interface MeshBuffers {
 
 export interface DesignGenResult {
   manufacturingReport: string;
+  /** A compatible parameter refit groups transferred displacements into one undo step. */
+  transferredSculpt?: boolean;
   features?:Feature[];
   contactReport?: string;
   inner: MeshBuffers;
@@ -731,6 +733,7 @@ export type CoreRequest =
       id: number;
       method: 'design_crown';
       args: {
+        preserveEdits?: boolean;
         fittedTemplate?: Float64Array;
         marginPoints: number[];
         tooth: number;
@@ -1063,6 +1066,8 @@ self.onmessage = async (event: MessageEvent<CoreRequest>) => {
           const review=reviewCrown(editor,crownEditor?null:marginTracer,sources,crownRevision,req.args);
           result=review;
           for(const side of [review.mesial,review.distal])if(side)transfer.push(side.values.buffer);
+          if(review.opposingValues)transfer.push(review.opposingValues.buffer);
+          if(review.shadowValues)transfer.push(review.shadowValues.buffer);
         } finally {temporary?.free()}
         break;
       }
@@ -1310,6 +1315,10 @@ self.onmessage = async (event: MessageEvent<CoreRequest>) => {
         ensureToothFresh();
         const mesh = activeMesh();
         if (!mesh) throw new Error('请先导入 STL 模型');
+        if (req.args.preserveEdits && (crownEditor || !marginTracer ||
+            generated.get(marginTracer)?.tooth !== req.args.tooth)) {
+          throw new Error('原冠与当前牙位不匹配，无法迁移编辑');
+        }
         if (!marginTracer) {
           marginTracer = make_margin_tracer(mesh);
         }
@@ -1356,7 +1365,7 @@ self.onmessage = async (event: MessageEvent<CoreRequest>) => {
             }
           }
         }
-        const res = marginTracer.design_with_template(
+        const inputs = [
           new Float64Array(a.marginPoints),
           a.tooth,
           a.cementGap,
@@ -1365,11 +1374,16 @@ self.onmessage = async (event: MessageEvent<CoreRequest>) => {
           a.minWall,
           a.gridStep,
           a.fittedTemplate,
-        );
+        ] as const;
+        // Borrow the live editor. It remains authoritative if any validation fails.
+        const res = !a.preserveEdits ? marginTracer.design_with_template(...inputs)
+          : crownEdit9 ? marginTracer.refit_edited(crownEdit9, ...inputs)
+          : marginTracer.refit_sculpt(...inputs);
         // Retain full precision on the private replay record, outside React state.
         fittedTemplate = marginTracer.fitted_template();
         const elapsedMs = performance.now() - started;
         const packed = packDesignResult(res, elapsedMs, marginTracer);
+        if (a.preserveEdits) packed.out.transferredSculpt = marginTracer.can_undo_sculpt();
         generated.set(marginTracer, { tooth: a.tooth, key: crownGeometryKey(a.plan) });
         dropCrownEdit9();
         result = packed.out;

@@ -223,10 +223,9 @@ impl Prescription {
         contact: f64,
     ) -> TriMesh {
         let mut out = template.clone();
-        let Some(opp) = &self.scans[2] else {
+        let (Some(opp), Some(bvh)) = (&self.scans[2], self.scan_bvh(2)) else {
             return out;
         };
-        let bvh = Bvh::build(opp);
         let z = pose.occlusal.normalize();
         let y = z.cross(pose.mesial).normalize();
         let x = y.cross(z);
@@ -347,6 +346,7 @@ impl Prescription {
         params: &BuildParams,
         crown: &mut Crown,
         automatic: Option<(Fdi, &mut TriMesh, &[u32], &mut CrownPlacement)>,
+        close_excess: bool,
     ) {
         let offset = inner.mesh.positions.len();
         // Jaw motion and static inspection measure the opposing envelope along
@@ -356,15 +356,18 @@ impl Prescription {
         } else {
             DVec3::Z
         };
-        let other = self.scans[2].as_ref().map(|mesh| {
-            let plane = mesh
-                .positions
-                .iter()
-                .map(|p| p.dot(dir))
-                .fold(f64::INFINITY, f64::min)
-                - 1.;
-            (mesh, Bvh::build(mesh), plane)
-        });
+        let other = self.scans[2]
+            .as_ref()
+            .zip(self.scan_bvh(2))
+            .map(|(mesh, bvh)| {
+                let plane = mesh
+                    .positions
+                    .iter()
+                    .map(|p| p.dot(dir))
+                    .fold(f64::INFINITY, f64::min)
+                    - 1.;
+                (mesh, bvh, plane)
+            });
         let clearance = self.contacts.occlusal_clearance;
         let target = self.contacts.proximal_contact;
         let score = |candidate: &Crown| {
@@ -462,8 +465,32 @@ impl Prescription {
                 }
             }
         }
+        // An unsegmented arch has a second, independent measurement: the
+        // vertical antagonist envelope. Require both measurements to pass.
+        if close_excess
+            && let Some((candidate, _, next_gap, retract)) = self.gap_candidate(
+                crown,
+                &crown.mesh,
+                inner,
+                params,
+                &self.contacts,
+                (best.gap, self.shadow_gap),
+            )
+            && let next = score(&candidate)
+            && let (Some(before), Some(after)) = (best.gap, next.gap)
+            && after >= clearance
+            && (after < before || retract)
+            && best.proximal.is_none_or(|old| {
+                next.proximal
+                    .is_some_and(|p| (p - target).abs() <= (old - target).abs().max(0.0005))
+            })
+        {
+            *crown = candidate;
+            self.shadow_gap = next_gap;
+            best = next;
+        }
         let fmt = |v: Option<f64>| v.map_or_else(|| "无读数".to_owned(), |d| format!("{d:.3} mm"));
-        let residual = best.gap.is_none_or(|d| d < clearance - 0.0005)
+        let residual = best.gap.is_none_or(|d| (d - clearance).abs() >= 0.0005)
             || best.proximal.is_none_or(|d| (d - target).abs() > 0.0005);
         self.report = format!(
             "局部扫描 · 邻面估计 {}（目标 {target:.3} mm）· 对颌 {}（目标 {clearance:.3} mm）。{}",

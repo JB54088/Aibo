@@ -30,3 +30,17 @@
 .review .contact-key span:nth-child(2) { border-color:#13c46a; flex:2 }
 .review .contact-key span:nth-child(3) { border-color:#2181ff }
 .review .line-action { min-height:30px }
+.fit-compare { margin:6px 0; padding:8px; gap:4px; background:#f4f7fc; border-radius:8px }
+.fit-inputs { min-width:0; padding:0; border:0; margin:0 }
+.fit-compare .fit-columns {
+  display:grid; grid-template-columns: .8fr repeat(3,1fr); text-align:right; padding:4px;
+  font:inherit; color:inherit; border:1px solid transparent; background:transparent; width:100%;
+}
+.fit-columns span:first-child { text-align:left }
+.fit-compare button.fit-columns { border-radius:5px; background:#fff; cursor:pointer }
+.fit-compare button.fit-columns:disabled { cursor:default; color:#66778f }
+.fit-compare button[aria-pressed=true],.fit-compare button.fit-columns:enabled:hover {
+  border-color:#6685fa; background:#eaf0ff; color:#1e49bc;
+}
+.movement-legend::before { content:""; display:block; height:5px; margin:2px 0 4px;
+  border-radius:4px; background:linear-gradient(to right,#0f66e6,#ffc70f) }

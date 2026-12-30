@@ -76,7 +76,13 @@ export class CoreClient {
             if (method === 'extract_component' || method === 'select_tooth') {
               this.steps = this.steps.filter(s => ['open_mesh','open_stl','append_mesh'].includes(s.method));
             }
-            if (method === 'design_crown' || method === 'shape_crown' ||
+            // A refit inherits the committed placement. Only replay the refit
+            // when placement depends on it, never an unsaved freehand stroke.
+            if (method === 'design_crown' && step.args?.preserveEdits &&
+                !this.steps.some(s => s.method === 'transform_crown')) {
+              delete step.args.preserveEdits;
+            }
+            if ((method === 'design_crown' && !step.args?.preserveEdits) || method === 'shape_crown' ||
                 (method === 'transform_crown' && args?.resetFirst)) {
               this.steps = this.steps.filter(s => s.method !== 'transform_crown');
             }

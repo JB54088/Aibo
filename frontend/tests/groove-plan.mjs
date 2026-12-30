@@ -50,6 +50,33 @@ test('placement replay folds only acknowledged groove updates into the fitted de
   assert.deepEqual(requests[0].args.fittedTemplate, template)
 })
 
+test('replaying a confirmed placement keeps the transform before its parameter refit',async t=>{
+  const original=globalThis.Worker, calls=[]
+  t.after(()=>{
+    if(original)globalThis.Worker=original
+    else delete globalThis.Worker
+  })
+  globalThis.Worker=class {
+    postMessage({id,method,args}){
+      calls.push([method,args?.preserveEdits])
+      queueMicrotask(()=>this.onmessage({data:{id,ok:true,result:method}}))
+    }
+    terminate(){}
+  }
+  const client=new CoreClient()
+  t.after(()=>client.dispose())
+  await client.call('design_crown',{plan:defaults})
+  await client.call('transform_crown',{tx:.1})
+  await client.call('design_crown',{preserveEdits:true,plan:{...defaults,occlusal:'0.48'}})
+  calls.length=0
+  await client.place({tx:.2},()=>{})
+  assert.deepEqual(calls,[['design_crown',undefined],['transform_crown',undefined],
+    ['design_crown',true],['transform_crown',undefined]])
+  calls.length=0
+  await client.place({resetFirst:true},()=>{})
+  assert(calls.every(([method])=>method==='design_crown'))
+})
+
 test('placement transfers paint only when the replacement keeps vertex IDs, otherwise the old editor survives', async t => {
   const original = globalThis.Worker
   const workers = []
