@@ -37,6 +37,23 @@ function mesh(xyz, indices) {
   return g;
 }
 
+test('add and remove outline stays round across grid diagonals without jumping to the next sheet', () => {
+  const g = mesh([
+    0,0,0, .3,0,0, 0,.3,0, .3,.3,0,
+    0,0,.01, .3,0,.01, 0,.3,.01,
+  ], [0,1,2, 1,3,2, 4,5,6]);
+  const patch = new BrushFootprint(g);
+  const p = new Vector3(), face = {a:0,b:1,c:2};
+  assert(patch.update(g,p,face,.5,0,true));
+  const d = patch.attribute.array;
+  assert(Math.abs(d[3] - Math.hypot(.3,.3)/.5) < 1e-6);
+  assert(d.slice(4).every(x=>x===2));
+  assert(patch.update(g,p,face,.5,0,false));
+  assert(d[3]>1,'other tools retain their own edge metric');
+  assert(!patch.update(g,p,face,.5,1,true));
+  assert(d.every(x=>x===2));
+});
+
 test('a folded connected sheet cannot use backward normals as a bridge', () => {
   const g = mesh([
     0,0,0, .3,0,0, 0,.3,0, .3,.3,0,

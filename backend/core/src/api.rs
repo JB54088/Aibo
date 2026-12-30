@@ -57,6 +57,7 @@ pub fn demo_jaw(tooth: u8, upper: bool) -> Result<Vec<u8>, JsValue> {
 }
 
 mod brush;
+mod occlusal;
 mod draft;
 mod refine;
 mod tools;
@@ -1674,6 +1675,7 @@ impl MarginTracerHandle {
         .map_err(|e| crown_error(error_prefix, &e))?;
         self.prescription
             .fit(&cache.inner, &build_params, &mut built);
+        occlusal::sample_cap(&mut built.mesh, cache.outer_offset);
         let cache = self.crown_cache.as_mut().unwrap();
         cache.paint.check_rebuild(&cache.built.mesh, &built.mesh)?;
         cache.template_mesh = template_mesh;
@@ -1966,6 +1968,7 @@ impl MarginTracerHandle {
                     build_crown(&inner, &mesh, &template.cervical, pose, &crown_params)
             {
                 self.prescription.fit(&inner, &crown_params, &mut built);
+                occlusal::sample_cap(&mut built.mesh, inner.mesh.vertex_count());
                 self.margin = Some(cand.clone());
                 let result = build_design_result(&inner.mesh, &built, &cand, axis, pose);
                 self.store_design(
@@ -2004,6 +2007,7 @@ impl MarginTracerHandle {
                 &mut built,
                 Some((fdi, &mut template.mesh, &template.cervical, &mut placement)),
             );
+            occlusal::sample_cap(&mut built.mesh, inner.mesh.vertex_count());
             // 成功：缓存本次成功使用的边缘线与算法中间结果。
             self.margin = Some(cand.clone());
             let result = build_design_result(&inner.mesh, &built, &cand, axis, placement);
@@ -2196,6 +2200,7 @@ impl MarginTracerHandle {
                 &mut built,
                 Some((fdi, &mut template.mesh, &template.cervical, &mut auto)),
             );
+            occlusal::sample_cap(&mut built.mesh, cache.outer_offset);
             (auto, built)
         };
         // 形态生效后再写入缓存（失败时不改变已确认状态）。

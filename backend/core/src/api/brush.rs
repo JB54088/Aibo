@@ -5,6 +5,7 @@ mod deformation;
 mod factor;
 mod feature;
 mod rbf;
+mod relief;
 mod mask;
 pub(super) use mask::Mask;
 
@@ -83,13 +84,17 @@ impl Profile {
         })
     }
 
-    fn weight(self, t: f64) -> f64 {
+    fn radial_parameter(self, t: f64) -> f64 {
         // Neutral 50% is the original Gaussian. Compress its shoulder at
         // high hardness; at low hardness narrow the core without a cusp.
         let h = 2. * self.hardness - 1.;
         let core = 0.7 * h.max(0.);
         let u = ((t - core) / (1. - core)).clamp(0., 1.);
-        let u = u * (1. - h.min(0.) * (1. - u));
+        u * (1. - h.min(0.) * (1. - u))
+    }
+
+    fn weight(self, t: f64) -> f64 {
+        let u = self.radial_parameter(t);
         if self.smoothstep {
             1. - smooth(u)
         } else {
@@ -130,6 +135,17 @@ impl Walk {
         radius: f64,
         free: impl Fn(usize) -> bool,
     ) {
+        self.run_on(adjacency, seeds, radius, free, |i| mesh.positions[i]);
+    }
+
+    fn run_on(
+        &mut self,
+        adjacency: &VertexAdjacency,
+        seeds: impl IntoIterator<Item = (usize, f64)>,
+        radius: f64,
+        free: impl Fn(usize) -> bool,
+        position: impl Fn(usize) -> DVec3,
+    ) {
         for v in self.reached.drain(..) {
             self.distance[v] = f64::INFINITY;
         }
@@ -152,12 +168,13 @@ impl Walk {
             if d > self.distance[i] {
                 continue;
             }
+            let p = position(i);
             for &v in adjacency.neighbors(i as u32) {
                 let j = v as usize;
                 relax(
                     self,
                     j,
-                    d + mesh.positions[i].distance(mesh.positions[j]),
+                    d + p.distance(position(j)),
                     &mut queue,
                 );
             }
@@ -188,6 +205,7 @@ pub(super) struct Surface {
     move_index: Vec<u32>,
     deformation: Option<deformation::Stroke>,
     pull: Option<rbf::Pull>,
+    relief: relief::Relief,
     bvh: Bvh,
     adjacency: VertexAdjacency,
     walk: Walk,
@@ -238,6 +256,7 @@ impl Surface {
             move_index: vec![u32::MAX; mesh.vertex_count()],
             deformation: None,
             pull: None,
+            relief: relief::Relief::default(),
             bvh: Bvh::build(mesh),
             adjacency,
             walk,
@@ -314,6 +333,7 @@ impl Surface {
         if faces.iter().zip(old).any(|(&f, n)| {
             let next = mesh.triangle_cross(f as usize);
             !next.is_finite() || next.length_squared() < 1e-24 || next.dot(n) <= 0.
+                || !self.relief.preserves_face(mesh, f as usize, next)
         }) {
             for &(i, p, _) in moves {
                 mesh.positions[i as usize] = p;
@@ -417,13 +437,21 @@ impl Surface {
     }
 
     fn active_vertices(&self, stamp: &Stamp, axis: DVec3) -> Vec<(u32, f64)> {
-        let angle = |i: usize| facing(&self.normals, i, axis);
+        self.weighted_vertices(stamp, |i| facing(&self.normals, i, axis), |t| stamp.profile.weight(t))
+    }
+
+    fn weighted_vertices(
+        &self,
+        stamp: &Stamp,
+        angle: impl Fn(usize) -> f64,
+        radial: impl Fn(f64) -> f64,
+    ) -> Vec<(u32, f64)> {
         let mut active = Vec::new();
         for &i in &self.walk.reached {
             let mut weight = stamp.strength
                 * self.mask[i]
                 * smooth(angle(i) * 2.)
-                * stamp.profile.weight(self.walk.distance[i] / stamp.radius);
+                * radial(self.walk.distance[i] / stamp.radius);
             if let Some((seed, protection)) = self.landmarks[i] {
                 // A stroke centred deliberately on a tip can still edit it.
                 // Neighbouring tips, fossae and contact landmarks stay anchored.
@@ -493,7 +521,9 @@ impl Surface {
                     }
                 });
                 let n = mesh.triangle_cross(f as usize);
-                (b - a).cross(c - a).dot(n) > 0.1 * n.length_squared()
+                let next = (b - a).cross(c - a);
+                next.dot(n) > 0.1 * n.length_squared()
+                    && self.relief.preserves_face(mesh, f as usize, next)
             }) {
                 break;
             }

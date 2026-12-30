@@ -72,6 +72,7 @@ interface ViewportProps {
   /** 任务 6：牙冠局部雕刻笔刷——开启时在牙冠表面按住左键拖动即形变表面 */
   crownOuterOffset: number;
   brushStamp: boolean;
+  reliefBrush?: boolean;
   singleDab?: boolean;
   painting?: MaskOperation;
   crownMask?: Float32Array | null;
@@ -223,6 +224,7 @@ export default function Viewport({
   transformEnabled,
   crownOuterOffset = 0,
   brushStamp,
+  reliefBrush = false,
   singleDab = false,
   painting,
   crownMask = null,
@@ -1609,10 +1611,10 @@ export default function Viewport({
     const brush = live.brush;
     if (!brush) return;
     brush.scale.setScalar(Math.max(sculptRadius, 0.05));
-    brush.settings(deformBrush, sculptStrength, sculptHardness, sculptFalloff, arapCore, painting);
+    brush.settings(deformBrush, sculptStrength, sculptHardness, sculptFalloff, arapCore, painting, reliefBrush);
     if (!sculptMode || !crown || !showCrown) brush.visible = false;
     else live.refreshHover?.();
-  }, [sculptMode, sculptRadius, sculptStrength, sculptHardness, sculptFalloff, deformBrush, arapCore, painting, crown, showCrown]);
+  }, [sculptMode, sculptRadius, sculptStrength, sculptHardness, sculptFalloff, deformBrush, arapCore, painting, reliefBrush, crown, showCrown]);
 
   // Keep the mask on its own GPU channel. Measurement colors take priority.
   useEffect(() => {

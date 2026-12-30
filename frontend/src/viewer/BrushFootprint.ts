@@ -42,7 +42,7 @@ export class BrushFootprint {
   }
 
   update(geometry: BufferGeometry, point: Vector3, face: {a:number;b:number;c:number},
-    radius: number, outerOffset: number) {
+    radius: number, outerOffset: number, relief = false) {
     const {distance, attribute, active, first, next, minNeighbor, axis, heap, slot} = this;
     // Include both the old and new ink in the upload. Three merges ranges
     // when several pointer events are delivered before the next render.
@@ -71,6 +71,20 @@ export class BrushFootprint {
     const v = new Vector3().fromBufferAttribute(positions,face.c).sub(origin);
     axis.crossVectors(u,v).normalize();
     if (!axis.lengthSq()) return finish(false);
+    if (relief && normals) {
+      // Interpolate the hit normal before applying the back-face gate.
+      const cross = new Vector3().crossVectors(u,v);
+      const q = new Vector3().subVectors(point, origin);
+      const b = q.clone().cross(v).dot(cross) / cross.lengthSq();
+      const c = u.cross(q).dot(cross) / cross.lengthSq();
+      const n = origin.fromBufferAttribute(normals,face.a).multiplyScalar(1-b-c)
+        .addScaledVector(u.fromBufferAttribute(normals,face.b), b)
+        .addScaledVector(v.fromBufferAttribute(normals,face.c), c).normalize();
+      if (n.dot(axis) > .25) axis.copy(n);
+    }
+    const pathLimit = relief ? radius * Math.SQRT2 : radius;
+    const chord = (i:number) => Math.hypot(positions.getX(i)-point.x,
+      positions.getY(i)-point.y, positions.getZ(i)-point.z);
     function front(i:number) {
       if (normals) return axis.x*normals.getX(i) + axis.y*normals.getY(i) + axis.z*normals.getZ(i) > 0;
       // Some raw geometries only carry XYZ. Match area weighting without
@@ -98,7 +112,7 @@ export class BrushFootprint {
         active.push(i);
       }
       distance[i] = d;
-      if (d >= radius) return;
+      if (d >= pathLimit || (relief && chord(i) >= radius)) return;
       let at = slot[i] < 0 ? heap.length : slot[i];
       while (at > 0) {
         const parent = (at - 1) >> 1;
@@ -138,7 +152,8 @@ export class BrushFootprint {
     for (const i of active) {
       start = Math.min(start,i);
       end = Math.max(end,i);
-      attribute.setX(i, Math.min(2,distance[i]/radius));
+      const d = relief ? Math.max(chord(i), distance[i] / Math.SQRT2) : distance[i];
+      attribute.setX(i, Math.min(2,d/radius));
     }
     return finish(visible);
   }

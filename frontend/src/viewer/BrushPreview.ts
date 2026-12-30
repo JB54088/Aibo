@@ -24,6 +24,7 @@ export class BrushPreview extends Object3D {
     brushStrength: { value: 0.6 },
     brushHardness: { value: 0.5 },
     brushSmoothstep: { value: false },
+    reliefBrush: { value: false },
     showProtection: { value: false },
     maskTool: { value: 0 },
   };
@@ -47,7 +48,9 @@ export class BrushPreview extends Object3D {
     updateCrownBuffers(geometry, xyz, normals, inStroke, current ? this.footprint : undefined);
   }
 
-  settings(deform: boolean, strength: number, hardness = 0.5, falloff: 'gaussian'|'smoothstep' = 'gaussian', arapCore = 0, painting?: MaskOperation) {
+  settings(deform: boolean, strength: number, hardness = 0.5, falloff: 'gaussian'|'smoothstep' = 'gaussian', arapCore = 0, painting?: MaskOperation, relief = false) {
+    const changed = this.uniforms.reliefBrush.value !== relief;
+    this.uniforms.reliefBrush.value = relief;
     this.uniforms.maskTool.value = painting === 'paint' ? 1 : painting === 'erase' ? -1 : 0;
     this.uniforms.arapCore.value = arapCore;
     this.uniforms.deformBrush.value = deform;
@@ -55,7 +58,7 @@ export class BrushPreview extends Object3D {
     this.uniforms.brushHardness.value = hardness;
     this.uniforms.brushSmoothstep.value = falloff === 'smoothstep';
     const last = this.lastHit;
-    if (this.visible && last && last.radius !== this.scale.x) {
+    if (this.visible && last && (changed || last.radius !== this.scale.x)) {
       this.project(last.geometry, this.point, last.face, last.offset);
     }
   }
@@ -73,7 +76,7 @@ export class BrushPreview extends Object3D {
     }
     this.point.copy(p);
     this.lastHit = {geometry, face, offset, radius:this.scale.x, index, version:index.version};
-    this.hasSurface = this.footprint.update(geometry, p, face, this.scale.x, offset);
+    this.hasSurface = this.footprint.update(geometry, p, face, this.scale.x, offset, this.uniforms.reliefBrush.value);
     this.uniforms.brushAxis.value.copy(this.footprint.axis);
   }
 
@@ -117,6 +120,7 @@ export class BrushPreview extends Object3D {
         uniform float brushStrength;
         uniform float brushHardness;
         uniform bool brushSmoothstep;
+        uniform bool reliefBrush;
         varying vec3 brushPoint;
       ` + shader.fragmentShader.replace('#include <colorspace_fragment>', `
         #include <colorspace_fragment>
@@ -133,6 +137,7 @@ export class BrushPreview extends Object3D {
           float u = clamp((t - core) / (1.0 - core), 0.0, 1.0);
           u *= 1.0 - min(0.0, h) * (1.0 - u);
           float radial = brushSmoothstep ? 1.0 - smoothstep(0.0, 1.0, u)
+            : reliefBrush ? exp(-1.32040385 * u*u) * (1.0 - smoothstep(0.0, 1.0, u*u))
             : exp(-2.0 * u*u) * (1.0 - smoothstep(0.75, 1.0, u));
           float weight = brushStrength * brushFacing * radial;
           float px = clamp(fwidth(d), 0.0001, 0.15);

@@ -13,6 +13,7 @@ import init, {
   open_mesh,
   demo_jaw,
   make_crown_editor,
+  make_sculpt_editor,
   restore_crown_draft,
   estimate_axis,
   make_margin_tracer,
@@ -1502,7 +1503,7 @@ self.onmessage = async (event: MessageEvent<CoreRequest>) => {
         const started = performance.now();
         try {
           if (standalone && standalone.component_count !== 1) throw Error('双颌关联需要单个连通的牙冠模型');
-          const editor = make_crown_editor(mesh);
+          const editor = make_sculpt_editor(mesh);
           crownEditor?.free();
           crownEditor = editor;
         } finally {

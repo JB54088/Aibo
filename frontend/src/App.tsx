@@ -4432,6 +4432,7 @@ export default function App() {
               opposingSource={oppositeIndex}
               crownOuterOffset={editCrown?.outerOffset ?? crownOverride?.outerOffset ?? design?.innerVertexCount ?? 0}
               brushStamp={!pullBrush}
+              reliefBrush={brushKinds[brushIndex] === 'add' || brushKinds[brushIndex] === 'remove'}
               singleDab={refineMode}
               updatingCrown={!maskMode && (strokeActive || sculptBusy)}
               crownMask={maskVisible && !detection && (tool==='sculpt'||tool==='deform') && protectedCount ? crownMask : null}

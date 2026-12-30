@@ -12,7 +12,7 @@
     "test": "npm run build:frontend && npm run test:frontend && npm run test:integration",
     "test:frontend": "npm --prefix frontend test",
     "test:integration": "npm run test:builder && node tests/integration/verify-prescription.mjs && node tests/integration/verify-target.mjs && npm run test:sculpt && npm run test:dynamic && node tests/integration/verify-workbench.mjs --review && npm run test:seating",
-    "test:sculpt": "node tests/integration/verify-crown-brush.mjs && node tests/integration/verify-precision-sculpt.mjs && node tests/integration/verify-arap.mjs && node tests/integration/verify-freeform.mjs && node tests/integration/verify-feature-smoothing.mjs",
+    "test:sculpt": "node tests/integration/verify-crown-brush.mjs && node tests/integration/verify-precision-sculpt.mjs && node tests/integration/verify-stroke-quality.mjs && node tests/integration/verify-arap.mjs && node tests/integration/verify-freeform.mjs && node tests/integration/verify-feature-smoothing.mjs",
     "bench:arap": "node tests/integration/benchmark-sculpt.mjs --arap",
     "bench:sculpt": "node tests/integration/benchmark-sculpt.mjs",
     "bench:freeform": "node tests/integration/benchmark-sculpt.mjs --freeform",

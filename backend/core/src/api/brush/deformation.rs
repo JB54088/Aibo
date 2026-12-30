@@ -85,6 +85,7 @@ impl Surface {
     pub(in crate::api) fn end_deformation(&mut self) {
         self.deformation = None;
         self.pull = None;
+        self.relief.clear();
     }
 
     pub(in crate::api) fn propose_edit(
@@ -93,6 +94,14 @@ impl Surface {
         stamp: Stamp,
         active: bool,
     ) -> Result<Moves, String> {
+        // A pointer gesture has a stable reference surface. Preserve the
+        // independent, single-stamp API for clients without stroke boundaries.
+        if active && matches!(stamp.mode, 1 | 2) && stamp.profile.deform.is_none() {
+            self.deformation = None;
+            self.pull = None;
+            return Ok(self.relief_moves(mesh, &stamp));
+        }
+        self.relief.clear();
         let Some(command) = stamp.profile.deform else {
             if stamp.mode == 6 {
                 self.deformation = None;
