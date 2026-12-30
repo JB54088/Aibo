@@ -721,6 +721,8 @@ struct Prescription {
     local: bool,
     patch_axis: Option<DVec3>,
     shoulder: Vec<DVec3>,
+    // Open, measured proximal surfaces. Never substitute for closed FDI fragments.
+    flanks: [Option<patch_fit::LocalFlank>; 2],
     profile: Option<[f64; 4]>,
     contacts: dentcraft_design::AdaptParams,
     scans: [Option<TriMesh>; 3],

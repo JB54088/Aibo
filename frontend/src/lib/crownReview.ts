@@ -1,4 +1,4 @@
-import {excursions, indexOpposition, jawPose, relativePose, steps, type Excursion, type Guidance, type Surface} from './jawMotion.ts';
+import {excursions, indexOpposition, jawPose, relativePose, reviewSteps, steps, type Excursion, type Guidance, type Surface} from './jawMotion.ts';
 import type {CrownEditor, ImportedMesh, MarginTracerHandle} from '../../generated/wasm/aier_core.js';
 
 export type Feature = {name:string; vertex:number; axial:boolean};
@@ -11,12 +11,19 @@ type MissingProjection = {
   total:number; missing:number; worstAt:number;
   samples:number; measured:number; nearest:number|null; nearestAt?:number; scanPoint?:number[];
 };
+export type FlankEvidence = {side:'mesial'|'distal'; faces:number; vertices:number; area:number;
+  confidence:'supported'|'limited'|'unavailable'; reason:string};
+export type RimSuggestion = {axis:number[]|null; before:number|null; after:number|null;
+  marginDepth:number|null; tilt:number; tested:number; feasible:number; message:string};
 type MotionResult = {motion:Excursion; min:number|null; at:number|null; negatives:number; coverage:number;
+  values:Float32Array; samples:number; affected:number;
+  worstVertex?:number; point?:number[]; incompleteAtWorst?:boolean;
   offAxis?:MissingProjection};
 export type CrownReview = {
   revision:number; tooth:number; closed:boolean; faces:number; vertices:number;
   selfIntersection?:[number,number];
   mesial:Neighbor|null; distal:Neighbor|null; antagonist:number|null;
+  flanks?:FlankEvidence[];
   opposingValues?:Float32Array;
   shadow?:{minimum:number|null;sides:number;interrupted:boolean;local:boolean;
     point?:number[];rim:number|null};
@@ -50,17 +57,27 @@ function contactArea(values:Float32Array, indices:Uint32Array, p:Float32Array) {
 }
 
 export function simulateReview(surface:Surface,lowerBounds:number[],guidance:Guidance,
-  distances?:(points:Float64Array)=>Float64Array) {
+  distances?:(points:Float64Array)=>Float64Array,offset=0) {
   const sample=indexOpposition(surface);
   const paths:MotionResult[]=[];
   const {points,upper}=surface;
+  const incomplete=new Uint8Array(points.length/3);
   let scratch:Float64Array|undefined;
   for(const motion of Object.keys(excursions) as Excursion[]){
-    const record:MotionResult={motion,min:null,at:null,negatives:0,coverage:1};
-    for(let i=0;i<=steps;i++){
+    const schedule=reviewSteps(motion);
+    const values=new Float32Array(offset+points.length/3).fill(NaN);
+    const missingAt=new Uint8Array(points.length/3);
+    const record:MotionResult={motion,min:null,at:null,negatives:0,coverage:1,values,samples:schedule.length,affected:0};
+    for(const i of schedule){
       const frame=sample(jawPose({motion,guidance,lowerBounds},i),i);
       let valid=0,negative=0;
-      for(const x of frame.values) if(Number.isFinite(x)){valid++; if(x<0)negative++}
+      for(let j=0;j<frame.values.length;j++){
+        const x=frame.values[j];
+        if(!Number.isFinite(x)){incomplete[j]=missingAt[j]=1;continue}
+        valid++;
+        if(x<0)negative++;
+        if(!(values[offset+j]<=x))values[offset+j]=x;
+      }
       const total=frame.values.length,missing=total-valid;
       const travel=i*excursions[motion].mm/steps;
       if(missing){
@@ -95,10 +112,22 @@ export function simulateReview(surface:Surface,lowerBounds:number[],guidance:Gui
         record.min=frame.minimum;
         record.at=travel;
         record.negatives=negative;
+        const index=frame.values.indexOf(Math.fround(frame.minimum));
+        if(index>=0){
+          record.worstVertex=offset+index;
+          record.point=Array.from(points.subarray(3*index,3*index+3));
+        }
       }
+    }
+    // A measured collision is evidence even if other projections are missing.
+    // Partial positive tracks must never be painted as cleared.
+    for(let j=0;j<missingAt.length;j++){
+      if(values[offset+j]<0)record.affected++;
+      else if(missingAt[j])values[offset+j]=NaN;
     }
     paths.push(record);
   }
+  for(const p of paths)if(p.worstVertex!==undefined)p.incompleteAtWorst=!!incomplete[p.worstVertex-offset];
   return paths;
 }
 
@@ -114,6 +143,13 @@ export function reviewCrown(editor:CrownEditor,tracer:MarginTracerHandle|null,
   const issues:string[]=[];
   const report:CrownReview={revision,tooth,closed,faces:indices.length/3,vertices:positions.length/3,
     mesial,distal,antagonist:null,target:{proximal,occlusal,minimum},issues,complete:false};
+  if(tracer){
+    const flanks:FlankEvidence[]=JSON.parse(tracer.local_flanks());
+    if(flanks.length){
+      report.flanks=flanks;
+      if(mesial||distal)issues.push('连续牙弓邻面为局部分割估计，请复核分界与接触');
+    }
+  }
   if(!closed)issues.push('网格未封闭');
   for(const [label,side] of [['近中',mesial],['远中',distal]] as const) {
     if(!side) {
@@ -192,7 +228,7 @@ export function reviewCrown(editor:CrownEditor,tracer:MarginTracerHandle|null,
     report.guidance=guidance;
     report.paths=simulateReview({upper,xyz:opposite.positions(),triangles:opposite.indices(),
       points:positions.subarray(offset*3)},Array.from(sources[upper?opposing!:1-opposing!].bounds()),guidance,
-      xyz=>opposite.surface_distances(xyz));
+      xyz=>opposite.surface_distances(xyz),offset);
     for(const path of report.paths){
       const label=excursions[path.motion].label;
       if(path.min===null||path.coverage<1)issues.push(label+'覆盖不完整');
@@ -206,9 +242,19 @@ export function reviewCrown(editor:CrownEditor,tracer:MarginTracerHandle|null,
 
 export function reviewTicket(r:CrownReview) {
   const compact=(side:Neighbor|null)=>side?{minimum:side.minimum,area:side.area}:null;
-  const {opposingValues:_,shadowValues:_shadow, ...summary}=r;
-  return {...summary,mesial:compact(r.mesial),distal:compact(r.distal),unit:'mm',areaUnit:'mm²',
+  const {opposingValues:_,shadowValues:_shadow,paths, ...summary}=r;
+  return {...summary,paths:paths?.map(({values:_,...path})=>path),mesial:compact(r.mesial),distal:compact(r.distal),unit:'mm',areaUnit:'mm²',
     status:r.selfIntersection||!r.closed?'禁止导出':r.complete&&!r.issues.length?'自动检查完成':'待复核草稿'};
+}
+
+export function motionOverlay(values:Float32Array){
+  const colors=new Float32Array(values.length*3);
+  for(let i=0;i<values.length;i++){
+    const gap=values[i];
+    colors.set(!Number.isFinite(gap)?[1,.95,.8]:gap<0?[.96,.045,.025]:
+      gap<=.05?[1,.54,.04]:[.11,.62,.7],3*i);
+  }
+  return {values,colors};
 }
 
 export function contactOverlay(side:Neighbor|null,target:number) {

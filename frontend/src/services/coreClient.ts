@@ -1,13 +1,13 @@
 // 前端侧与算法 Worker 通信的客户端：Promise 风格的扁平 RPC。
 // 以后切换到后端 API 时，只需要替换这个文件里的实现，界面与 store 不用动。
 
-import type { CoreRequest, CoreResponse } from '../workers/worker';
+import type { CoreRequest, CoreResponse, DesignGenResult } from '../workers/worker';
 
 type Method = CoreRequest['method'];
 
 // Only inputs used to reconstruct a placement. A position rebuild intentionally
 // drops free sculpting, and only after confirmation and successful commit.
-type Step = {method:Method; args?:Record<string,unknown>};
+type Step = {method:Method; args?:Record<string,unknown>;rimRebuild?:boolean};
 const replayable = new Set<Method>([
   'open_stl','open_mesh','append_mesh','select_tooth','extract_component',
   'recon_edit','recon_undo','recon_reset','set_axis','detect_margin','follow_margin',
@@ -58,10 +58,19 @@ export class CoreClient {
     const step: Step | null = replayable.has(method)
       ? {method,args: structuredClone(args)} : null;
     const groovePlan = method === 'update_groove' ? structuredClone(args?.plan) : undefined;
+    const rim = method === 'apply_rim_axis' ? structuredClone(args) : undefined;
     const id = ++this.seq;
     return new Promise<T>((resolve, reject) => {
       this.pending.set(id, {
         resolve: (value, fittedTemplate) => {
+          // A proposal is single-use and revision-bound. Replay only the
+          // accepted geometry, never a search or a failed attempt.
+          if(rim){
+            const {axis,marginPoints}=value as {axis:number[];marginPoints:Float32Array};
+            const {tooth,plan,gridStep}=rim;
+            this.steps.push({method:'set_axis',args:{axis:axis.slice()}},
+              {method:'design_crown',rimRebuild:true,args:{tooth,plan,gridStep,marginPoints:Array.from(marginPoints),fittedTemplate}});
+          }
           // Rebuilds replay the last design (including its fitted template).
           // Fold a successful groove change into it, even when resetting a placement.
           if (groovePlan) {
@@ -99,12 +108,15 @@ export class CoreClient {
 
   // WASM calls are synchronous. Run placement in a disposable worker so Cancel
   // stops the CPU work immediately and leaves the original edit stack intact.
-  async place<T>(args:Record<string,unknown>, progress:(label:string,step:number,count:number)=>void,
-    protection?: {weights:Float32Array; indices:Uint32Array}):Promise<T> {
+  async place<T extends DesignGenResult>(args:Record<string,unknown>, progress:(label:string,step:number,count:number)=>void,
+    protection?: {weights:Float32Array; indices:Uint32Array},restoreRim?:DesignGenResult):Promise<T> {
     if (this.candidate || this.disposed) throw new Error('暂时无法开始就位计算');
+    if(restoreRim&&(!args.resetFirst||!this.steps.at(-1)?.rimRebuild||this.steps.at(-2)?.method!=='set_axis'))
+      throw Error('原就位记录已变化，未替换当前冠');
     const candidate = new CoreClient();
     this.candidate = candidate;
-    const steps = this.steps.filter(s => !(args.resetFirst && s.method === 'transform_crown'));
+    const steps = restoreRim ? this.steps.slice(0,-2) :
+      this.steps.filter(s => !(args.resetFirst && s.method === 'transform_crown'));
     const count = steps.length + (args.resetFirst ? 0 : 1);
     let adopted = false;
     try {
@@ -122,6 +134,19 @@ export class CoreClient {
         result = await candidate.call<T>('transform_crown',args);
       }
       if (!result || this.disposed || candidate.disposed || this.candidate !== candidate) throw new Error('计算已取消');
+      if(restoreRim){
+        // Recovery is run in a separate worker. Never replace the current
+        // design unless the actual pre-change crown and margin are reproduced.
+        const old=restoreRim, replay=result;
+        const same=(a:ArrayLike<number>,b:ArrayLike<number>)=>{
+          if(a.length!==b.length)return false;
+          for(let i=0;i<a.length;i++)if(a[i]!==b[i])return false;
+          return true;
+        };
+        if(!same(old.crown.positions,replay.crown.positions)||!same(old.crown.indices,replay.crown.indices)||
+          !same(old.marginPoints,replay.marginPoints)||!same(old.axis,replay.axis))
+          throw Error('无法精确恢复优化前的牙冠，已保留当前冠');
+      }
       if (protection) {
         const mesh = (result as {crown?:{indices:Uint32Array;positions:Float32Array}}).crown;
         if (!mesh || mesh.positions.length!==3*protection.weights.length ||

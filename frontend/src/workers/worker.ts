@@ -5,6 +5,7 @@ import {reviewCrown, type ReviewRequest, type Feature} from '../lib/crownReview'
 import {adaptDynamic, type DynamicRequest} from '../lib/dynamicAdapt';
 import type {LiveRequest, LiveSamples} from '../lib/liveContacts';
 import { crownGeometryKey, crownInputs, grooveInputs, validate, type Plan } from '../lib/prescription';
+import type { RimSuggestion } from '../lib/crownReview';
 import init, {
   version,
   ping,
@@ -160,6 +161,8 @@ export interface MeshBuffers {
 }
 
 export interface DesignGenResult {
+  /** Triangle IDs in the selected scan patch, never indices into the crown. */
+  flankFaces?: [Uint32Array,Uint32Array];
   manufacturingReport: string;
   /** A compatible parameter refit groups transferred displacements into one undo step. */
   transferredSculpt?: boolean;
@@ -246,7 +249,9 @@ let importedMesh: ImportedMesh | null = null;
 let toothMesh: ImportedMesh | null = null;
 let marginTracer: MarginTracerHandle | null = null;
 // Only successful designs can accept an incremental manufacturing pass.
-const generated = new WeakMap<MarginTracerHandle, { tooth: number; key: string }>();
+const generated = new WeakMap<MarginTracerHandle, { tooth: number; key: string; gridStep:number }>();
+const proposedAxis = new WeakMap<MarginTracerHandle,{revision:number;axis:number[]}>();
+type RimArgs = {tooth:number; revision:number; plan:Plan; gridStep:number};
 /// 任务 8：导入牙冠模型的编辑器（真实顶点编辑 + 撤销 + 导出）。
 let crownEditor: CrownEditor | null = null;
 /// 任务 9：每个已导入来源文件各保留一个独立网格句柄（多文件叠加，用于区分上下颌 / 对颌）。
@@ -729,6 +734,8 @@ export type CoreRequest =
   | { id: number; method: 'project_margin_edit'; args: { before: Float32Array; after: Float32Array } }
   | { id: number; method: 'follow_margin'; args: { points: number[] } }
   | { id: number; method: 'update_groove'; args: { tooth: number; plan: Plan } }
+  | { id: number; method:'suggest_rim_axis'; args:RimArgs & {maxTiltDeg:number} }
+  | { id: number; method:'apply_rim_axis'; args:RimArgs & {axis:number[]} }
   | {
       id: number;
       method: 'design_crown';
@@ -1068,6 +1075,7 @@ self.onmessage = async (event: MessageEvent<CoreRequest>) => {
           for(const side of [review.mesial,review.distal])if(side)transfer.push(side.values.buffer);
           if(review.opposingValues)transfer.push(review.opposingValues.buffer);
           if(review.shadowValues)transfer.push(review.shadowValues.buffer);
+          for(const path of review.paths??[])transfer.push(path.values.buffer);
         } finally {temporary?.free()}
         break;
       }
@@ -1309,6 +1317,40 @@ self.onmessage = async (event: MessageEvent<CoreRequest>) => {
           : marginTracer.update_groove(...args);
         break;
       }
+      case 'suggest_rim_axis':
+      case 'apply_rim_axis': {
+        ensureToothFresh();
+        const {revision,tooth,plan,gridStep}=req.args;
+        const current=marginTracer && generated.get(marginTracer);
+        if(!marginTracer || !current || revision!==crownRevision || current.tooth!==tooth ||
+           gridStep!==current.gridStep || validate(plan) || current.key!==crownGeometryKey(plan))
+          throw Error('牙位、设计参数或网格版本已变化，请先重新复核');
+        if(crownEditor || crownEdit9 || marginTracer.can_undo_sculpt() ||
+           marginTracer.sculpt_mask().some(v=>v!==0))
+          throw Error('检测到冠编辑或保护区，已保留原冠。请在未编辑的基准冠上优化就位道。');
+        const pending=proposedAxis.get(marginTracer);
+        proposedAxis.delete(marginTracer);
+        if(req.method==='suggest_rim_axis'){
+          const suggestion:RimSuggestion=JSON.parse(marginTracer.suggest_rim_axis(req.args.maxTiltDeg));
+          if(suggestion.axis)proposedAxis.set(marginTracer,{revision,axis:suggestion.axis});
+          result=suggestion;
+          break;
+        }
+        const {axis}=req.args;
+        if(!pending || pending.revision!==revision || axis.length!==3 ||
+          !pending.axis.every((v,i)=>Number.isFinite(v)&&v===axis[i]))
+          throw Error('候选方向已失效，请重新搜索');
+        const a=crownInputs(plan);
+        const started=performance.now();
+        const res=marginTracer.apply_rim_axis(axis[0],axis[1],axis[2],a.cementGap,
+          a.sealWidth,a.minOcclusal,a.minWall,gridStep);
+        clearLiveProbe();
+        fittedTemplate=marginTracer.fitted_template();
+        const packed=packDesignResult(res,performance.now()-started,marginTracer);
+        result=packed.out;
+        transfer=packed.transfer;
+        break;
+      }
       case 'design_crown': {
         const issue = validate(req.args.plan);
         if (issue) throw new Error(issue);
@@ -1384,7 +1426,7 @@ self.onmessage = async (event: MessageEvent<CoreRequest>) => {
         const elapsedMs = performance.now() - started;
         const packed = packDesignResult(res, elapsedMs, marginTracer);
         if (a.preserveEdits) packed.out.transferredSculpt = marginTracer.can_undo_sculpt();
-        generated.set(marginTracer, { tooth: a.tooth, key: crownGeometryKey(a.plan) });
+        generated.set(marginTracer, { tooth: a.tooth, key: crownGeometryKey(a.plan), gridStep:a.gridStep });
         dropCrownEdit9();
         result = packed.out;
         transfer = packed.transfer;
@@ -1704,14 +1746,19 @@ self.onmessage = async (event: MessageEvent<CoreRequest>) => {
     if(crownEditor && ['crown_editor_open','crown_reset','crown_undo','crown_transform','crown_sculpt','crown_screw_channel','crown_deform'].includes(req.method)){
       (result as EditResult).outerOffset=crownEditor.outer_offset;
     }
-    if (['design_crown','shape_crown','transform_crown'].includes(req.method) && marginTracer) {
+    if (['design_crown','shape_crown','transform_crown','apply_rim_axis'].includes(req.method) && marginTracer) {
+      if(toothMesh && selectedComponent===null){
+        const faces:[Uint32Array,Uint32Array]=[marginTracer.local_face_ids(0),marginTracer.local_face_ids(1)];
+        (result as DesignGenResult).flankFaces=faces;
+        transfer.push(faces[0].buffer,faces[1].buffer);
+      }
       (result as DesignGenResult).features=marginTracer.anatomical_features().split('\n').filter(Boolean).map(row=>{
         const [name,vertex,axial]=row.split('|');
         return {name,vertex:Number(vertex),axial:axial==='1'};
       });
     }
     if (['open_stl','open_mesh','append_mesh','select_tooth','extract_component','design_crown',
-      'shape_crown','transform_crown','crown_editor_open','crown_transform','crown_deform',
+      'apply_rim_axis','shape_crown','transform_crown','crown_editor_open','crown_transform','crown_deform',
       'crown_screw_channel','edit_feature','adapt_current','adapt_dynamic','shell_brush','crown_sculpt',
       'sculpt_crown','undo_sculpt','reset_sculpt','crown_undo','crown_reset','refine_patch','restore_crown_draft'].includes(req.method)) crownRevision++;
     if (firstFreeEdit && !(result as EditResult).canUndo) dropCrownEdit9();

@@ -50,6 +50,68 @@ test('placement replay folds only acknowledged groove updates into the fitted de
   assert.deepEqual(requests[0].args.fittedTemplate, template)
 })
 
+test('placement replays only the committed rim axis and exact template, without stale proposals',async t=>{
+  const original=globalThis.Worker, calls=[]
+  t.after(()=>{
+    if(original)globalThis.Worker=original
+    else delete globalThis.Worker
+  })
+  const template=Float64Array.of(1.123456789)
+  globalThis.Worker=class {
+    postMessage({id,method,args}){
+      calls.push([method,args])
+      const ok=method!=='apply_rim_axis'||args.revision===3
+      const result={axis:[0,.1,-.995],marginPoints:Float32Array.of(1,2,3)}
+      queueMicrotask(()=>this.onmessage({data:{id,ok,result,error:'stale',fittedTemplate:template}}))
+    }
+    terminate(){}
+  }
+  const client=new CoreClient()
+  t.after(()=>client.dispose())
+  await client.call('design_crown',{tooth:26,plan:defaults})
+  await client.call('suggest_rim_axis',{revision:3})
+  await assert.rejects(client.call('apply_rim_axis',{revision:2}),/stale/)
+  const accepted=await client.call('apply_rim_axis',{revision:3,tooth:26,plan:defaults,gridStep:.08})
+  accepted.axis.fill(0)
+  accepted.marginPoints.fill(0)
+  calls.length=0
+  await client.place({resetFirst:true},()=>{})
+  assert.deepEqual(calls.map(([method])=>method),['design_crown','set_axis','design_crown'])
+  assert.deepEqual(calls[1][1].axis,[0,.1,-.995])
+  assert.deepEqual(calls[2][1],{tooth:26,plan:defaults,gridStep:.08,marginPoints:[1,2,3],fittedTemplate:template})
+})
+
+test('restore a prior rim only if the previous design replays exactly, including topology',async t=>{
+  const original=globalThis.Worker
+  t.after(()=>{if(original)globalThis.Worker=original;else delete globalThis.Worker})
+  const workers=[]
+  const expected={crown:{positions:Float32Array.of(0,0,1),indices:Uint32Array.of(0,1,2)},
+    axis:[0,0,1],marginPoints:Float32Array.of(1,2,3)}
+  let mismatch=false
+  globalThis.Worker=class {
+    constructor(){workers.push(this)}
+    postMessage({id}){
+      const result=structuredClone(expected)
+      if(mismatch)result.crown.indices.reverse()
+      queueMicrotask(()=>this.onmessage({data:{id,ok:true,result}}))
+    }
+    terminate(){this.stopped=true}
+  }
+  const client=new CoreClient()
+  t.after(()=>client.dispose())
+  const restore=()=>client.place({resetFirst:true},()=>{},undefined,expected)
+  await client.call('design_crown',{tooth:26,plan:defaults})
+  await assert.rejects(restore(),/原就位记录/)
+  await client.call('apply_rim_axis',{revision:1,tooth:26,plan:defaults,gridStep:.08})
+  mismatch=true
+  await assert.rejects(restore(),/已保留当前冠/)
+  assert(!workers[0].stopped&&workers[1].stopped)
+  mismatch=false
+  assert.deepEqual(await restore(),expected)
+  assert(workers[0].stopped)
+  await assert.rejects(restore(),/原就位记录/)
+})
+
 test('replaying a confirmed placement keeps the transform before its parameter refit',async t=>{
   const original=globalThis.Worker, calls=[]
   t.after(()=>{

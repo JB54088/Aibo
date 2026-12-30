@@ -279,11 +279,24 @@ impl CrownEditor {
             .collect()
     }
 
-    // Only labelled, unambiguously matched neighbour fragments are trustworthy.
-    // Return the sampled minimum followed by one signed distance per outer vertex.
+    // Open local flanks have their own coverage-aware query. Never pass those
+    // surfaces to the closed-fragment distance map or whole-tooth adaptation.
     pub fn contact_samples(&self, tracer: &MarginTracerHandle, slot: usize) -> Vec<f32> {
-        if self.shell.is_none() || slot > 2 || (slot < 2 && tracer.prescription.local) {
+        if self.shell.is_none() || slot > 2 {
             return vec![];
+        }
+        if slot < 2 && tracer.prescription.local {
+            if self
+                .shell
+                .as_ref()
+                .zip(tracer.crown_cache.as_ref())
+                .is_none_or(|(shell, cache)| shell.inner.positions != cache.inner.mesh.positions)
+            {
+                return vec![];
+            }
+            return tracer
+                .prescription
+                .local_samples(&self.mesh, self.outer_offset, slot);
         }
         let Some(scan) = &tracer.prescription.scans[slot] else {
             return vec![];

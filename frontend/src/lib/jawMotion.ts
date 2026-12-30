@@ -14,6 +14,20 @@ export type Surface = {
   xyz:Float32Array; triangles:Uint32Array; points:Float32Array; upper:boolean;
 };
 
+// Retain every player frame. Resolve contacts between adjacent frames at
+// 0.05 mm of incisal travel on sliding paths and 0.125 mm over the first
+// 2 mm of opening. These remain discrete samples of a simulated trajectory.
+function sweepSteps(refined:number):readonly number[] {
+  const out:number[]=[];
+  for(let i=0;i<=steps;i++){
+    out.push(i);
+    if(i<refined)out.push(i+.5);
+  }
+  return Object.freeze(out);
+}
+const opening=sweepSteps(Math.ceil(2*steps/excursions.open.mm)), sliding=sweepSteps(steps);
+export const reviewSteps=(motion:Excursion)=>motion==='open'?opening:sliding;
+
 // Row-major 3x4 rigid transform applied to the entire mandible. The opening
 // parameter is vertical displacement at the reference incisal point, not at every tooth.
 export function jawPose(q:Query, step:number) {
@@ -90,12 +104,13 @@ export function indexOpposition({xyz,triangles,points,upper}:Surface) {
     }
     return best;
   };
-  return (pose:number[], step:number):Frame=>{
+  // Candidate crowns can reuse this index and probe only modified vertices.
+  return (pose:number[], step:number, samples:Float32Array=points):Frame=>{
     const m=relativePose(pose,upper);
-    const values=new Float32Array(points.length/3).fill(NaN);
+    const values=new Float32Array(samples.length/3).fill(NaN);
     let minimum=Infinity;
-    for(let i=0;i<points.length;i+=3) {
-      const a=points[i], b=points[i+1], c=points[i+2];
+    for(let i=0;i<samples.length;i+=3) {
+      const a=samples[i], b=samples[i+1], c=samples[i+2];
       const x=m[0]*a+m[1]*b+m[2]*c+m[3], y=m[4]*a+m[5]*b+m[6]*c+m[7];
       if (x<x0 || x>x1 || y<y0 || y>y1) continue;
       const bin=bins[Math.floor((y-y0)*scale)*width+Math.floor((x-x0)*scale)];

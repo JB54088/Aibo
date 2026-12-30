@@ -88,6 +88,7 @@ interface ViewportProps {
   focus?: MeshBuffers | null;
   /** 任务 9：选中牙网格顶点色（就位道倒凹热力图） */
   focusColors?: Float32Array | null;
+  flankFaces?: Uint32Array;
   survey?: AxisAnalyzeResult | null;
   /** 任务 9：牙冠顶点色（厚度 / 咬合热力图） */
   crownColors?: Float32Array | null;
@@ -238,6 +239,7 @@ export default function Viewport({
   sculptRadius,
   focus = null,
   focusColors = null,
+  flankFaces,
   survey = null,
   crownColors = null,
   sectionSegments = null,
@@ -1142,6 +1144,7 @@ export default function Viewport({
           scanColorCount: st.meshObj?.geometry.getAttribute('color')?.count ?? 0,
           crownColorCount: crownGeo?.getAttribute('color')?.count ?? 0,
           focusColored: !!focusMat?.vertexColors,
+          flankFaceCount: ((focus?.getObjectByName('flank') as THREE.Mesh|undefined)?.geometry.index?.count??0)/3,
           focusColorCount: focusGeo?.getAttribute('color')?.count ?? 0,
           hasFocus: !!focus,
           sectionCount,
@@ -1683,6 +1686,31 @@ export default function Viewport({
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [focus]);
+
+  // Use exact patch triangle IDs. Vertex colours would bleed across the
+  // boundary into adjacent gingiva and the preparation.
+  useEffect(()=>{
+    const parent=focusRef.current;
+    if(!parent || !focus || !flankFaces?.length)return;
+    const indices=new Uint32Array(3*flankFaces.length);
+    for(let i=0;i<flankFaces.length;i++){
+      const start=3*flankFaces[i];
+      if(start+2>=focus.indices.length)return;
+      indices.set(focus.indices.subarray(start,start+3),3*i);
+    }
+    const geometry=new THREE.BufferGeometry();
+    geometry.setAttribute('position',parent.geometry.getAttribute('position'));
+    geometry.setAttribute('normal',parent.geometry.getAttribute('normal'));
+    geometry.setIndex(new THREE.BufferAttribute(indices,1));
+    const material=new THREE.MeshStandardMaterial({color:0x18cebc,side:THREE.DoubleSide,
+      polygonOffset:true,polygonOffsetFactor:-3,polygonOffsetUnits:-3});
+    const patch=new THREE.Mesh(geometry,material);
+    patch.name='flank';
+    patch.renderOrder=5;
+    patch.raycast=()=>{};
+    parent.add(patch);
+    return ()=>{parent.remove(patch);geometry.dispose();material.dispose()};
+  },[focus,flankFaces]);
 
   // 任务 9：选中牙顶点色（就位道倒凹热力图）与清除
   useEffect(() => {

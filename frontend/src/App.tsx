@@ -46,9 +46,10 @@ import { deformationAxis, gestureAmount, operations, type ArapCommand, type Arap
 import { brushKinds, initialBrushSettings, isPull, maskOperation, protectedVertices, type BrushKind } from './lib/crownBrush';
 import { Layer, Views, ToolPanel, MarginHelp, Stepper, BrushControls, BrushIcon, type Detector, type Tool } from './components/Workbench';
 import { defaults, type Plan, exportPlan, calculationKey, crownGeometryKey, modelReview } from './lib/prescription';
-import {initialGuidance} from './lib/jawMotion';
-import {contactOverlay,reviewTicket,shadowOverlay} from './lib/crownReview';
-import {AnatomyPanel,ContactPanel,FitComparison,ReviewPanel,mm,useCrownReview} from './components/CrownReview';
+import {initialGuidance,type Excursion} from './lib/jawMotion';
+import {volumeText} from './features/model-builder/format';
+import {contactOverlay,reviewTicket,shadowOverlay,motionOverlay,type RimSuggestion} from './lib/crownReview';
+import {AnatomyPanel,ContactPanel,FitComparison,ReviewPanel,RimPanel,mm,useCrownReview} from './components/CrownReview';
 import {fitOverlay,outerMovement,type FitView,type Movement} from './lib/refitComparison';
 
 /** 牙冠解剖形态参数（DentCraft anatomy 模板倍率）。 */
@@ -517,6 +518,7 @@ export default function App() {
   const [contactSide,setContactSide]=useState<'mesial'|'distal'>('mesial');
   const [featureIndex,setFeatureIndex]=useState(0);
   const [guidance,setGuidance]=useState(initialGuidance);
+  const [dynamicPasses,setDynamicPasses]=useState<1|3>(1);
   useEffect(()=>{setFeatureIndex(0);setGuidance(initialGuidance);setContactSide('mesial')},[tooth,sources]);
   const [crownEditBusy, setCrownEditBusy] = useState(false);
   const [crownEditStatus, setCrownEditStatus] = useState<string | null>(null);
@@ -627,7 +629,18 @@ export default function App() {
   const [contactDraft,setContactDraft] = useState({proximal:plan.proximal,occlusal:plan.occlusal});
   const [fitView,setFitView]=useState<FitView|null>(null);
   const [shadowView,setShadowView]=useState(false);
-  useEffect(()=>{setShadowView(false)},[tool]);
+  const [motionView,setMotionView]=useState<Excursion>();
+  const [showFlank,setShowFlank]=useState(false);
+  const [rimChoice,setRimChoice]=useState<{positions:Float32Array;revision:number;maxTiltDeg:number;proposal?:RimSuggestion;status?:string}>();
+  const [rimHistory,setRimHistory]=useState<{previous:DesignGenResult;positions:Float32Array;
+    plan:Plan;rim:number|null;jaw?:number;die?:number}>();
+  useEffect(()=>{
+    if(rimHistory&&(design?.crown.positions!==rimHistory.positions||plan!==rimHistory.plan||sculptSteps||crownOverride))
+      setRimHistory(undefined);
+  },[rimHistory,design,plan,sculptSteps,crownOverride]);
+  useEffect(()=>{setShadowView(false);setMotionView(undefined)},[tool]);
+  useEffect(()=>{setShowFlank(false)},[focus,detection]);
+  useEffect(()=>{setDynamicPasses(1);setRimChoice(undefined)},[tooth,focus]);
   const [comparison,setComparison]=useState<{positions:Float32Array;move:Movement|null;transferred?:boolean}>();
   const contactDirty = +contactDraft.proximal !== +plan.proximal || +contactDraft.occlusal !== +plan.occlusal;
   const pendingEdit = transformPending ? '位置调整' : !!design && shapeDirty ? '牙冠形态' : !!design && contactDirty ? '间距' : '';
@@ -2335,7 +2348,7 @@ export default function App() {
     setCrownEditStatus('正在计算运动包络并复核约束…');
     try {
       const res=await client.call<EditResult>('adapt_dynamic',{
-        tooth, opposing:oppositeIndex, guidance, occlusal:+plan.occlusal,
+        tooth, opposing:oppositeIndex, guidance, occlusal:+plan.occlusal,passes:dynamicPasses,
       });
       applyCrownOverride(res,crownBuffers.indices);
       setCrownEditStatus(res.dynamicStatus || '已调整，请复核运动轨迹。');
@@ -3914,8 +3927,69 @@ export default function App() {
   const review = crownReview && models.warnings.length
     ? {...crownReview, issues:[...crownReview.issues,...models.warnings]} : crownReview;
   const needsContactReview = !!crownBuffers && (!review || !!review.issues.length);
+  const rimBlocked=!!(sculptSteps||crownOverride||protectedCount||appliedCount||!shapeIsDefault);
+  const currentRim=rimChoice && rimChoice.positions===design?.crown.positions &&
+    rimChoice.revision===review?.revision ? rimChoice:undefined;
+  const previousRim=rimHistory?.positions===design?.crown.positions&&plan===rimHistory?.plan?rimHistory:undefined;
+  const assemblyReport=models.fit?.report;
+  const dieIssue=models.parts.find(item=>item.arch===models.arch)?.job.valid?.report.dieError;
+  const runRim=async (maxTiltDeg:number,direction?:number[],restore=false)=>{
+    const client=clientRef.current;
+    if(!client||!design||locked||pendingEdit||rimBlocked||!review?.complete)return;
+    const {revision}=review;
+    const key={positions:design.crown.positions,revision,maxTiltDeg};
+    const input={tooth,plan,gridStep,revision};
+    setAxisBusy(true);
+    setSculptMode(false);
+    setRimChoice({...key,status:restore?'恢复原冠并核对全部顶点…':direction?'重建内外冠并检查两侧就位净余量…':'正在对比就位方向与边缘悬突…'});
+    try{
+      if(!direction&&!restore){
+        const proposal=await client.call<RimSuggestion>('suggest_rim_axis',{...input,maxTiltDeg});
+        if(clientRef.current===client)setRimChoice({...key,proposal});
+        return;
+      }
+      if(restore&&!previousRim)return;
+      const res=restore?await client.place<DesignGenResult>({resetFirst:true},()=>{},undefined,previousRim!.previous)
+        :await client.call<DesignGenResult>('apply_rim_axis',{...input,axis:direction});
+      if(clientRef.current!==client)return;
+      setRimHistory(restore?undefined:{previous:design,positions:res.crown.positions,plan,
+        jaw:assemblyReport?.jaw.volume,die:assemblyReport?.die?.volume,rim:review.shadow?.rim??null});
+      invalidateSculpt();
+      resetTransformState();
+      setCrownMask(null);
+      setCrownXray(false);
+      setFitView(null);
+      setDesign(res);
+      setAxis(res.axis);
+      setWorkingSide(res.axis[2]<0?-1:1);
+      setMarginMeta(m=>m?{...m,axis:res.axis}:m);
+      setMarginPoints(res.marginPoints);
+      setComparison(undefined);
+      setAxisStatus(null);
+      setAxisInfo(null);
+      setFocusColors(null);
+      setHeat(null);
+      setHeatStatus(null);
+      setSliceSegments(null);
+      setSliceStatus(null);
+      setCrownEditStatus(null);
+      setRimChoice(undefined);
+      setError(null);
+      activateCheck(null);
+      setShowCrown(true);
+      setAlpha(a=>({...a,crown:100}));
+      setMotionView(undefined);
+      setShadowView(true);
+    }catch(e){
+      if(clientRef.current===client){
+        const status=e instanceof Error?e.message:String(e);
+        if(restore)setError(status);
+        setRimChoice({...key,status});
+      }
+    }finally{if(clientRef.current===client)setAxisBusy(false)}
+  };
   const contactSummary = !crownBuffers?undefined:review?
-    '近中 '+mm(review.mesial?.minimum)+' · 远中 '+mm(review.distal?.minimum)
+    (review.flanks?.length?'局部估计 · ':'')+'近中 '+mm(review.mesial?.minimum)+' · 远中 '+mm(review.distal?.minimum)
       +(review.antagonist!=null?' · 对颌三维 '+mm(review.antagonist):'')
       +(review.issues.length?'。待复核 · '+review.issues.join('、'):'')
     :reviewError||'当前网格尚未复核';
@@ -3924,13 +3998,18 @@ export default function App() {
     {单冠: design?.manufacturingReport, 配套牙模: modelCheck, 装配测距: design?.contactReport,
       打印模型: models.issue || models.ticket});
   const currentSide=detection==='contacts'?review?.[contactSide]:null;
+  const currentFlank=detection==='contacts'?design?.flankFaces?.[contactSide==='mesial'?0:1]:undefined;
   const neighborColors=useMemo(()=>contactOverlay(currentSide??null,+plan.proximal),[currentSide,plan.proximal]);
   const fitVisible=tool==='sculpt'&&!detection&&!direct&&!maskMode&&!inOverview;
   const fitMap=useMemo(()=>{
+    if(tool==='export'&&!detection&&motionView&&crownReview?.paths){
+      const path=crownReview.paths.find(p=>p.motion===motionView);
+      if(path && path.values.length*3===crownBuffers?.positions.length)return motionOverlay(path.values);
+    }
     if(tool==='export'&&!detection&&shadowView&&crownReview?.shadowValues&&crownBuffers)
       return shadowOverlay(crownReview.shadowValues,crownBuffers.positions,crownReview.shadow?.point);
     return fitVisible?fitOverlay(fitView,crownReview,contactDraft,currentComparison?.move):null;
-  },[tool,detection,shadowView,crownBuffers,fitVisible,fitView,crownReview,contactDraft,currentComparison]);
+  },[tool,detection,shadowView,motionView,crownBuffers,fitVisible,fitView,crownReview,contactDraft,currentComparison]);
   const features=design && crownBuffers?.indices.length===design.crown.indices.length?
     design.features??[]:[];
   const featureColors=useMemo(()=>{
@@ -4059,6 +4138,7 @@ export default function App() {
   </>;
   const inspectionPanel=detection==='contacts' ? <ContactPanel report={review} error={reviewError}
       preview={liveMap}
+      showFlank={showFlank} toggleFlank={currentFlank?.length?()=>setShowFlank(!showFlank):undefined}
       side={contactSide} change={setContactSide} recheck={repeatReview} disabled={locked||!!pendingEdit}
       adapt={()=>void applyLocalEdit()} status={crownEditStatus}/>
     :detection==='slice' ? <div className="inspect-body">
@@ -4097,6 +4177,11 @@ export default function App() {
         <Icon name="axis" size={16}/>动态咬合模拟<Icon name="next" size={14}/>
       </button>}
     {detection==='occlusion' && design && !occlusionIssue && !prepCheck && !inspectBoth && <>
+      <div className="mode-row review-passes" aria-label="运动干涉调整轮次">
+        {([1,3] as const).map(n=><button key={n} type="button" aria-pressed={dynamicPasses===n}
+          disabled={locked} data-testid={'dynamic-passes-'+n} onClick={()=>setDynamicPasses(n)}>
+          {n===1?'单轮 ≤ 0.35 mm':'精修 ≤ 3 轮 / 0.70 mm'}</button>)}
+      </div>
       <button className="line-action" data-testid="adapt-dynamic" onClick={()=>void applyDynamic()}
         disabled={locked || !!pendingEdit || guidance.lift!==0 || !!heatStatus}>
         按模拟运动减干涉</button>
@@ -4482,7 +4567,7 @@ export default function App() {
               workingSide={workingSide}
               tooth={tooth}
               crownPlacement={design?.placement}
-              alpha={visibleAlpha}
+              alpha={showFlank&&currentFlank?.length?{...visibleAlpha,focus:100}:visibleAlpha}
               printLayers={assembly ? models.layers : undefined}
               view={view}
               inner={importMode === 'crown' ? null : (design?.inner ?? null)}
@@ -4530,6 +4615,7 @@ export default function App() {
               sculptMode={!drawing && (importMode === 'crown' ? editSculptEnabled : sculptEnabled)}
               sculptRadius={sculptRadius}
               focus={focus}
+              flankFaces={showFlank?currentFlank:undefined}
               focusColors={currentHeat?.prep ? heatColors ?? null : focusColors ?? focus?.scanColors}
               crownColors={fitMap?.colors??liveMap?.colors??neighborColors??featureColors??(currentHeat && !currentHeat.prep ? heatColors ?? null : null)}
               sectionSegments={detection === 'slice' ? sliceSegments : null}
@@ -4956,9 +5042,39 @@ export default function App() {
                       <ModelDownloads models={models} />
                       <h3>{tooth} 号牙 · 单冠</h3>
                       {crownBuffers && <ReviewPanel r={review} error={reviewError} retry={repeatReview}
-                        showShadow={!!fitMap} toggleShadow={()=>{
-                          if(!fitMap){activateCheck(null);setShowCrown(true);setAlpha(a=>({...a,crown:100}))}
-                          setShadowView(!fitMap);
+                        rimPanel={<>
+                          {previousRim&&<div className="review survey-panel" data-testid="rim-compare">
+                            <b>调整前后 · 颈缘与装配</b>
+                            <small>颈缘净余量 {mm(previousRim.rim)} → {mm(review?.shadow?.rim)}</small>
+                            {dieIssue&&<small className="negative" data-testid="rim-die-warning">新方向下代型未生成。{dieIssue}</small>}
+                            {models.fit?.error&&<small className="negative">{models.fit.error}</small>}
+                            {(['jaw','die'] as const).map(k=>{
+                              const a=previousRim[k],b=assemblyReport?.[k]?.volume;
+                              if(a==null&&b==null)return null;
+                              const worse=a!=null&&b!=null&&b>a;
+                              return <small key={k} className={worse?'negative':''}>
+                                {k==='jaw'?'牙模':'代型'}重叠 {a==null?'未测':volumeText(a)} → {b==null?'待复核':volumeText(b)} mm³
+                                {worse&&' · 重叠增加，请复核'}
+                              </small>;
+                            })}
+                            <button className="line-action" data-testid="rim-restore"
+                              disabled={locked||!!pendingEdit||rimBlocked} onClick={()=>void runRim(0,undefined,true)}>
+                              {axisBusy?'正在计算…':'恢复优化前的牙冠'}</button>
+                            <small>可在后续编辑前恢复上一次方向及牙冠。</small>
+                          </div>}
+                          {design&&review?.shadow?.rim!=null&&review.shadow.rim<-.0005&&
+                            <RimPanel proposal={currentRim?.proposal} limit={currentRim?.maxTiltDeg} status={currentRim?.status}
+                              disabled={locked||!!pendingEdit} blocked={rimBlocked} run={runRim}/>}
+                        </>}
+                        motion={fitMap?motionView:undefined} toggleMotion={value=>{
+                          activateCheck(null);setShowCrown(true);setAlpha(a=>({...a,crown:100}));
+                          setShadowView(false);
+                          setMotionView(fitMap&&motionView===value?undefined:value);
+                        }}
+                        showShadow={shadowView&&!!fitMap} toggleShadow={()=>{
+                          if(!shadowView||!fitMap){activateCheck(null);setShowCrown(true);setAlpha(a=>({...a,crown:100}))}
+                          setMotionView(undefined);
+                          setShadowView(!shadowView||!fitMap);
                         }}/>}
                       {blocked ? (
                         <div className="warn-box">网格未封闭，请修复后再导出。</div>

@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
-import {initialGuidance,steps,excursions,jawPose,relativePose,indexOpposition,mergeMinimum} from '../src/lib/jawMotion.ts';
+import {initialGuidance,steps,excursions,jawPose,relativePose,indexOpposition,mergeMinimum,reviewSteps} from '../src/lib/jawMotion.ts';
 import {occlusionMap} from '../src/lib/occlusion.ts';
-import {simulateReview} from '../src/lib/crownReview.ts';
+import {simulateReview,motionOverlay,reviewTicket} from '../src/lib/crownReview.ts';
 
 const lowerBounds=[-36,-40,-13,36,19,0];
 const close=(a,b,tol=1e-6)=>assert(Math.abs(a-b)<tol,`${a} vs ${b}`);
@@ -64,22 +64,44 @@ console.log('PASS signed gap, overlap, no hit, full path minimum, fixed colour r
 for(const upper of [true,false]){
   const points=Float32Array.of(60,40,2);
   const guidance={...initialGuidance,lift:0.2};
+  const schedule=Object.keys(excursions).flatMap(motion=>reviewSteps(motion).map(i=>({motion,i})));
+  assert.equal(schedule.length,432);
   let calls=0;
   const paths=simulateReview({points,triangles,xyz,upper},lowerBounds,guidance,q=>{
-    const motion=Object.keys(excursions)[Math.floor(calls/(steps+1))];
-    const pose=jawPose({motion,lowerBounds,guidance},calls%(steps+1));
+    const {motion,i}=schedule[calls];
+    const pose=jawPose({motion,lowerBounds,guidance},i);
     assert.deepEqual([...q],apply(relativePose(pose,upper),points));
     calls++;
     return Float64Array.of(calls%2===0?0.12:NaN);
   });
-  assert.equal(calls,4*(steps+1));
+  assert.equal(calls,schedule.length);
   for(const path of paths){
     assert.equal(path.coverage,0);
     assert.equal(path.min,null);
     assert.equal(path.offAxis.nearest,0.12);
-    assert.equal(path.offAxis.samples,steps+1);
+    assert.equal(path.offAxis.samples,reviewSteps(path.motion).length);
+    assert.equal(path.samples,path.offAxis.samples);
     assert(path.offAxis.measured<path.offAxis.samples);
     assert.equal(path.offAxis.missing,1);
   }
 }
 console.log('PASS off-axis probes use opposing coordinates and preserve missing projection warnings');
+
+// Both probes leave this small mesh. Only the observed interference may be
+// coloured, including when the intaglio occupies an initial index range.
+{
+  const points=Float32Array.of(10.5,1.5,5,10.5,1.5,1.5);
+  const paths=simulateReview({points,triangles,xyz,upper:true},lowerBounds,initialGuidance,undefined,3);
+  const forward=paths.find(p=>p.motion==='forward');
+  assert.equal(forward.affected,1);
+  assert.equal(forward.worstVertex,4);
+  assert.deepEqual(forward.point,[10.5,1.5,1.5]);
+  assert(forward.incompleteAtWorst);
+  assert.equal(forward.values.length,5);
+  assert(forward.values.slice(0,4).every(Number.isNaN));
+  assert(forward.values[4]<0);
+  const {colors}=motionOverlay(forward.values);
+  assert(colors[13]<.1&&colors[10]>.9);
+  assert(!JSON.stringify(reviewTicket({paths})).includes('"values"'));
+}
+console.log('PASS partial motion coverage, cumulative interference colours and compact report');

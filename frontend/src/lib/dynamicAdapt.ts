@@ -1,43 +1,93 @@
 import { restore_crown_draft, type CrownEditor, type ImportedMesh, type MarginTracerHandle } from '../../generated/wasm/aier_core.js';
-import { excursions, indexOpposition, jawPose, steps, type Excursion, type Guidance, type Surface } from './jawMotion.ts';
+import { excursions, indexOpposition, jawPose, reviewSteps, type Excursion, type Guidance, type Surface } from './jawMotion.ts';
 
-export type DynamicRequest = { tooth:number; opposing:number; guidance:Guidance; occlusal:number };
+export type DynamicRequest = { tooth:number; opposing:number; guidance:Guidance; occlusal:number; passes?:1|3 };
 const motions = Object.keys(excursions) as Excursion[];
 const maxReduction = 0.35;
+type VertexStats={
+  minima:Float32Array;
+  negatives:Uint16Array;
+  dropouts:Uint16Array;
+  energies:Float64Array;
+};
+type Reference={paths:VertexStats[];zero:Float32Array};
 
 // Use the simulator's directional convention. Negative projection is a
 // measured interference. Missing rays must never be treated as free space.
-export function motionEnvelope(surface:Surface, lowerBounds:number[], guidance:Guidance) {
-  const sample=indexOpposition(surface);
-  const n=surface.points.length/3;
+function summarize(n:number, frame:(motion:Excursion,step:number)=>Float32Array,
+  prior?:Reference, changed?:number[]) {
   const min=new Float32Array(n).fill(Infinity);
   const covered=new Uint8Array(n).fill(1);
-  let zero:Float32Array|undefined;
-  const paths=motions.map(motion=>{
-    let worst=Infinity, count=0, energy=0, missing=0;
-    for(let i=0;i<=steps;i++){
-      const frame=sample(jawPose({motion,lowerBounds,guidance},i),i);
-      zero??=frame.values;
-      for(let j=0;j<n;j++){
-        const d=frame.values[j];
+  const zero=prior?prior.zero.slice():new Float32Array(n);
+  const paths=motions.map((motion,path)=>{
+    const ref=prior?.paths[path];
+    const minima=ref?ref.minima.slice():new Float32Array(n).fill(Infinity);
+    const negatives=ref?ref.negatives.slice():new Uint16Array(n);
+    const dropouts=ref?ref.dropouts.slice():new Uint16Array(n);
+    const energies=ref?ref.energies.slice():new Float64Array(n);
+    if(changed)for(const j of changed){
+      minima[j]=Infinity;
+      negatives[j]=dropouts[j]=energies[j]=0;
+    }
+    for(const i of reviewSteps(motion)){
+      const values=frame(motion,i);
+      for(let k=0;k<values.length;k++){
+        const j=changed?changed[k]:k;
+        const d=values[k];
+        if(path===0&&i===0)zero[j]=d;
         if(!Number.isFinite(d)){
-          covered[j]=0;
-          missing++;
+          dropouts[j]++;
           continue;
         }
-        min[j]=Math.min(min[j],d);
-        worst=Math.min(worst,d);
-        if(d<0){ count++; energy+=d*d; }
+        minima[j]=Math.min(minima[j],d);
+        if(d<0){ negatives[j]++; energies[j]+=d*d; }
       }
     }
-    return {motion,worst,count,energy,missing};
+    let worst=Infinity, count=0, energy=0, missing=0;
+    for(let j=0;j<n;j++){
+      min[j]=Math.min(min[j],minima[j]);
+      worst=Math.min(worst,minima[j]);
+      count+=negatives[j];energy+=energies[j];missing+=dropouts[j];
+      if(dropouts[j])covered[j]=0;
+    }
+    return {motion,worst,count,energy,missing,minima,negatives,dropouts,energies};
   });
   const worst=Math.min(...paths.map(p=>p.worst));
   const affected=min.reduce((sum,d)=>sum+Number(d<0),0);
   const unobserved=covered.reduce((sum,c)=>sum+1-c,0);
-  return {paths,min,zero:zero!,covered,worst,affected,unobserved};
+  return {paths,min,zero,covered,worst,affected,unobserved};
 }
-type Envelope=ReturnType<typeof motionEnvelope>;
+type Envelope=ReturnType<typeof summarize>;
+
+export function motionEnvelope(surface:Surface, lowerBounds:number[], guidance:Guidance) {
+  const sample=indexOpposition(surface);
+  return summarize(surface.points.length/3,(motion,i)=>sample(jawPose({motion,lowerBounds,guidance},i),i).values);
+}
+
+// Every trial has the same topology, antagonist and trajectory. Keep only
+// per-vertex reductions (64 bytes per vertex for all four paths) and project
+// changed vertices. Re-aggregate in ID order for identical full/sparse sums.
+export function indexEnvelope(surface:Surface,lowerBounds:number[],guidance:Guidance) {
+  const sample=indexOpposition(surface), {points}=surface, n=points.length/3;
+  const before=summarize(n,(motion,i)=>sample(jawPose({motion,lowerBounds,guidance},i),i).values);
+  function evaluate(candidate:Float32Array){
+    if(candidate.length!==points.length)throw Error('动态复核顶点数量不匹配');
+    const changed:number[]=[];
+    for(let j=0;j<points.length;j+=3){
+      if(points[j]!==candidate[j]||points[j+1]!==candidate[j+1]||points[j+2]!==candidate[j+2])
+        changed.push(j/3);
+    }
+    if(!changed.length)return before;
+    const queries=new Float32Array(changed.length*3);
+    for(let k=0;k<changed.length;k++){
+      const j=changed[k]*3;
+      queries[3*k]=candidate[j];queries[3*k+1]=candidate[j+1];queries[3*k+2]=candidate[j+2];
+    }
+    return summarize(n,(motion,i)=>sample(jawPose({motion,lowerBounds,guidance},i),i,queries).values,
+      before,changed);
+  }
+  return {before,evaluate};
+}
 
 export function reliefDemand(before:Envelope, target:number, signed:Float32Array){
   const n=before.min.length;
@@ -56,6 +106,16 @@ export function reliefDemand(before:Envelope, target:number, signed:Float32Array
 
 // A smaller projected overlap cannot be bought by discarding a ray, adding
 // interference on a different path, or losing an existing static contact.
+function worsenedVertex(before:Envelope,after:Envelope,i:number){
+  if(before.covered[i] && !after.covered[i])return true;
+  for(let j=0;j<before.paths.length;j++){
+    const a=before.paths[j],b=after.paths[j];
+    if(b.dropouts[i]>a.dropouts[i]||b.negatives[i]>a.negatives[i]||b.energies[i]>a.energies[i]||
+       b.minima[i]<Math.min(0,a.minima[i]))return true;
+  }
+  return false;
+}
+
 export function improvedMotion(before:Envelope,after:Envelope){
   let improved=false;
   for(let j=0;j<before.paths.length;j++){
@@ -64,15 +124,29 @@ export function improvedMotion(before:Envelope,after:Envelope){
     if(b.count<a.count || (a.worst<0 && b.worst-a.worst>=0.0001)) improved=true;
   }
   for(let i=0;i<before.min.length;i++){
-    if(before.covered[i] && !after.covered[i])return false;
-    if(after.min[i]<Math.min(0,before.min[i]))return false;
+    if(worsenedVertex(before,after,i))return false;
+    if(before.min[i]<0&&after.min[i]-before.min[i]>=0.0001)improved=true;
   }
   return improved;
 }
 
+// Residuals are signed by the existing insertion-path solver. Check both
+// sides (including face probes) independently, preserving all known data.
+export function shadowPreserved(before:Float64Array,after:Float64Array){
+  if(!before.length)return true;
+  if(before.length!==after.length||(!before[2]&&after[2]))return false;
+  for(const j of [0,1,7]){
+    const old=before[j], next=after[j];
+    if(Number.isFinite(old)&&(!Number.isFinite(next)||next<Math.min(0,old)))return false;
+    if(!Number.isFinite(old)&&next<0)return false;
+  }
+  return true;
+}
+
 export function adaptDynamic(ed:CrownEditor,tracer:MarginTracerHandle,sources:ImportedMesh[],args:DynamicRequest){
-  const {tooth,opposing,guidance,occlusal}=args;
+  const {tooth,opposing,guidance,occlusal,passes=1}=args;
   if(!Number.isInteger(tooth)||tooth<11||tooth>48||tooth%10<1||tooth%10>8||
+     (passes!==1&&passes!==3)||
      !Number.isFinite(occlusal)||occlusal<-.5||occlusal>2||
      !Number.isFinite(guidance.angle)||guidance.angle<0||guidance.angle>30||typeof guidance.reverse!=='boolean')
     throw Error('请核对牙位、间隙及运动参数');
@@ -87,57 +161,87 @@ export function adaptDynamic(ed:CrownEditor,tracer:MarginTracerHandle,sources:Im
   const base=result.positions(),closed=result.closed;
   result.free();
   if(!closed||ed.self_intersection().length)throw Error('当前冠未封闭或存在自交，保留原冠');
-  const surface={upper,xyz:opposite.positions(),triangles:opposite.indices()};
-  const evaluate=(xyz:Float32Array)=>motionEnvelope({...surface,points:xyz.subarray(ed.outer_offset*3)},low,guidance);
-  const before=evaluate(base);
+  const start=ed.outer_offset*3;
+  const surface={upper,xyz:opposite.positions(),triangles:opposite.indices(),points:base.subarray(start)};
+  const {before,evaluate}=indexEnvelope(surface,low,guidance);
   if(!Number.isFinite(before.worst))throw Error('对颌投影未覆盖此冠，请复核双颌配准');
   if(!before.affected)throw Error('可测区域未发现负间隙，保留原冠。请复核投影覆盖及静态接触');
-  const signed=ed.contact_samples(tracer,2);
-  const demand=reliefDemand(before,Math.max(0,occlusal),signed);
-  if(!demand.some(x=>x>0))throw Error('干涉区域缺少完整的路径投影，保留原冠');
   // A failed preview must not pop a previous undo or change a painted mask.
   // The snapshot includes double precision positions, indices and wall data.
   const snapshot=ed.crown_draft();
-  const neighbors=[0,1].map(s=>ed.contact_samples(tracer,s)[0]);
+  const neighbors=[0,1].map(s=>ed.contact_samples(tracer,s));
+  let signed=ed.contact_samples(tracer,2), shadow=ed.current_shadow(tracer);
+  const n=before.min.length;
+  const demands=new Float64Array(n*passes);
+  let current=before, accepted=0, depth=0;
   let reason='干涉未改善或覆盖下降';
-  for(const fraction of [1,0.5,0.25]){
-    // Opening rotates the local query direction. A vertex at the scan edge
-    // can slip out of the projection after an axial reduction. Freeze it and
-    // recompute the transition around it before shrinking the whole solution.
-    for(let attempt=0;attempt<2;attempt++){
-      const requested=demand.map(h=>h<0?h:h*fraction);
-      const trial=restore_crown_draft(snapshot);
-      try {
-        let preview;
-        try{ preview=trial.dynamic_relief(requested,upper); }
-        catch(error){ reason=String(error); break; }
-        const candidate=preview.positions();
-        preview.free();
-        const after=evaluate(candidate);
-        let lost=false;
-        for(let j=0;j<before.covered.length;j++){
-          if(before.covered[j]&&!after.covered[j]){ demand[j]=-1;lost=true; }
-        }
-        if(lost){ reason='调整后投影覆盖下降';continue; }
-        if(!improvedMotion(before,after)){ reason='干涉未改善或投影覆盖下降'; break; }
-        if(signed.length){
-          const d=trial.contact_samples(tracer,2)[0];
-          if(!Number.isFinite(d)||d<Math.min(signed[0],Math.max(occlusal,0))){
+  pass: while(accepted<passes&&current.affected){
+    // Only the first pass targets the static spacer. Further passes work
+    // exclusively on measured residual interference and its transition.
+    const demand=accepted===0?reliefDemand(current,Math.max(0,occlusal),signed)
+      :reliefDemand(current,0,new Float32Array());
+    if(!current.min.some((d,i)=>d<0&&demand[i]>0)){
+      reason='干涉区域缺少完整的路径投影';break;
+    }
+    const requested=demands.subarray(0,n*(accepted+1));
+    for(const fraction of [1,0.5,0.25]){
+      // A reduced vertex can slip out of the rotating opening projection.
+      // Freeze it, or a threatened contact, before reducing the entire step.
+      for(let attempt=0;attempt<2;attempt++){
+        for(let j=0;j<n;j++)requested[accepted*n+j]=demand[j]<0?-1:demand[j]*fraction;
+        const trial=restore_crown_draft(snapshot);
+        try {
+          let preview;
+          try{ preview=trial.dynamic_relief_series(requested,upper); }
+          catch(error){ reason=String(error); break; }
+          const candidate=preview.positions().subarray(start);
+          preview.free();
+          const after=evaluate(candidate);
+          let lost=false;
+          for(let j=0;j<n;j++){
+            if(worsenedVertex(current,after,j)){ demand[j]=-1;lost=true; }
+          }
+          if(lost){ reason='调整后投影覆盖下降或局部干涉加重';continue; }
+          if(!improvedMotion(current,after)){ reason='干涉未改善或投影覆盖下降'; break; }
+          const nextSigned=trial.contact_samples(tracer,2);
+          if(signed.length&&(!Number.isFinite(nextSigned[0])||nextSigned[0]<Math.min(signed[0],Math.max(occlusal,0)))){
             reason='对颌三维间隙将进一步减小';break;
           }
-        }
-        if(neighbors.some((v,s)=>v!==undefined && !(Math.abs(trial.contact_samples(tracer,s)[0]-v)<0.0005))){
-          reason='会改变已有邻接接触';break;
-        }
-        const status='模拟最小间隙 '+before.worst.toFixed(4)+' → '+after.worst.toFixed(4)+' mm，'+
-          '负间隙顶点 '+before.affected+' → '+after.affected+'。'+
-          (after.unobserved?after.unobserved+' 个点缺少完整投影，已锁定。':'')+
-          (after.affected?'仍有干涉，请复核。':'请复核静态接触及运动。')+'可撤销。';
-        // Synchronous Worker task. Replay the same deterministic constrained
-        // solve on the editor once, leaving a single undo entry.
-        return {result:ed.dynamic_relief(requested,upper),status};
-      } finally {trial.free()}
+          const nextShadow=trial.current_shadow(tracer);
+          let conflict=false;
+          if(!shadowPreserved(shadow,nextShadow)){
+            conflict=true;reason='会加重邻牙倒凹或丢失覆盖';
+            for(let j=0;j<n;j++)if(shadow[8+j]<=.02||nextShadow[8+j]<=.02)demand[j]=-1;
+          }
+          for(const [s,values] of neighbors.entries()){
+            if(!values.length)continue;
+            const next=trial.contact_samples(tracer,s);
+            if(Math.abs(next[0]-values[0])<0.0005)continue;
+            conflict=true;reason='会改变已有邻接接触';
+            for(let j=0;j<n;j++){
+              if(values[j+1]<=values[0]+.02||next[j+1]<=next[0]+.02)demand[j]=-1;
+            }
+          }
+          if(conflict)continue;
+          for(let j=2;j<candidate.length;j+=3)depth=Math.max(depth,Math.abs(candidate[j]-base[start+j]));
+          current=after;signed=nextSigned;shadow=nextShadow;accepted++;
+          continue pass;
+        } finally {trial.free()}
+      }
     }
+    break;
   }
-  throw Error('未应用，保留原冠。'+reason);
+  if(!accepted)throw Error('未应用，保留原冠。'+reason);
+  const lockedConflicts=current.min.reduce((n,d,i)=>n+Number(d<0&&!current.covered[i]),0);
+  const status='模拟最小间隙 '+before.worst.toFixed(4)+' → '+current.worst.toFixed(4)+' mm，'+
+    '负间隙顶点 '+before.affected+' → '+current.affected+'。'+
+    '已调整 '+accepted+' 轮，最大累计减量 '+depth.toFixed(3)+' mm。'+
+    (current.unobserved?current.unobserved+' 个点缺少完整投影，已锁定，其中 '+lockedConflicts+' 点出现负间隙。':'')+
+    (current.worst<0&&!current.covered[current.min.indexOf(current.worst)]?'最深干涉点缺少完整投影，请核对配准和对颌扫描范围。':'')+
+    (!signed.length?'缺少静态对颌三维读数。':'')+
+    (neighbors.some(v=>!v.length)?'邻接测量不完整。':'')+
+    (shadow.length&&(!Number.isFinite(shadow[0])||!Number.isFinite(shadow[1])||shadow[2])?'邻牙倒凹覆盖不完整。':'')+
+    (current.affected?'仍有干涉，请复核。':'请复核静态接触及运动。')+'可撤销。';
+  // Commit exactly the verified prefix of passes as one undo entry.
+  return {result:ed.dynamic_relief_series(demands.subarray(0,n*accepted),upper),status};
 }

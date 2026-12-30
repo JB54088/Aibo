@@ -30,6 +30,10 @@
 .review .contact-key span:nth-child(2) { border-color:#13c46a; flex:2 }
 .review .contact-key span:nth-child(3) { border-color:#2181ff }
 .review .line-action { min-height:30px }
+.review .line-action[aria-pressed=true] { background:#e9f1ff; color:#1648c0; border-color:#547fff }
+.review button.map-label { width:100%; justify-content:space-between; padding:4px 8px }
+.review .survey-panel select { background:white; padding:3px 8px; border:1px solid #ced8ea; border-radius:5px; color:inherit }
+.review-passes button { flex:1; font-size:12px; line-height:1.4 }
 .fit-compare { margin:6px 0; padding:8px; gap:4px; background:#f4f7fc; border-radius:8px }
 .fit-inputs { min-width:0; padding:0; border:0; margin:0 }
 .fit-compare .fit-columns {

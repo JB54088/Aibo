@@ -11,6 +11,8 @@ use glam::DVec3;
 use js_sys::Float32Array;
 use wasm_bindgen::prelude::*;
 
+mod rim_path;
+
 fn failure(e: DesignError) -> JsValue {
     let msg = match e {
         DesignError::InvalidMargin => "边缘线投影无效，请检查重叠、折返、自交或调整就位方向",

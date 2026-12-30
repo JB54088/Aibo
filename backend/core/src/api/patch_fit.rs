@@ -2,9 +2,15 @@
 //! Compare complete certified builds. Never nudge the lining or accept an unchecked mesh.
 use super::*;
 
+mod flanks;
+pub(super) use flanks::LocalFlank;
+
 struct Neighbourhood {
     tangent: DVec3,
+    center: DVec3,
+    high: f64,
     samples: Vec<DVec3>,
+    included: Vec<bool>,
 }
 
 #[cfg(test)]
@@ -67,10 +73,11 @@ fn neighbourhood(patch: &TriMesh, inner: &InnerSurface) -> Option<Neighbourhood>
     // scan has one connected component. Reject ambiguous, nearly isotropic data.
     let mut pts = Vec::new();
     let mut largest = DVec3::ZERO;
+    let high = top * 0.68;
     for &p in &patch.positions {
         let q = p - center;
         let v = q - z * q.dot(z);
-        if q.dot(z) < top * 0.68 || v.length() < r * 1.14 || v.length() > 2.3 * r {
+        if q.dot(z) < high || v.length() < r * 1.14 || v.length() > 2.3 * r {
             continue;
         }
         if v.length_squared() > largest.length_squared() {
@@ -117,11 +124,10 @@ fn neighbourhood(patch: &TriMesh, inner: &InnerSurface) -> Option<Neighbourhood>
         .collect();
     let half_depth = extent(y).max(extent(-y));
     let lining = Bvh::build(&inner.mesh);
-    let samples: Vec<_> = patch
+    let included: Vec<_> = patch
         .positions
         .iter()
-        .copied()
-        .filter(|&p| {
+        .map(|&p| {
             let q = p - center;
             let side = q.dot(x);
             let width = if side > 0. { a } else { b };
@@ -153,9 +159,18 @@ fn neighbourhood(patch: &TriMesh, inner: &InnerSurface) -> Option<Neighbourhood>
                 .is_some_and(|h| h.distance > 0.16)
         })
         .collect();
+    let samples: Vec<_> = patch
+        .positions
+        .iter()
+        .zip(&included)
+        .filter_map(|(&p, &keep)| keep.then_some(p))
+        .collect();
     (samples.len() >= 24).then_some(Neighbourhood {
         tangent: x,
+        center,
+        high,
         samples,
+        included,
     })
 }
 
@@ -163,28 +178,50 @@ fn neighbourhood(patch: &TriMesh, inner: &InnerSurface) -> Option<Neighbourhood>
 struct Score {
     gap: Option<f64>,
     proximal: Option<f64>,
+    sides: [Option<f64>; 2],
     total: f64,
+}
+
+impl Score {
+    // A smaller pooled error must not hide deeper interference on the
+    // other side or claim improvement by moving outside measured support.
+    fn preserves_flanks(&self, previous: Self, target: f64) -> bool {
+        previous
+            .sides
+            .into_iter()
+            .zip(self.sides)
+            .all(|(old, new)| {
+                old.is_none_or(|before| {
+                    new.is_some_and(|after| {
+                        target - after <= (target - before).max(0.0005)
+                            && ((before - target).abs() > 0.0005
+                                || (after - target).abs() <= 0.0005)
+                    })
+                })
+            })
+    }
 }
 
 impl Prescription {
     pub(super) fn set_local_frame(&mut self, patch: &TriMesh, inner: &InnerSurface, fdi: Fdi) {
         self.patch_axis = None;
         self.shoulder.clear();
+        self.flanks = Default::default();
         if self.local
             && let Some(n) = neighbourhood(patch, inner)
         {
             let mut mesial = n.tangent;
+            let mut oriented = false;
             // In a registered arch, determine anterior from the midline of
             // the opposite arch. Counting neighbouring vertices can flip a
             // posterior crown by 180 degrees after a tiny seed displacement.
-            if fdi.code() % 10 >= 5
-                && let Some(other) = &self.scans[2]
+            if let Some(other) = &self.scans[2]
                 && let Some(b) = other.bounds()
             {
                 let width = b.max.x - b.min.x;
                 let depth = b.max.y - b.min.y;
                 let mid = 0.5 * (b.max.x + b.min.x);
-                if width > 40. && depth > 32. && mesial.y.abs() > 0.55 {
+                if width > 40. && depth > 32. {
                     let mut votes = [0usize; 2];
                     for p in &other.positions {
                         if (p.x - mid).abs() > width * 0.14 {
@@ -197,10 +234,29 @@ impl Prescription {
                             votes[1] += 1;
                         }
                     }
-                    if (votes[0] > 2 * votes[1] + 100 && mesial.y > 0.)
-                        || (votes[1] > 2 * votes[0] + 100 && mesial.y < 0.)
-                    {
-                        mesial = -mesial;
+                    let front = if votes[0] > 2 * votes[1] + 100 {
+                        Some(-DVec3::Y)
+                    } else if votes[1] > 2 * votes[0] + 100 {
+                        Some(DVec3::Y)
+                    } else {
+                        None
+                    };
+                    if let Some(mut toward) = front {
+                        // Anterior contacts approach the arch midline.
+                        // Avoid inferring an incisor's side from the larger
+                        // number of scanned vertices on either neighbour.
+                        if fdi.code() % 10 < 5 {
+                            let dx = mid - n.center.x;
+                            toward = if dx.abs() > 1. {
+                                DVec3::X * dx.signum()
+                            } else {
+                                DVec3::ZERO
+                            };
+                        }
+                        oriented = toward.dot(mesial).abs() > 0.55;
+                        if oriented && toward.dot(mesial) < 0. {
+                            mesial = -mesial;
+                        }
                     }
                 }
             }
@@ -209,6 +265,9 @@ impl Prescription {
             } else {
                 mesial
             });
+            self.flanks = flanks::extract(patch, &n, inner.axis, mesial, oriented);
+            // The path check retains every possible obstruction, including
+            // disconnected or ambiguous surfaces excluded from contact reports.
             self.shoulder = n.samples;
         }
     }
@@ -411,6 +470,10 @@ impl Prescription {
             Score {
                 gap,
                 proximal,
+                // Before seating, a template may overlap a neighbour by
+                // more than the local contact band. Compare measured sides
+                // only once both placement and initial relief are complete.
+                sides: [None; 2],
                 total,
             }
         };
@@ -465,6 +528,7 @@ impl Prescription {
                 }
             }
         }
+        best.sides = self.local_gaps(&crown.mesh, offset);
         // An unsegmented arch has a second, independent measurement: the
         // vertical antagonist envelope. Require both measurements to pass.
         if close_excess
@@ -476,7 +540,11 @@ impl Prescription {
                 &self.contacts,
                 (best.gap, self.shadow_gap),
             )
-            && let next = score(&candidate)
+            && let next = (Score {
+                sides: self.local_gaps(&candidate.mesh, offset),
+                ..score(&candidate)
+            })
+            && next.preserves_flanks(best, target)
             && let (Some(before), Some(after)) = (best.gap, next.gap)
             && after >= clearance
             && (after < before || retract)
@@ -491,15 +559,21 @@ impl Prescription {
         }
         let fmt = |v: Option<f64>| v.map_or_else(|| "无读数".to_owned(), |d| format!("{d:.3} mm"));
         let residual = best.gap.is_none_or(|d| (d - clearance).abs() >= 0.0005)
-            || best.proximal.is_none_or(|d| (d - target).abs() > 0.0005);
+            || best.proximal.is_none_or(|d| (d - target).abs() > 0.0005)
+            || best
+                .sides
+                .iter()
+                .any(|v| v.is_none_or(|d| (d - target).abs() > 0.0005));
         self.report = format!(
-            "局部扫描 · 邻面估计 {}（目标 {target:.3} mm）· 对颌 {}（目标 {clearance:.3} mm）。{}",
+            "局部扫描 · 邻面估计 {}（目标 {target:.3} mm）· 对颌 {}（目标 {clearance:.3} mm）。开放邻面估计近中 {}，远中 {}。{}",
             fmt(best.proximal),
             fmt(best.gap),
+            fmt(best.sides[0]),
+            fmt(best.sides[1]),
             if residual {
                 "目标未全部满足，请复核双颌配准、邻牙和厚度。"
             } else {
-                "请复核未分割的邻面。"
+                "请复核邻面分界和接触。"
             }
         );
     }

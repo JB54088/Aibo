@@ -7,6 +7,7 @@ const triangle = [0,0,0,1,0,0,0,1,0];
 const before = {indices:Uint32Array.of(0,1,2,1,2,3),positions:Float32Array.of(3,4,5,...triangle)};
 const after = {indices:Uint32Array.of(0,2,3,1,2,4,2,3,4),positions:Float32Array.of(5,2,0,3,4,5,...triangle)};
 const draft={proximal:'-0.04',occlusal:'0.34'};
+const tracer={local_flanks:()=> '[]'};
 
 test('Seam collision stays visible on a closed shell and its worst sample survives ticket export',()=>{
   const editor={
@@ -19,7 +20,7 @@ test('Seam collision stays visible on a closed shell and its worst sample surviv
     required_walls:()=>new Float32Array(3).fill(.5),
     matches_template:()=>true,
   };
-  const r=reviewCrown(editor,{},[],1,{tooth:26,proximal:-.04,occlusal:.34,minimum:.5,full:true});
+  const r=reviewCrown(editor,tracer,[],1,{tooth:26,proximal:-.04,occlusal:.34,minimum:.5,full:true});
   assert.equal(r.shadow.sides,1);
   assert.equal(r.shadow.rim,-.2);
   assert(r.issues.includes('邻牙倒凹覆盖不完整'));
@@ -57,7 +58,7 @@ test('Draft targets update signed distance colours without changing the review o
     contact_samples:(_,slot)=>slot===2?Float32Array.of(.34,.34,.44,1):new Float32Array(),
   };
   const req={tooth:26,proximal:-.04,occlusal:.34,minimum:.5,full:false,opposing:1};
-  const review=reviewCrown(editor,{},[{},{}],3,req);
+  const review=reviewCrown(editor,tracer,[{},{}],3,req);
   const rows=targetRows(review,draft);
   assert.equal(rows[0].delta,null);
   assert(Math.abs(rows[2].delta)<1e-6);
@@ -67,5 +68,20 @@ test('Draft targets update signed distance colours without changing the review o
   assert.equal(review.target.occlusal,.34);
   assert(!('opposingValues' in reviewTicket(review)));
   assert.equal(fitOverlay('distal',review,draft),null);
-  assert.equal(reviewCrown(editor,{},[{}],4,req).antagonist,null);
+  assert.equal(reviewCrown(editor,tracer,[{}],4,req).antagonist,null);
+});
+
+test('open arch surfaces keep unsupported sides unmeasured and mark supported values as estimates',()=>{
+  const flanks=[{side:'mesial',faces:20,confidence:'supported'},{side:'distal',faces:13,confidence:'limited'}];
+  const editor={outer_offset:1,result:()=>({
+    positions:()=>before.positions,indices:()=>before.indices,closed:true,free(){}}),
+    contact_samples:(_,slot)=>slot===0?Float32Array.of(-.04,-.04,.1,NaN):new Float32Array()};
+  const r=reviewCrown(editor,{local_flanks:()=>JSON.stringify(flanks)},[],3,
+    {tooth:47,proximal:-.04,occlusal:.34,minimum:.5,full:false});
+  assert.deepEqual(r.flanks,flanks);
+  assert.equal(r.distal,null);
+  assert(r.issues.some(t=>t.includes('局部分割估计')));
+  assert.deepEqual(reviewTicket(r).flanks,flanks);
+  assert.equal(r.mesial.area,0);
+  assert(Number.isNaN(r.mesial.values[3]));
 });

@@ -6,11 +6,17 @@ use std::collections::BinaryHeap;
 use wasm_bindgen::prelude::*;
 
 const MAX_STEP: f64 = 0.35;
+const MAX_TOTAL: f64 = 0.70;
 const SLOPE: f64 = 0.5;
 type Moves = Vec<(u32, DVec3, DVec3)>;
 
 impl CrownEditor {
-    fn relief_moves(&self, demand: &[f64], axis: DVec3) -> Result<Moves, &'static str> {
+    fn relief_moves(
+        &self,
+        demand: &[f64],
+        axis: DVec3,
+        original: &[DVec3],
+    ) -> Result<Moves, &'static str> {
         let start = self.outer_offset;
         let n = self.mesh.vertex_count();
         let Some(g) = &self.shell else {
@@ -30,18 +36,29 @@ impl CrownEditor {
         let normals = self.mesh.vertex_normals();
         let graph = self.mesh.vertex_adjacency();
         let locked = self.protected();
-        let mut h = vec![0.; n];
+        // Keep the slope limit in the unedited geometry. Resetting the
+        // zero and edge lengths at each pass can triple the final slope.
+        let previous: Vec<_> = xyz
+            .iter()
+            .zip(original)
+            .map(|(p, q)| p.distance(*q))
+            .collect();
+        let mut h = previous.clone();
         let mut active = vec![false; n];
         // Non-negative, finite heights have the same ordering as their bit
         // patterns. This heap propagates max_j(h_j - slope*d_geodesic(i,j)).
         let mut heap = BinaryHeap::new();
         for i in start..n {
-            if locked[i] || demand[i - start] < 0. || normals[i].dot(axis) >= -0.08 {
+            if locked[i]
+                || self.paint.weight(i) >= 1.
+                || demand[i - start] < 0.
+                || normals[i].dot(axis) >= -0.08
+            {
                 continue;
             }
             active[i] = true;
-            h[i] = demand[i - start];
-            if h[i] > 0. {
+            h[i] = (previous[i] + demand[i - start]).min(MAX_TOTAL);
+            if h[i] > previous[i] {
                 heap.push((h[i].to_bits(), i));
             }
         }
@@ -54,7 +71,8 @@ impl CrownEditor {
                 if !active[j] {
                     continue;
                 }
-                let candidate = h[i] - SLOPE * xyz[i].distance(xyz[j]);
+                let candidate =
+                    (h[i] - SLOPE * original[i].distance(original[j])).min(previous[j] + MAX_STEP);
                 if candidate > h[j] {
                     h[j] = candidate;
                     heap.push((candidate.to_bits(), j));
@@ -62,15 +80,26 @@ impl CrownEditor {
             }
         }
         let mut moves: Moves = (start..n)
-            .filter(|&i| h[i] > 0.)
-            .map(|i| (i as u32, xyz[i], xyz[i] + axis * h[i]))
+            .filter(|&i| h[i] > previous[i])
+            .map(|i| (i as u32, xyz[i], xyz[i] + axis * (h[i] - previous[i])))
             .collect();
         // Reuse the sculpting mask, margin band and wall search; these can
         // sharply lower the admissible depth beside a fixed vertex.
         self.constrain_shell(&mut moves);
-        h.fill(0.);
+        h.clone_from_slice(&previous);
         for &(i, p, q) in &moves {
-            h[i as usize] = p.distance(q);
+            let j = i as usize;
+            let mut cap = MAX_TOTAL * (1. - self.paint.weight(j));
+            if previous[j] > 0. {
+                // The per-step wall search uses current distances. Also
+                // bound the complete sweep to the original wall clearance.
+                let hit = g
+                    .bvh
+                    .closest_point(&g.inner, original[j])
+                    .ok_or("无法复核初始壁厚，保留原冠")?;
+                cap = cap.min(0.8 * hit.distance);
+            }
+            h[j] = (previous[j] + p.distance(q)).min(cap).max(previous[j]);
         }
         // Enforce the reverse slope bound next to each protected or thin area.
         // This only decreases available relief, never overrides a constraint.
@@ -80,7 +109,9 @@ impl CrownEditor {
             let i = v as usize;
             for &k in graph.neighbors(v) {
                 let j = k as usize;
-                h[i] = h[i].min(h[j] + SLOPE * xyz[i].distance(xyz[j]));
+                h[i] = h[i]
+                    .min(h[j] + SLOPE * original[i].distance(original[j]))
+                    .max(previous[i]);
             }
             queue.push(Reverse((h[i].to_bits(), i)));
         }
@@ -90,7 +121,7 @@ impl CrownEditor {
             }
             for &k in graph.neighbors(i as u32) {
                 let j = k as usize;
-                let bound = h[i] + SLOPE * xyz[i].distance(xyz[j]);
+                let bound = (h[i] + SLOPE * original[i].distance(original[j])).max(previous[j]);
                 if bound < h[j] {
                     h[j] = bound;
                     queue.push(Reverse((bound.to_bits(), j)));
@@ -98,8 +129,9 @@ impl CrownEditor {
             }
         }
         for (i, p, q) in &mut moves {
-            *q = *p + axis * h[*i as usize];
+            *q = *p + axis * (h[*i as usize] - previous[*i as usize]);
         }
+        moves.retain(|(_, p, q)| p.distance(*q) > 1e-7);
         limit_deformation(&self.mesh, &mut moves);
         if moves.is_empty() {
             return Err("干涉区受保护、壁厚或可用投影限制，保留原冠");
@@ -144,9 +176,58 @@ impl CrownEditor {
         upper: bool,
     ) -> Result<EditMeshResult, JsValue> {
         let dir = if upper { DVec3::Z } else { -DVec3::Z };
-        let moved = self.relief_moves(demand, dir).map_err(JsValue::from_str)?;
+        let moved = self
+            .relief_moves(demand, dir, &self.mesh.positions)
+            .map_err(JsValue::from_str)?;
         check_no_fold(&self.mesh, &moved)?;
         Ok(self.apply_vertex_moves(&moved))
+    }
+
+    /// Replay one to three measured passes as one reversible edit. Each
+    /// pass is checked against its current geometry as well as the original
+    /// cumulative slope and depth budget. A failed pass commits nothing.
+    pub fn dynamic_relief_series(
+        &mut self,
+        demands: &[f64],
+        upper: bool,
+    ) -> Result<EditMeshResult, JsValue> {
+        let count = self.mesh.vertex_count() - self.outer_offset;
+        if count == 0
+            || !demands.len().is_multiple_of(count)
+            || !(1..=3).contains(&(demands.len() / count))
+        {
+            return Err(JsValue::from_str("动态精修轮数或采样数量无效"));
+        }
+        if demands.len() == count {
+            return self.dynamic_relief(demands, upper);
+        }
+        let dir = if upper { DVec3::Z } else { -DVec3::Z };
+        let original = self.mesh.positions.clone();
+        let outcome = (|| -> Result<(), JsValue> {
+            for demand in demands.chunks_exact(count) {
+                let step = self
+                    .relief_moves(demand, dir, &original)
+                    .map_err(JsValue::from_str)?;
+                check_no_fold(&self.mesh, &step)?;
+                for (i, _, q) in step {
+                    self.mesh.positions[i as usize] = q;
+                }
+            }
+            Ok(())
+        })();
+        let preview = std::mem::replace(&mut self.mesh.positions, original);
+        outcome?;
+        let moves: Moves = preview
+            .into_iter()
+            .enumerate()
+            .skip(self.outer_offset)
+            .filter_map(|(i, q)| {
+                let p = self.mesh.positions[i];
+                (p != q).then_some((i as u32, p, q))
+            })
+            .collect();
+        check_no_fold(&self.mesh, &moves)?;
+        Ok(self.apply_vertex_moves(&moves))
     }
 }
 
@@ -196,9 +277,12 @@ mod tests {
             }
         }
         ed.set_sculpt_mask(&mask).unwrap();
-        assert!(ed.relief_moves(&[], DVec3::Z).is_err());
-        assert!(ed.relief_moves(&demand, -DVec3::Z).is_err());
-        assert!(ed.relief_moves(&vec![-1.; demand.len()], DVec3::Z).is_err());
+        assert!(ed.relief_moves(&[], DVec3::Z, &before).is_err());
+        assert!(ed.relief_moves(&demand, -DVec3::Z, &before).is_err());
+        assert!(
+            ed.relief_moves(&vec![-1.; demand.len()], DVec3::Z, &before)
+                .is_err()
+        );
         assert!(ed.undo.is_empty());
         let res = ed.dynamic_relief(&demand, true).unwrap();
         assert!(res.closed() && res.undo_steps() == 1);
@@ -212,6 +296,20 @@ mod tests {
             assert_eq!(delta.x, 0.);
             assert_eq!(delta.y, 0.);
             assert!((0.0..=0.1800001).contains(&delta.z));
+        }
+        ed.undo().unwrap();
+        assert_eq!(before, ed.mesh.positions);
+        let res = ed.dynamic_relief_series(&demand.repeat(2), true).unwrap();
+        assert!(res.closed() && res.undo_steps() == 1);
+        assert!(ed.self_intersection().is_empty());
+        for (i, p) in before.iter().enumerate() {
+            let delta = ed.mesh.positions[i] - *p;
+            if i < offset || mask[i] == 1. || demand[i - offset] < 0. {
+                assert_eq!(delta, DVec3::ZERO);
+            }
+            assert_eq!(delta.x, 0.);
+            assert_eq!(delta.y, 0.);
+            assert!((0.0..=0.3600001).contains(&delta.z));
         }
         ed.undo().unwrap();
         assert_eq!(before, ed.mesh.positions);

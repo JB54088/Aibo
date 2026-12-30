@@ -210,17 +210,29 @@ impl Prescription {
         &self,
         mesh: &TriMesh,
         offset: usize,
+        visit: impl FnMut(Option<usize>, DVec3, f64),
+    ) -> [Option<f64>; 2] {
+        let Some(field) = &self.shadow else {
+            return [None; 2];
+        };
+        field.visit(mesh, offset, self.contacts.proximal_contact, visit)
+    }
+}
+
+impl Shadow {
+    pub(super) fn visit(
+        &self,
+        mesh: &TriMesh,
+        offset: usize,
+        target: f64,
         mut visit: impl FnMut(Option<usize>, DVec3, f64),
     ) -> [Option<f64>; 2] {
         let mut result = [None; 2];
-        let Some(field) = &self.shadow else {
-            return result;
-        };
         let mut measure = |id, p| {
-            let (gap, _) = field.clearance(p, self.contacts.proximal_contact);
+            let (gap, _) = self.clearance(p, target);
             if gap.is_finite() {
                 visit(id, p, gap);
-                let side = usize::from((p - field.origin).dot(field.x) > 0.);
+                let side = self.side(p);
                 result[side] = Some(gap.min(result[side].unwrap_or(f64::INFINITY)));
             }
         };
@@ -240,7 +252,9 @@ impl Prescription {
         }
         result
     }
+}
 
+impl Prescription {
     fn shadow_report(&self, mesh: &TriMesh, offset: usize) -> String {
         if !self.process.block {
             "未填补邻牙倒凹。".to_owned()
@@ -621,6 +635,56 @@ pub(super) struct Shadow {
 }
 
 impl Shadow {
+    pub(super) fn orientation(&self) -> (DVec3, DVec3, DVec3) {
+        (self.x, self.y, self.z)
+    }
+
+    /// Reproject the exact accepted neighbour triangles. Never segment again
+    /// during ranking: dropping a neighbour is not a clearance improvement.
+    pub(super) fn reproject(&self, axis: DVec3, margin: &[DVec3]) -> Option<Self> {
+        let z = axis.try_normalize()?;
+        let y = z.cross(self.x).try_normalize()?;
+        let x = y.cross(z);
+        let low = margin
+            .iter()
+            .map(|p| (*p - self.origin).dot(z))
+            .reduce(f64::min)?;
+        let mut out = Self {
+            origin: self.origin,
+            x,
+            y,
+            z,
+            low,
+            sides: Default::default(),
+        };
+        for (i, src) in self.sides.iter().enumerate() {
+            let sign = if i == 1 { 1. } else { -1. };
+            let dst = &mut out.sides[i];
+            dst.faces.reserve(src.faces.len());
+            for f in &src.faces {
+                let mut p = f.p.map(|v| {
+                    let world = self.x * (sign * v.x) + self.y * v.y + self.z * v.z;
+                    DVec3::new(sign * world.dot(x), world.dot(y), world.dot(z))
+                });
+                if p.iter().any(|v| !v.is_finite() || v.x <= 0.) {
+                    return None;
+                }
+                p.sort_unstable_by(|a, b| a.y.total_cmp(&b.y));
+                dst.faces.push(Facet {
+                    nearest: p[0].x.min(p[1].x).min(p[2].x),
+                    top: p[0].z.max(p[1].z).max(p[2].z),
+                    p,
+                });
+            }
+            dst.index();
+        }
+        Some(out)
+    }
+
+    pub(super) fn side(&self, p: DVec3) -> usize {
+        usize::from((p - self.origin).dot(self.x) > 0.)
+    }
+
     pub(super) fn from_scan(
         rx: &Prescription,
         inner: &InnerSurface,
@@ -821,6 +885,23 @@ mod tests {
         dst.positions.extend(patch.positions);
         dst.triangles
             .extend(patch.triangles.into_iter().map(|t| t.map(|i| base + i)));
+    }
+
+    #[test]
+    fn survey_reprojection_keeps_the_same_obstacle_and_missing_side() {
+        let rx = with_shadow(wall(4., -2., 2., 3.));
+        let field = rx.shadow.as_ref().unwrap();
+        let p = DVec3::new(3.8, 0., 0.25);
+        let margin = inner_frame().mesh.positions;
+        let baseline = field.clearance(p, 0.).0;
+        let same = field.reproject(DVec3::Z, &margin).unwrap();
+        assert!((same.clearance(p, 0.).0 - baseline).abs() < 1e-12);
+        let tilted = field.reproject(DVec3::new(0.12, 0., 1.), &margin).unwrap();
+        assert!(tilted.clearance(p, 0.).0 < 0.);
+        assert_eq!(tilted.sides[1].faces.len(), field.sides[1].faces.len());
+        assert!(tilted.clearance(-p, 0.).0.is_infinite());
+        assert!(field.reproject(DVec3::ZERO, &margin).is_none());
+        assert_eq!(field.clearance(p, 0.).0, baseline);
     }
 
     #[test]
