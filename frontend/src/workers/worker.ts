@@ -858,7 +858,7 @@ export type CoreRequest =
   | { id: number; method: 'reset_sculpt' }
   | { id: number; method: 'sculpt_begin_stroke' }
   | { id: number; method: 'sculpt_end_stroke' }
-  | { id: number; method: 'crown_editor_open'; args?: PairInput }
+  | { id: number; method: 'crown_editor_open'; args?: PairInput | Pick<PairInput,'bytes'|'format'> }
   | { id: number; method: 'case_history' }
   | { id: number; method: 'case_targets'; args: {minimum:number; edge:number} }
   | {
@@ -1712,16 +1712,26 @@ self.onmessage = async (event: MessageEvent<CoreRequest>) => {
       }
       case 'crown_editor_open': {
         const started = performance.now();
-        const mesh = activeMesh();
+        // A buffer-only request is the original standalone editor API. It
+        // requires neither a preloaded scan nor a paired-case prescription.
+        const input=req.args;
+        const standalone=input && 'bytes' in input && !('tooth' in input)
+          ? open_mesh(new Uint8Array(input.bytes),input.format) : undefined;
+        const mesh = standalone ?? activeMesh();
         if (!mesh) throw new Error('请先导入模型文件');
         const version=crownRevision;
-        const pair=req.args ? await openPaired(req.args) : undefined;
+        const pair=input && 'tooth' in input ? await openPaired(input) : undefined;
         if(version!==crownRevision){
           pair?.editor.free();
           pair?.contacts?.free();
+          standalone?.free();
           throw Error('当前病例已变化，请重新打开牙冠');
         }
-        const editor=pair?.editor ?? make_sculpt_editor(mesh);
+        let editor: CrownEditor;
+        try {
+          if(standalone && standalone.component_count!==1) throw Error('直接编辑需要单个连通的牙冠模型');
+          editor=pair?.editor ?? make_sculpt_editor(mesh);
+        } finally { standalone?.free(); }
         clearPair();
         linkedContacts=pair?.contacts;
         registeredLining=!!pair?.lining;
