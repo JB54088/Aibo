@@ -69,6 +69,10 @@ try {
   assert.doesNotMatch(die,/沟顶有遮挡|抽查未覆盖/)
   await button('数据下载').click()
   let original=await download('export-stl')
+  const quality=id('export-review').getByTestId('crown-quality')
+  assert.equal(await quality.getAttribute('data-level'),'critical')
+  assert.match(await quality.innerText(),/优先处理/)
+  assert.match(await id('export-review').innerText(),/与对颌相交或接触的冠面/)
   for(const key of ['stl-upper','stl-lower','stl-die'])await download(key)
   if(process.env.AIBO_CHECK_PATHS){
     if(process.env.AIBO_RIM_LIMIT)await page.getByLabel('最大偏转').selectOption(process.env.AIBO_RIM_LIMIT)

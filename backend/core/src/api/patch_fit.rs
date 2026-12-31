@@ -2,8 +2,12 @@
 //! Compare complete certified builds. Never nudge the lining or accept an unchecked mesh.
 use super::*;
 
+mod adaptive;
 mod flanks;
+mod remesh;
 pub(super) use flanks::LocalFlank;
+pub(super) use remesh::improve as remesh_template;
+pub(super) const REMESH_V1: f64 = -1.;
 
 struct Neighbourhood {
     tangent: DVec3,
@@ -177,12 +181,34 @@ fn neighbourhood(patch: &TriMesh, inner: &InnerSurface) -> Option<Neighbourhood>
 #[derive(Clone, Copy)]
 struct Score {
     gap: Option<f64>,
+    opposing: Option<constraint_fit::Opposition>,
     proximal: Option<f64>,
     sides: [Option<f64>; 2],
     total: f64,
 }
 
 impl Score {
+    fn limiting_opposition(self) -> Option<f64> {
+        self.gap
+            .into_iter()
+            .chain(self.opposing.and_then(|o| o.signed))
+            .min_by(f64::total_cmp)
+    }
+
+    fn preserves_opposition(self, prior: Self, target: f64) -> bool {
+        prior
+            .opposing
+            .is_none_or(|old| self.opposing.is_some_and(|next| next.allows(old, target)))
+    }
+
+    fn limiting_contact(self) -> Option<f64> {
+        self.sides
+            .into_iter()
+            .chain([self.proximal])
+            .flatten()
+            .min_by(f64::total_cmp)
+    }
+
     // A smaller pooled error must not hide deeper interference on the
     // other side or claim improvement by moving outside measured support.
     fn preserves_flanks(&self, previous: Self, target: f64) -> bool {
@@ -274,17 +300,16 @@ impl Prescription {
 
     // Scale each template ray before assembly. A positive factor preserves
     // vertex direction about the seating origin. The cervical ring stays fixed.
-    pub(super) fn clearance_template(
+    fn clearance_template(
         &self,
         template: &TriMesh,
         cervical: &[u32],
         pose: CrownPlacement,
         contact: f64,
+        goal: f64,
     ) -> TriMesh {
         let mut out = template.clone();
-        let (Some(opp), Some(bvh)) = (&self.scans[2], self.scan_bvh(2)) else {
-            return out;
-        };
+        let other = self.scans[2].as_ref().zip(self.scan_bvh(2));
         let z = pose.occlusal.normalize();
         let y = z.cross(pose.mesial).normalize();
         let x = y.cross(z);
@@ -295,6 +320,30 @@ impl Prescription {
             / cervical.len() as f64;
         let mut factors = vec![1.; template.positions.len()];
         let mut fixed = vec![false; factors.len()];
+        // Sort the shoulder in placement coordinates. A lateral range query
+        // preserves all obstructions, including ones above the insertion ray.
+        let mut shoulders: Vec<_> = self
+            .shoulder
+            .iter()
+            .map(|&p| {
+                let q = p - pose.origin;
+                DVec3::new(q.dot(x), q.dot(y), q.dot(z))
+            })
+            .collect();
+        shoulders.sort_unstable_by(|a, b| a.y.total_cmp(&b.y));
+        let bound = |at: DVec3, block: bool, radius: f64| {
+            let lo = shoulders.partition_point(|q| q.y < at.y - radius);
+            let hi = shoulders.partition_point(|q| q.y <= at.y + radius);
+            shoulders[lo..hi]
+                .iter()
+                .filter_map(|q| {
+                    let side = q.x * at.x.signum();
+                    let h = q.z - at.z;
+                    let d = (q.y - at.y).powi(2) + (if block { h.min(0.) } else { h }).powi(2);
+                    (side > 0. && d < radius * radius).then_some(side + d * 0.08)
+                })
+                .fold(f64::INFINITY, f64::min)
+        };
         for &v in cervical {
             fixed[v as usize] = true;
         }
@@ -313,22 +362,8 @@ impl Prescription {
             // Limit the radial envelope by the neighbouring shoulder. Only
             // rays facing the sampled part of the arch have a proximal bound.
             if delta.x.abs() > 1. && !self.shoulder.is_empty() {
-                let v0 = pose.origin + ray;
                 let block = self.process.block;
-                let local = self
-                    .shoulder
-                    .iter()
-                    .filter_map(|&q| {
-                        let off = q - v0;
-                        let side = (q - pose.origin).dot(x) * delta.x.signum();
-                        // Sample the obstruction along the *whole* insertion
-                        // ray. A point above this level blocks all lower
-                        // levels, a point below only its immediate collar.
-                        let h = off.dot(z);
-                        let d = off.dot(y).powi(2) + (if block { h.min(0.) } else { h }).powi(2);
-                        (side > 0. && d < 4.).then_some(side + d * 0.08)
-                    })
-                    .fold(f64::INFINITY, f64::min);
+                let local = bound(delta, block, 2.);
                 if local.is_finite() {
                     // The initial radial projection also lowers axial height.
                     // Re-evaluate the bound at that lower point to avoid
@@ -336,24 +371,17 @@ impl Prescription {
                     let mut t = ((local - contact) / delta.x.abs()).clamp(0.31, 1.);
                     if t < 1. && block {
                         for _ in 0..2 {
-                            let at = pose.origin + ray * t;
-                            let end = self
-                                .shoulder
-                                .iter()
-                                .filter_map(|&p| {
-                                    let q = p - at;
-                                    let side = (p - pose.origin).dot(x) * delta.x.signum();
-                                    let d = q.dot(y).powi(2) + q.dot(z).min(0.).powi(2);
-                                    (side > 0. && d < 2.25).then_some(side + d * 0.08)
-                                })
-                                .fold(local, f64::min);
+                            let end = local.min(bound(delta * t, true, 1.5));
                             t = t.min((end - contact) / delta.x.abs());
                         }
                     }
                     factor = factor.min(t);
                 }
             }
-            let goal = self.contacts.occlusal_clearance;
+            let Some((opp, bvh)) = other else {
+                factors[i] = factor.clamp(0.31, 1.);
+                continue;
+            };
             // Intersections are measured from the seat, so the first crossing is
             // used even where a distant cusp is closer than the opposing face.
             let crossing = bvh
@@ -394,7 +422,9 @@ impl Prescription {
             }
         }
         for (p, f) in out.positions.iter_mut().zip(factors) {
-            *p = center + (*p - center) * f;
+            if f < 1. {
+                *p = center + (*p - center) * f;
+            }
         }
         out
     }
@@ -405,7 +435,7 @@ impl Prescription {
         params: &BuildParams,
         crown: &mut Crown,
         automatic: Option<(Fdi, &mut TriMesh, &[u32], &mut CrownPlacement)>,
-        close_excess: bool,
+        adjust: bool,
     ) {
         let offset = inner.mesh.positions.len();
         // Jaw motion and static inspection measure the opposing envelope along
@@ -430,20 +460,10 @@ impl Prescription {
         let clearance = self.contacts.occlusal_clearance;
         let target = self.contacts.proximal_contact;
         let score = |candidate: &Crown| {
-            let outer = &candidate.mesh.positions[offset..];
-            let mut gap: Option<f64> = None;
-            let mut overlap = 0.;
-            if let Some((opp, bvh, plane)) = &other {
-                for &p in outer {
-                    let back = p.dot(dir) - plane;
-                    let Some(hit) = bvh.raycast(opp, p - dir * back, dir) else {
-                        continue;
-                    };
-                    let signed = hit.t - back;
-                    gap = Some(gap.map_or(signed, |old| old.min(signed)));
-                    overlap += (clearance - signed).max(0.).powi(2);
-                }
-            }
+            let opposing = other.map(|(opp, bvh, plane)| {
+                constraint_fit::opposition(&candidate.mesh, offset, opp, bvh, dir, plane, clearance)
+            });
+            let gap = opposing.and_then(|o| o.axial);
             let mut proximal: Option<f64> = None;
             if !self.shoulder.is_empty() {
                 let bvh = Bvh::build(&candidate.mesh);
@@ -465,86 +485,236 @@ impl Prescription {
                 }
             }
             let total = gap.map_or(0., |g| (clearance - g).max(0.))
-                + (overlap / outer.len() as f64).sqrt()
+                + opposing.map_or(0., |o| {
+                    o.rms + o.signed.map_or(0., |d| (clearance - d).max(0.))
+                })
                 + proximal.map_or(0., |d| (d - target).abs());
             Score {
                 gap,
+                opposing,
                 proximal,
-                // Before seating, a template may overlap a neighbour by
-                // more than the local contact band. Compare measured sides
-                // only once both placement and initial relief are complete.
+                // Refine individual flanks only after a trial has passed
+                // the cheaper objective and opposing-surface checks.
                 sides: [None; 2],
                 total,
             }
         };
         let mut best = score(crown);
-        if let Some((_, template, cervical, pose)) = automatic
+        best.sides = self.local_gaps(&crown.mesh, offset);
+        if let Some((fdi, template, cervical, pose)) = automatic
             && best.total > 0.005
         {
-            let fitted = self.clearance_template(template, cervical, *pose, target);
-            if let Ok(valid) = build_crown(inner, &fitted, cervical, *pose, params) {
-                let trial = score(&valid);
-                if trial.total + 0.0001 < best.total
-                    && trial.gap.unwrap_or(f64::NEG_INFINITY).min(clearance)
-                        >= best.gap.unwrap_or(f64::NEG_INFINITY).min(clearance) - 0.0005
-                    && (best.proximal.is_none() || trial.proximal.is_some())
+            let mut fitted = self.clearance_template(template, cervical, *pose, target, clearance);
+            let evaluate = |mesh: &TriMesh,
+                            at: CrownPlacement,
+                            prior: Score,
+                            topology_only: bool|
+             -> Option<(Crown, Score)> {
+                let valid = build_crown(inner, mesh, cervical, at, params).ok()?;
+                let mut trial = score(&valid);
+                let better = if topology_only {
+                    trial.total <= prior.total
+                } else {
+                    trial.total + 0.00001 < prior.total
+                };
+                if !better
+                    || !trial.preserves_opposition(prior, clearance)
+                    || trial.gap.unwrap_or(f64::NEG_INFINITY).min(clearance)
+                        < prior.gap.unwrap_or(f64::NEG_INFINITY).min(clearance) - 0.0005
+                    || (prior.proximal.is_some() && trial.proximal.is_none())
+                {
+                    return None;
+                }
+                trial.sides = self.local_gaps(&valid.mesh, offset);
+                (trial.preserves_flanks(prior, target)
+                    && crate::intersections::first_intersection(&valid.mesh).is_none())
+                .then_some((valid, trial))
+            };
+            // Most seats accept the full projection. When it would fold a wall,
+            // estimate the thickness-limited envelope once and line-search there.
+            let mut envelope = None;
+            let mut accepted = evaluate(&fitted, *pose, best, false);
+            if accepted.is_none() {
+                let bounds = adaptive::Envelope::new(template, cervical, *pose, inner, params);
+                bounds.project(template, &mut fitted);
+                envelope = Some(bounds);
+                accepted = evaluate(&fitted, *pose, best, false);
+                for _ in 0..3 {
+                    if accepted.is_some() {
+                        break;
+                    }
+                    adaptive::halve_step(&mut fitted, template);
+                    accepted = evaluate(&fitted, *pose, best, false);
+                }
+            }
+            if let Some((valid, trial)) = accepted {
+                *crown = valid;
+                best = trial;
+                let mut side = adaptive::Control::new(target);
+                let mut top = adaptive::Control::new(clearance);
+                let mut alpha = 1.;
+                let mut reduced = None;
+                for _ in 0..4 {
+                    if best
+                        .limiting_contact()
+                        .is_none_or(|v| (v - target).abs() < 0.0005)
+                        && best
+                            .limiting_opposition()
+                            .is_none_or(|v| v >= clearance - 0.0005)
+                    {
+                        break;
+                    }
+                    let dx = alpha * side.step(best.limiting_contact());
+                    let dz = alpha * top.step(best.limiting_opposition()).max(0.);
+                    if dx == 0. && dz == 0. {
+                        break;
+                    }
+                    let mut next = reduced.take().unwrap_or_else(|| {
+                        let mut next = self.clearance_template(
+                            template,
+                            cervical,
+                            *pose,
+                            side.value + dx,
+                            top.value + dz,
+                        );
+                        if let Some(bounds) = &envelope {
+                            bounds.project(template, &mut next);
+                        }
+                        next
+                    });
+                    let Some((valid, trial)) = evaluate(&next, *pose, best, false) else {
+                        adaptive::halve_step(&mut next, &fitted);
+                        reduced = Some(next);
+                        alpha *= 0.5;
+                        continue;
+                    };
+                    side.accepted(dx, best.limiting_contact(), trial.limiting_contact());
+                    top.accepted(dz, best.limiting_opposition(), trial.limiting_opposition());
+                    *crown = valid;
+                    best = trial;
+                    fitted = next;
+                    alpha = 1.;
+                }
+                for _ in 0..2 {
+                    let Some(next) = adaptive::relieve_contacts(
+                        self,
+                        &crown.mesh,
+                        offset,
+                        best,
+                        &fitted,
+                        cervical,
+                        *pose,
+                    ) else {
+                        break;
+                    };
+                    let Some((valid, trial)) = evaluate(&next, *pose, best, false) else {
+                        break;
+                    };
+                    if best.sides.into_iter().zip(trial.sides).any(|(old, new)| {
+                        old.is_some_and(|a| {
+                            new.is_none_or(|b| (b - target).abs() > (a - target).abs().max(0.0005))
+                        })
+                    }) {
+                        break;
+                    }
+                    *crown = valid;
+                    best = trial;
+                    fitted = next;
+                }
+                let width = fitted
+                    .bounds()
+                    .map_or(0., |b| (b.max.x - b.min.x) * pose.scale.x);
+                for fraction in [1., 0.5] {
+                    let Some(at) =
+                        adaptive::balance_pose(*pose, fdi, best.sides, target, width, fraction)
+                    else {
+                        break;
+                    };
+                    let Some((valid, trial)) = evaluate(&fitted, at, best, false) else {
+                        continue;
+                    };
+                    if !best.sides.into_iter().zip(trial.sides).all(|(old, new)| {
+                        old.zip(new).is_some_and(|(a, b)| {
+                            (b - target).abs() <= (a - target).abs().max(0.0005)
+                        })
+                    }) {
+                        continue;
+                    }
+                    *pose = at;
+                    *crown = valid;
+                    best = trial;
+                    break;
+                }
+                let mut improved = fitted.clone();
+                if remesh_template(&mut improved, cervical, pose.scale)
+                    && let Some((valid, trial)) = evaluate(&improved, *pose, best, true)
                 {
                     *crown = valid;
                     best = trial;
-                    let mut chosen = fitted;
-                    // A larger template clearance reduces width. Use measured signed
-                    // error as feedback and only retain certified improvements.
-                    let mut contact = target;
-                    let mut slope = 1.0;
-                    for _ in 0..3 {
-                        let Some(gap) = best.proximal else {
-                            break;
-                        };
-                        if (gap - target).abs() < 0.0005 {
-                            break;
-                        }
-                        let correction = ((target - gap) / slope).clamp(-0.4, 0.4);
-                        contact += correction;
-                        let refined = self.clearance_template(template, cervical, *pose, contact);
-                        let Ok(next) = build_crown(inner, &refined, cervical, *pose, params) else {
-                            break;
-                        };
-                        let s = score(&next);
-                        let (Some(prox), Some(occl)) = (s.proximal, s.gap) else {
-                            break;
-                        };
-                        if s.total >= best.total
-                            || occl.min(clearance)
-                                < best.gap.unwrap_or(clearance).min(clearance) - 0.0005
-                        {
-                            break;
-                        }
-                        slope = ((prox - gap) / correction).clamp(0.35, 2.);
-                        *crown = next;
-                        best = s;
-                        chosen = refined;
-                    }
-                    *template = chosen;
+                    fitted = improved;
                 }
+                *template = fitted;
             }
         }
-        best.sides = self.local_gaps(&crown.mesh, offset);
+        // The final seating-path adjustment must pass the same guards. In
+        // particular it must not reintroduce a collision resolved by the fit.
+        // A measurement-only refit (e.g. replaying a sculpt) never moves it.
+        let mut shadow_warning = None;
+        let mut final_gap = self.shadow_gap;
+        if adjust && self.shadow.is_some() {
+            let mut trial = crown.clone();
+            match self.adapt(&mut trial, inner, params, &self.contacts, true) {
+                Ok((_, gap)) if trial.mesh.positions == crown.mesh.positions => {
+                    final_gap = gap;
+                    *crown = trial;
+                }
+                Ok((_, gap)) => {
+                    let measured = Score {
+                        sides: self.local_gaps(&trial.mesh, offset),
+                        ..score(&trial)
+                    };
+                    if measured.preserves_opposition(best, clearance)
+                        && measured.preserves_flanks(best, target)
+                        && crate::intersections::first_intersection(&trial.mesh).is_none()
+                    {
+                        final_gap = gap;
+                        best = measured;
+                        *crown = trial;
+                    } else {
+                        shadow_warning = Some(
+                            "就位道调整与接触或网格约束冲突，已保留调整前的牙冠，请复核。"
+                                .to_owned(),
+                        );
+                    }
+                }
+                Err(e) => shadow_warning = Some(format!("邻牙倒凹约束失败，请复核。{e}")),
+            }
+            if shadow_warning.is_some() {
+                final_gap = self
+                    .shadow_measurement(&crown.mesh, offset)
+                    .into_iter()
+                    .flatten()
+                    .min_by(f64::total_cmp);
+            }
+        }
         // An unsegmented arch has a second, independent measurement: the
         // vertical antagonist envelope. Require both measurements to pass.
-        if close_excess
+        if adjust
+            && shadow_warning.is_none()
             && let Some((candidate, _, next_gap, retract)) = self.gap_candidate(
                 crown,
                 &crown.mesh,
                 inner,
                 params,
                 &self.contacts,
-                (best.gap, self.shadow_gap),
+                (best.gap, final_gap),
             )
             && let next = (Score {
                 sides: self.local_gaps(&candidate.mesh, offset),
                 ..score(&candidate)
             })
             && next.preserves_flanks(best, target)
+            && next.preserves_opposition(best, clearance)
             && let (Some(before), Some(after)) = (best.gap, next.gap)
             && after >= clearance
             && (after < before || retract)
@@ -552,29 +722,48 @@ impl Prescription {
                 next.proximal
                     .is_some_and(|p| (p - target).abs() <= (old - target).abs().max(0.0005))
             })
+            && crate::intersections::first_intersection(&candidate.mesh).is_none()
         {
             *crown = candidate;
-            self.shadow_gap = next_gap;
+            final_gap = next_gap;
             best = next;
         }
+        self.shadow_gap = final_gap;
         let fmt = |v: Option<f64>| v.map_or_else(|| "无读数".to_owned(), |d| format!("{d:.3} mm"));
-        let residual = best.gap.is_none_or(|d| (d - clearance).abs() >= 0.0005)
+        let fmt_local = |v: Option<f64>| match v {
+            Some(d) if d <= -1.50 => "≤ -1.50 mm（超出局部量程）".to_owned(),
+            _ => fmt(v),
+        };
+        let residual = best
+            .limiting_opposition()
+            .is_none_or(|d| (d - clearance).abs() >= 0.0005)
+            || best
+                .opposing
+                .is_none_or(|o| o.signed.is_none() || o.axial.is_none() || o.crossings > 0)
             || best.proximal.is_none_or(|d| (d - target).abs() > 0.0005)
             || best
                 .sides
                 .iter()
                 .any(|v| v.is_none_or(|d| (d - target).abs() > 0.0005));
         self.report = format!(
-            "局部扫描 · 邻面估计 {}（目标 {target:.3} mm）· 对颌 {}（目标 {clearance:.3} mm）。开放邻面估计近中 {}，远中 {}。{}",
+            "局部扫描 · 邻面估计 {}（目标 {target:.3} mm）· 对颌 {}（目标 {clearance:.3} mm）。开放邻面估计近中 {}，远中 {}。{}{}",
             fmt(best.proximal),
             fmt(best.gap),
-            fmt(best.sides[0]),
-            fmt(best.sides[1]),
+            fmt_local(best.sides[0]),
+            fmt_local(best.sides[1]),
+            best.opposing.map_or_else(String::new, |o| format!(
+                "以上对颌为轴向测距，三维 {}，相交面 {}。",
+                fmt(o.signed),
+                o.crossings
+            )),
             if residual {
                 "目标未全部满足，请复核双颌配准、邻牙和厚度。"
             } else {
                 "请复核邻面分界和接触。"
             }
         );
+        if let Some(warning) = shadow_warning {
+            self.report.push_str(&warning);
+        }
     }
 }

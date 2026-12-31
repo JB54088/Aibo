@@ -5,6 +5,8 @@ use super::{CrownEditor, DVec3, EditMeshResult, check_no_fold, limit_deformation
 use std::collections::BinaryHeap;
 use wasm_bindgen::prelude::*;
 
+mod preserve;
+
 const MAX_STEP: f64 = 0.35;
 const MAX_TOTAL: f64 = 0.70;
 const SLOPE: f64 = 0.5;
@@ -79,6 +81,7 @@ impl CrownEditor {
                 }
             }
         }
+        preserve::blend_transition(xyz, &self.mesh.triangles, axis, demand, &previous, &mut h);
         let mut moves: Moves = (start..n)
             .filter(|&i| h[i] > previous[i])
             .map(|i| (i as u32, xyz[i], xyz[i] + axis * (h[i] - previous[i])))
@@ -148,6 +151,7 @@ impl CrownEditor {
             }
         }
         let after = trial.vertex_normals();
+        let mut clearance = vec![0.; n];
         for i in start..n {
             if !affected[i] {
                 continue;
@@ -160,6 +164,48 @@ impl CrownEditor {
                 .required_thickness(hit.point, after[i], g.axis, &g.margin);
             if !min.is_finite() || !hit.distance.is_finite() || hit.distance < min - 0.001 {
                 return Err("动态调整后未达到局部壁厚要求，保留原冠");
+            }
+            clearance[i] = hit.distance;
+        }
+        // A narrow intaglio peak can lie between three admissible vertices.
+        // The distance to the inner mesh is 1-Lipschitz. A vertex farther
+        // than max thickness + face diameter certifies the whole face.
+        let ceiling = g
+            .params
+            .min_wall
+            .max(g.params.min_occlusal)
+            .max(g.params.margin_thickness);
+        for tri in &trial.triangles {
+            let ids = tri.map(|v| v as usize);
+            if ids.iter().any(|&i| i < start) || !ids.iter().any(|&i| affected[i]) {
+                continue;
+            }
+            let p = ids.map(|i| trial.positions[i]);
+            let diameter = (0..3)
+                .map(|i| p[i].distance(p[(i + 1) % 3]))
+                .fold(0., f64::max);
+            if ids.iter().any(|&i| clearance[i] >= ceiling + diameter) {
+                continue;
+            }
+            let normals = ids.map(|i| after[i]);
+            for w in dentcraft_design::crown::face_samples(p) {
+                if w.contains(&1.) {
+                    continue;
+                }
+                let point = p[0] * w[0] + p[1] * w[1] + p[2] * w[2];
+                let normal = (normals[0] * w[0] + normals[1] * w[1] + normals[2] * w[2])
+                    .try_normalize()
+                    .ok_or("局部三角面法向异常，保留原冠")?;
+                let hit = g
+                    .bvh
+                    .closest_point(&g.inner, point)
+                    .ok_or("无法复核三角面内部壁厚，保留原冠")?;
+                let min = g
+                    .params
+                    .required_thickness(hit.point, normal, g.axis, &g.margin);
+                if !min.is_finite() || !hit.distance.is_finite() || hit.distance < min - 0.001 {
+                    return Err("动态调整后三角面内部壁厚不足，保留原冠");
+                }
             }
         }
         Ok(moves)

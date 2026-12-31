@@ -706,6 +706,7 @@ struct CrownBuildCache {
 }
 
 mod occlusal_fit;
+mod constraint_fit;
 mod patch_fit;
 mod live_contacts;
 mod crown_quality;
@@ -906,18 +907,7 @@ impl Prescription {
     ) {
         self.shadow_gap = None;
         if self.local {
-            self.fit_patch(inner, params, crown, automatic, self.shadow.is_none());
-            if self.shadow.is_some() {
-                match self.adapt(crown, inner, params, &self.contacts, true) {
-                    Ok((_, gap)) => {
-                        self.shadow_gap = gap;
-                        self.fit_patch(inner, params, crown, None, true);
-                    }
-                    Err(e) => self
-                        .report
-                        .push_str(&format!("。邻牙倒凹约束失败，请复核。{e}")),
-                }
-            }
+            self.fit_patch(inner, params, crown, automatic, true);
             return;
         }
         let [m, d, a] = &self.scans;
@@ -1479,9 +1469,14 @@ fn replay_template(
     fdi: Fdi,
     margin: &[DVec3],
     template: &TriMesh,
+    cervical: &[u32],
 ) -> Option<(CrownPlacement, TriMesh)> {
     let start = 14 + margin.len() * 3;
-    if data.len() != start + template.positions.len() * 3
+    let end = start + template.positions.len() * 3;
+    // Legacy snapshots only store positions. A versioned suffix requests
+    // deterministic edge flips, never arbitrary connectivity from the client.
+    let flipped = data.get(end..) == Some(&[patch_fit::REMESH_V1][..]);
+    if (!flipped && data.len() != end)
         || data[0] != fdi.code() as f64
         || data[1] != margin.len() as f64
         || data.iter().any(|v| !v.is_finite())
@@ -1505,8 +1500,11 @@ fn replay_template(
         return None;
     }
     let mut mesh = template.clone();
-    for (p, xyz) in mesh.positions.iter_mut().zip(data[start..].chunks_exact(3)) {
+    for (p, xyz) in mesh.positions.iter_mut().zip(data[start..end].chunks_exact(3)) {
         *p = DVec3::from_slice(xyz);
+    }
+    if flipped && !patch_fit::remesh_template(&mut mesh, cervical, pose.scale) {
+        return None;
     }
     Some((pose, mesh))
 }
@@ -1791,6 +1789,18 @@ impl MarginTracerHandle {
         for point in margin.iter().chain(&cache.template_mesh.positions) {
             data.extend(point.to_array());
         }
+        let mut source = crown(cache.fdi, &self.shape).mesh;
+        if source.triangles != cache.template_mesh.triangles {
+            if source.positions.len() != cache.template_mesh.positions.len() {
+                return None;
+            }
+            source.positions.clone_from(&cache.template_mesh.positions);
+            patch_fit::remesh_template(&mut source, &cache.template_cervical, cache.base_placement.scale);
+            if source.triangles != cache.template_mesh.triangles {
+                return None;
+            }
+            data.push(patch_fit::REMESH_V1);
+        }
         Some(data)
     }
 
@@ -1967,7 +1977,7 @@ impl MarginTracerHandle {
                 Some((old.placement, old.template_mesh.clone()))
             } else {
                 fitted.as_deref().filter(|_| self.prescription.local)
-                    .and_then(|data| replay_template(data, fdi, &cand.points, &template.mesh))
+                    .and_then(|data| replay_template(data, fdi, &cand.points, &template.mesh, &template.cervical))
             };
             if let Some((pose, mesh)) = replay
                 && let Ok(mut built) = build_crown(&inner, &mesh, &template.cervical, pose, &crown_params)

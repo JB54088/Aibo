@@ -1,5 +1,6 @@
-import {excursions, indexOpposition, jawPose, relativePose, reviewSteps, steps, type Excursion, type Guidance, type Surface} from './jawMotion.ts';
+import {excursions, indexOpposition, relativePose, reviewFrames, reviewSteps, steps, type Excursion, type Guidance, type Surface} from './jawMotion.ts';
 import type {CrownEditor, ImportedMesh, MarginTracerHandle} from '../../generated/wasm/aier_core.js';
+import {classifyReview,lowerBound} from './crownQuality.ts';
 
 export type Feature = {name:string; vertex:number; axial:boolean};
 export type ReviewRequest = {
@@ -12,7 +13,10 @@ type MissingProjection = {
   samples:number; measured:number; nearest:number|null; nearestAt?:number; scanPoint?:number[];
 };
 export type FlankEvidence = {side:'mesial'|'distal'; faces:number; vertices:number; area:number;
-  confidence:'supported'|'limited'|'unavailable'; reason:string};
+  confidence:'supported'|'limited'|'unavailable'; reason:string;
+  status?:string; overRange?:boolean; limit?:number; crossings?:number|null;
+  selectedCrossings?:number|null; unclassifiedCrossings?:number|null;
+  highRatio?:number; includedExtraFaces?:number};
 export type RimSuggestion = {axis:number[]|null; before:number|null; after:number|null;
   marginDepth:number|null; tilt:number; tested:number; feasible:number; message:string};
 type MotionResult = {motion:Excursion; min:number|null; at:number|null; negatives:number; coverage:number;
@@ -24,6 +28,7 @@ export type CrownReview = {
   selfIntersection?:[number,number];
   mesial:Neighbor|null; distal:Neighbor|null; antagonist:number|null;
   flanks?:FlankEvidence[];
+  antagonistCrossings?:number;
   opposingValues?:Float32Array;
   shadow?:{minimum:number|null;sides:number;interrupted:boolean;local:boolean;
     point?:number[];rim:number|null};
@@ -68,13 +73,15 @@ export function simulateReview(surface:Surface,lowerBounds:number[],guidance:Gui
     const values=new Float32Array(offset+points.length/3).fill(NaN);
     const missingAt=new Uint8Array(points.length/3);
     const record:MotionResult={motion,min:null,at:null,negatives:0,coverage:1,values,samples:schedule.length,affected:0};
-    for(const i of schedule){
-      const frame=sample(jawPose({motion,guidance,lowerBounds},i),i);
+    let previous:number[]|undefined, prevStep=0;
+    for(const frame of reviewFrames(sample,{motion,guidance,lowerBounds})){
+      const i=frame.step;
       let valid=0,negative=0;
       for(let j=0;j<frame.values.length;j++){
         const x=frame.values[j];
-        if(!Number.isFinite(x)){incomplete[j]=missingAt[j]=1;continue}
-        valid++;
+        if(!Number.isFinite(x)||Number.isFinite(frame.missingT?.[j]))incomplete[j]=missingAt[j]=1;
+        else valid++;
+        if(!Number.isFinite(x))continue;
         if(x<0)negative++;
         if(!(values[offset+j]<=x))values[offset+j]=x;
       }
@@ -91,10 +98,18 @@ export function simulateReview(surface:Surface,lowerBounds:number[],guidance:Gui
         if(distances){
           const q=scratch??=new Float64Array(points.length);
           const m=relativePose(frame.pose,upper);
+          const p=previous?relativePose(previous,upper):m;
           let n=0;
-          for(let j=0;j<total;j++)if(!Number.isFinite(frame.values[j])){
+          const times=frame.missingT?new Float64Array(missing):undefined;
+          for(let j=0;j<total;j++)if(!Number.isFinite(frame.values[j])||Number.isFinite(frame.missingT?.[j])){
             const x=points[3*j],y=points[3*j+1],z=points[3*j+2];
-            for(let k=0;k<12;k+=4)q[n++]=m[k]*x+m[k+1]*y+m[k+2]*z+m[k+3];
+            const t=frame.missingT?.[j];
+            const fraction=t!==undefined&&Number.isFinite(t)?t:1;
+            if(times)times[n/3]=(prevStep+(i-prevStep)*fraction)*excursions[motion].mm/steps;
+            for(let k=0;k<12;k+=4){
+              const end=m[k]*x+m[k+1]*y+m[k+2]*z+m[k+3];
+              q[n++]=fraction===1?end:end*fraction+(1-fraction)*(p[k]*x+p[k+1]*y+p[k+2]*z+p[k+3]);
+            }
           }
           const d=distances(q.subarray(0,n));
           if(d.length!==missing)throw Error('动态咬合三维复核点数不一致');
@@ -102,7 +117,7 @@ export function simulateReview(surface:Surface,lowerBounds:number[],guidance:Gui
             info.measured++;
             if(info.nearest===null||d[j]<info.nearest){
               info.nearest=d[j];
-              info.nearestAt=travel;
+              info.nearestAt=times?.[j]??travel;
               info.scanPoint=Array.from(q.subarray(3*j,3*j+3));
             }
           }
@@ -110,7 +125,7 @@ export function simulateReview(surface:Surface,lowerBounds:number[],guidance:Gui
       }
       if(frame.minimum!==null && (record.min===null || frame.minimum<record.min)){
         record.min=frame.minimum;
-        record.at=travel;
+        record.at=(frame.worstStep??i)*excursions[motion].mm/steps;
         record.negatives=negative;
         const index=frame.values.indexOf(Math.fround(frame.minimum));
         if(index>=0){
@@ -118,6 +133,8 @@ export function simulateReview(surface:Surface,lowerBounds:number[],guidance:Gui
           record.point=Array.from(points.subarray(3*index,3*index+3));
         }
       }
+      previous=frame.pose;
+      prevStep=i;
     }
     // A measured collision is evidence even if other projections are missing.
     // Partial positive tracks must never be painted as cleared.
@@ -144,10 +161,19 @@ export function reviewCrown(editor:CrownEditor,tracer:MarginTracerHandle|null,
   const report:CrownReview={revision,tooth,closed,faces:indices.length/3,vertices:positions.length/3,
     mesial,distal,antagonist:null,target:{proximal,occlusal,minimum},issues,complete:false};
   if(tracer){
-    const flanks:FlankEvidence[]=JSON.parse(tracer.local_flanks());
+    const flanks:FlankEvidence[]=JSON.parse(editor.local_flank_review?.(tracer,
+      mesial?.minimum??NaN,distal?.minimum??NaN)??tracer.local_flanks());
     if(flanks.length){
       report.flanks=flanks;
       if(mesial||distal)issues.push('连续牙弓邻面为局部分割估计，请复核分界与接触');
+      for(const f of flanks){
+        const name=f.side==='mesial'?'近中':'远中';
+        if(f.overRange)issues.push(name+'超过测距范围，深度仅有下界');
+        if(f.unclassifiedCrossings)issues.push(name+'与未分型组织相交 '+f.unclassifiedCrossings+' 面');
+        const gap=report[f.side]?.minimum;
+        if(f.selectedCrossings&&(gap==null||gap>0))
+          issues.push(name+'候选面接触但无法确认穿插量，请核对边界与测点');
+      }
     }
   }
   if(!closed)issues.push('网格未封闭');
@@ -163,6 +189,10 @@ export function reviewCrown(editor:CrownEditor,tracer:MarginTracerHandle|null,
   // Never infer a gap from a missing antagonist or an unregistered second scan.
   const opposite=opposing===undefined?undefined:sources[opposing];
   if(opposite && sources.length===2) {
+    if(tracer){
+      report.antagonistCrossings=editor.antagonist_crossings?.(tracer);
+      if(report.antagonistCrossings)issues.push('对颌相交 '+report.antagonistCrossings+' 面');
+    }
     const side=neighbor(samples(2),offset);
     if(side){
       report.antagonist=side.minimum;
@@ -241,9 +271,13 @@ export function reviewCrown(editor:CrownEditor,tracer:MarginTracerHandle|null,
 }
 
 export function reviewTicket(r:CrownReview) {
-  const compact=(side:Neighbor|null)=>side?{minimum:side.minimum,area:side.area}:null;
+  const compact=(key:'mesial'|'distal')=>{
+    const side=r[key],limit=lowerBound(r,key);
+    return !side?null:limit===null?{minimum:side.minimum,area:side.area}:
+      {minimum:null,minimumAtMost:limit,rawEstimate:side.minimum,area:side.area};
+  };
   const {opposingValues:_,shadowValues:_shadow,paths, ...summary}=r;
-  return {...summary,paths:paths?.map(({values:_,...path})=>path),mesial:compact(r.mesial),distal:compact(r.distal),unit:'mm',areaUnit:'mm²',
+  return {...summary,quality:classifyReview(r),paths:paths?.map(({values:_,...path})=>path),mesial:compact('mesial'),distal:compact('distal'),unit:'mm',areaUnit:'mm²',
     status:r.selfIntersection||!r.closed?'禁止导出':r.complete&&!r.issues.length?'自动检查完成':'待复核草稿'};
 }
 

@@ -1,6 +1,6 @@
 //! Crown brushes share one local surface search. A ray hit (or a BVH
 //! closest point for XYZ-only clients) seeds a bounded edge walk.
-mod arap;
+pub(in crate::api) mod arap;
 mod deformation;
 mod factor;
 mod feature;

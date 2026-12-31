@@ -1,5 +1,5 @@
 import { restore_crown_draft, type CrownEditor, type ImportedMesh, type MarginTracerHandle } from '../../generated/wasm/aier_core.js';
-import { excursions, indexOpposition, jawPose, reviewSteps, type Excursion, type Guidance, type Surface } from './jawMotion.ts';
+import { excursions, indexOpposition, reviewFrames, type Excursion, type Frame, type Guidance, type Surface } from './jawMotion.ts';
 
 export type DynamicRequest = { tooth:number; opposing:number; guidance:Guidance; occlusal:number; passes?:1|3 };
 const motions = Object.keys(excursions) as Excursion[];
@@ -14,7 +14,7 @@ type Reference={paths:VertexStats[];zero:Float32Array};
 
 // Use the simulator's directional convention. Negative projection is a
 // measured interference. Missing rays must never be treated as free space.
-function summarize(n:number, frame:(motion:Excursion,step:number)=>Float32Array,
+function summarize(n:number, frames:(motion:Excursion)=>Iterable<Frame>,
   prior?:Reference, changed?:number[]) {
   const min=new Float32Array(n).fill(Infinity);
   const covered=new Uint8Array(n).fill(1);
@@ -29,16 +29,16 @@ function summarize(n:number, frame:(motion:Excursion,step:number)=>Float32Array,
       minima[j]=Infinity;
       negatives[j]=dropouts[j]=energies[j]=0;
     }
-    for(const i of reviewSteps(motion)){
-      const values=frame(motion,i);
+    for(const {step,values,missingT} of frames(motion)){
       for(let k=0;k<values.length;k++){
         const j=changed?changed[k]:k;
         const d=values[k];
-        if(path===0&&i===0)zero[j]=d;
+        if(path===0&&step===0)zero[j]=d;
         if(!Number.isFinite(d)){
           dropouts[j]++;
           continue;
         }
+        if(missingT&&Number.isFinite(missingT[k]))dropouts[j]++;
         minima[j]=Math.min(minima[j],d);
         if(d<0){ negatives[j]++; energies[j]+=d*d; }
       }
@@ -61,7 +61,7 @@ type Envelope=ReturnType<typeof summarize>;
 
 export function motionEnvelope(surface:Surface, lowerBounds:number[], guidance:Guidance) {
   const sample=indexOpposition(surface);
-  return summarize(surface.points.length/3,(motion,i)=>sample(jawPose({motion,lowerBounds,guidance},i),i).values);
+  return summarize(surface.points.length/3,motion=>reviewFrames(sample,{motion,lowerBounds,guidance}));
 }
 
 // Every trial has the same topology, antagonist and trajectory. Keep only
@@ -69,7 +69,7 @@ export function motionEnvelope(surface:Surface, lowerBounds:number[], guidance:G
 // changed vertices. Re-aggregate in ID order for identical full/sparse sums.
 export function indexEnvelope(surface:Surface,lowerBounds:number[],guidance:Guidance) {
   const sample=indexOpposition(surface), {points}=surface, n=points.length/3;
-  const before=summarize(n,(motion,i)=>sample(jawPose({motion,lowerBounds,guidance},i),i).values);
+  const before=summarize(n,motion=>reviewFrames(sample,{motion,lowerBounds,guidance}));
   function evaluate(candidate:Float32Array){
     if(candidate.length!==points.length)throw Error('动态复核顶点数量不匹配');
     const changed:number[]=[];
@@ -83,7 +83,7 @@ export function indexEnvelope(surface:Surface,lowerBounds:number[],guidance:Guid
       const j=changed[k]*3;
       queries[3*k]=candidate[j];queries[3*k+1]=candidate[j+1];queries[3*k+2]=candidate[j+2];
     }
-    return summarize(n,(motion,i)=>sample(jawPose({motion,lowerBounds,guidance},i),i,queries).values,
+    return summarize(n,motion=>reviewFrames(sample,{motion,lowerBounds,guidance},queries),
       before,changed);
   }
   return {before,evaluate};
@@ -94,7 +94,7 @@ export function reliefDemand(before:Envelope, target:number, signed:Float32Array
   const out=new Float64Array(n);
   if(signed.length && signed.length!==n+1) throw Error('对颌三维距离与牙冠顶点不匹配');
   for(let i=0;i<n;i++){
-    if(!before.covered[i]){ out[i]=-1; continue; }
+    if(!before.covered[i]||(signed.length&&!Number.isFinite(signed[i+1]))){ out[i]=-1; continue; }
     // A small positive offset only at measured penetrations avoids floating
     // point recontact. Dynamic motion does not use a blanket static spacer.
     const lift=before.min[i]<0 ? -before.min[i]+0.005 : 0;
@@ -143,6 +143,31 @@ export function shadowPreserved(before:Float64Array,after:Float64Array){
   return true;
 }
 
+type Flank = {side:string; crossings:number|null; unclassifiedCrossings:number|null};
+
+// Only compare counts on this unchanged topology. Once the static surfaces
+// are clear, no later pass may introduce even a single crossing face.
+export function antagonistPreserved(before:number|undefined,after:number|undefined){
+  if(before===undefined)return after===undefined||after===0;
+  return after!==undefined&&Number.isSafeInteger(after)&&after>=0&&after<=before;
+}
+
+// A signed minimum can be unchanged while a previously unclassified
+// neighbour intersects additional crown faces. Never trade one side's
+// crossings for the other, or hide them by losing the source geometry.
+export function crossingsPreserved(before:Flank[],after:Flank[]){
+  return before.every((a,i)=>{
+    const b=after[i];
+    if(!b||b.side!==a.side)return false;
+    for(const key of ['crossings','unclassifiedCrossings'] as const){
+      const old=a[key], next=b[key];
+      if(old!==null&&(next===null||!Number.isSafeInteger(next)||next<0||next>old))return false;
+      if(old===null&&next!==null&&next>0)return false;
+    }
+    return true;
+  });
+}
+
 export function adaptDynamic(ed:CrownEditor,tracer:MarginTracerHandle,sources:ImportedMesh[],args:DynamicRequest){
   const {tooth,opposing,guidance,occlusal,passes=1}=args;
   if(!Number.isInteger(tooth)||tooth<11||tooth>48||tooth%10<1||tooth%10>8||
@@ -170,6 +195,10 @@ export function adaptDynamic(ed:CrownEditor,tracer:MarginTracerHandle,sources:Im
   // The snapshot includes double precision positions, indices and wall data.
   const snapshot=ed.crown_draft();
   const neighbors=[0,1].map(s=>ed.contact_samples(tracer,s));
+  const checkFlanks=(editor:CrownEditor,minima:number[]):Flank[]=>JSON.parse(editor.local_flank_review(
+    tracer,minima[0],minima[1]));
+  let flanks=checkFlanks(ed,neighbors.map(v=>v[0]??NaN));
+  let crossings=ed.antagonist_crossings(tracer);
   let signed=ed.contact_samples(tracer,2), shadow=ed.current_shadow(tracer);
   const n=before.min.length;
   const demands=new Float64Array(n*passes);
@@ -213,9 +242,11 @@ export function adaptDynamic(ed:CrownEditor,tracer:MarginTracerHandle,sources:Im
             conflict=true;reason='会加重邻牙倒凹或丢失覆盖';
             for(let j=0;j<n;j++)if(shadow[8+j]<=.02||nextShadow[8+j]<=.02)demand[j]=-1;
           }
+          const minima=[NaN,NaN];
           for(const [s,values] of neighbors.entries()){
             if(!values.length)continue;
             const next=trial.contact_samples(tracer,s);
+            minima[s]=next[0];
             if(Math.abs(next[0]-values[0])<0.0005)continue;
             conflict=true;reason='会改变已有邻接接触';
             for(let j=0;j<n;j++){
@@ -223,8 +254,16 @@ export function adaptDynamic(ed:CrownEditor,tracer:MarginTracerHandle,sources:Im
             }
           }
           if(conflict)continue;
+          const nextCrossings=trial.antagonist_crossings(tracer);
+          if(!antagonistPreserved(crossings,nextCrossings)){
+            reason='静态对颌相交面增多或相交复核数据丢失';break;
+          }
+          const nextFlanks=flanks.length?checkFlanks(trial,minima):flanks;
+          if(!crossingsPreserved(flanks,nextFlanks)){
+            reason='局部分牙交叉面增多或复核数据丢失';break;
+          }
           for(let j=2;j<candidate.length;j+=3)depth=Math.max(depth,Math.abs(candidate[j]-base[start+j]));
-          current=after;signed=nextSigned;shadow=nextShadow;accepted++;
+          current=after;signed=nextSigned;shadow=nextShadow;flanks=nextFlanks;crossings=nextCrossings;accepted++;
           continue pass;
         } finally {trial.free()}
       }
@@ -239,6 +278,7 @@ export function adaptDynamic(ed:CrownEditor,tracer:MarginTracerHandle,sources:Im
     (current.unobserved?current.unobserved+' 个点缺少完整投影，已锁定，其中 '+lockedConflicts+' 点出现负间隙。':'')+
     (current.worst<0&&!current.covered[current.min.indexOf(current.worst)]?'最深干涉点缺少完整投影，请核对配准和对颌扫描范围。':'')+
     (!signed.length?'缺少静态对颌三维读数。':'')+
+    (crossings===undefined?'缺少静态对颌相交复核。':crossings?'静态对颌仍有 '+crossings+' 个相交面。':'')+
     (neighbors.some(v=>!v.length)?'邻接测量不完整。':'')+
     (shadow.length&&(!Number.isFinite(shadow[0])||!Number.isFinite(shadow[1])||shadow[2])?'邻牙倒凹覆盖不完整。':'')+
     (current.affected?'仍有干涉，请复核。':'请复核静态接触及运动。')+'可撤销。';

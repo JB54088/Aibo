@@ -22,6 +22,7 @@
     "test:prep-local": "node tests/integration/verify-prep-consensus.mjs",
     "test:crown-local": "node tests/e2e/verify-local-crown.mjs",
     "test:paths-local": "node tests/integration/verify-local-paths.mjs",
+    "test:fit-local": "node tests/integration/verify-constraint-fit.mjs",
     "test:dynamic": "node tests/integration/verify-dynamic-adapt.mjs",
     "test:minimum-shell": "node tests/integration/verify-minimum-shell.mjs",
     "test:section": "node tests/e2e/verify-section.mjs",

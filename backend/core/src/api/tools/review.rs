@@ -304,44 +304,11 @@ impl CrownEditor {
         let Some(bvh) = tracer.prescription.scan_bvh(slot) else {
             return vec![];
         };
-        let ids: Vec<_> = (self.outer_offset as u32..self.mesh.positions.len() as u32).collect();
-        let values = dentcraft_design::signed_distance_map(&self.mesh, &ids, scan, bvh);
-        if values.iter().any(|v| !v.is_finite()) {
+        let Some((min,values)) = crate::api::constraint_fit::contact_field(
+            &self.mesh, self.outer_offset, scan, bvh,
+        ) else {
             return vec![];
-        }
-        let mut min = values.iter().copied().fold(f64::INFINITY, f64::min);
-        // Refine only faces whose distances can improve the minimum (1-Lipschitz
-        // bound for a consistently oriented closed neighbour).
-        for tri in &self.mesh.triangles {
-            if tri.iter().any(|&v| (v as usize) < self.outer_offset) {
-                continue;
-            }
-            let p = tri.map(|v| self.mesh.positions[v as usize]);
-            let edge = (0..3)
-                .map(|i| p[i].distance(p[(i + 1) % 3]))
-                .fold(0., f64::max);
-            if tri
-                .iter()
-                .any(|&v| values[v as usize - self.outer_offset] - edge > min)
-            {
-                continue;
-            }
-            let mut probe = |q: DVec3| {
-                if let Some(h) = bvh.closest_point(scan, q) {
-                    let sign = if (q - h.point).dot(scan.triangle_cross(h.triangle as usize)) < 0. {
-                        -1.
-                    } else {
-                        1.
-                    };
-                    min = min.min(sign * h.distance);
-                }
-            };
-            for w in dentcraft_design::crown::face_samples(p) {
-                if !w.contains(&1.) {
-                    probe(p[0] * w[0] + p[1] * w[1] + p[2] * w[2]);
-                }
-            }
-        }
+        };
         std::iter::once(min)
             .chain(values)
             .map(|d| d as f32)

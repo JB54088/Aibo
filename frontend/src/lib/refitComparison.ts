@@ -1,4 +1,5 @@
 import {contactColors, type CrownReview} from './crownReview.ts';
+import {lowerBound} from './crownQuality.ts';
 
 type Mesh={positions:Float32Array; indices:Uint32Array};
 export type FitView='mesial'|'distal'|'antagonist'|'movement';
@@ -42,7 +43,8 @@ export function targetRows(report:CrownReview|undefined,targets:Targets) {
   const row=(key:Exclude<FitView,'movement'>,name:string,value?:number|null)=>{
     const target=key==='antagonist'?+targets.occlusal:+targets.proximal;
     const measured=value!=null&&Number.isFinite(value)?value:null;
-    return {key,name,measured,target,delta:measured===null?null:measured-target};
+    const limit=key==='antagonist'?null:lowerBound(report,key);
+    return {key,name,measured,target,limit,delta:measured===null||limit!==null?null:measured-target};
   };
   return [row('mesial','近中',report?.mesial?.minimum),row('distal','远中',report?.distal?.minimum),
     row('antagonist','对颌',report?.antagonist)];

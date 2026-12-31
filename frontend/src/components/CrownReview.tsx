@@ -2,6 +2,7 @@ import {useEffect, useMemo, useState} from 'react';
 import {excursions, type Excursion, type Guidance} from '../lib/jawMotion';
 import type {CoreClient} from '../services/coreClient';
 import type {CrownReview,Feature,RimSuggestion} from '../lib/crownReview';
+import {classifyReview,flankDistance} from '../lib/crownQuality';
 import type {LiveOverlay} from '../lib/liveContacts';
 import {targetRows, type FitView, type Movement, type Targets} from '../lib/refitComparison';
 import {Stepper} from './Workbench';
@@ -37,6 +38,19 @@ export function useCrownReview(input:Input) {
 
 export const mm=(d:number|null|undefined)=>d==null||!Number.isFinite(d)?'未测':d.toFixed(3)+' mm';
 
+export function CrownFindings({report:r}:{report:CrownReview}){
+  const {level,title,findings,pending}=classifyReview(r);
+  const other=r.issues.filter(s=>!pending.includes(s)&&!findings.includes(s));
+  const rest=[...findings.slice(2),...other];
+  return <div className="crown-findings" data-testid="crown-quality" data-level={level}>
+    <b>{title}</b>
+    {findings.slice(0,2).map(s=><div key={s}>{s}</div>)}
+    {pending.length>0&&<small>{pending.join(' · ')}</small>}
+    {rest.length>0&&<details><summary>其余复核项（{rest.length}）</summary>
+      {rest.map(s=><div key={s}>{s}</div>)}</details>}
+  </div>;
+}
+
 export function FitComparison({report,targets,dirty,view,select,move,transferred,error}:{
   report?:CrownReview;targets:Targets;dirty:boolean;view:FitView|null;select:(view:FitView|null)=>void;
   move?:Movement|null;transferred?:boolean;error?:string;
@@ -47,10 +61,10 @@ export function FitComparison({report,targets,dirty,view,select,move,transferred
     <small>当前冠三维测距 · mm{dirty?' · 目标待应用':''}</small>
     {!!report?.flanks?.length && <small>近中、远中为局部分割估计，需复核。</small>}
     <div className="fit-columns"><span>位置</span><span>目标</span><span>实测</span><span>差值</span></div>
-    {rows.map(({key,name,target,measured,delta})=>
+    {rows.map(({key,name,target,measured,delta,limit})=>
       <button key={key} type="button" className="fit-columns" disabled={measured===null}
         aria-pressed={view===key} onClick={()=>toggle(key)} aria-label={name+'距离色图'}>
-        <span>{name}</span><span>{target.toFixed(3)}</span><span>{measured?.toFixed(3)??'未测'}</span>
+        <span>{name}</span><span>{target.toFixed(3)}</span><span>{limit!==null?'≤'+limit.toFixed(3):measured?.toFixed(3)??'未测'}</span>
         <span>{delta===null?'—':Math.abs(delta)<.0005?'0.000':(delta>0?'+':'')+delta.toFixed(3)}</span>
       </button>)}
     {error?<small>{error}</small>:!report?<small>等待当前网格复测</small>:
@@ -77,10 +91,11 @@ export function ContactPanel({report,error,side,change,recheck,adapt,disabled,st
   return <div className="inspect-body review">
     <div className="mode-row">{(['mesial','distal'] as const).map(s=>
       <button key={s} onClick={()=>change(s)} aria-pressed={s===side}>{s==='mesial'?'近中':'远中'}<br/>
-        <strong>{mm(preview?.request.side===s?preview.min:report?.[s]?.minimum)}</strong></button>)}</div>
+        <strong>{flankDistance(report,s,preview?.request.side===s?preview.min:undefined)}</strong></button>)}</div>
     {local&&<div className="review survey-panel" data-testid="flank-evidence">
       <b>连续牙弓 · {local.confidence==='supported'?'局部估计':local.confidence==='limited'?'证据有限':'无法分割'}</b>
       <small>{local.faces} 面 · {local.area.toFixed(2)} mm² · {local.reason}</small>
+      {local.crossings!=null&&<small>与候选扫描面相交或接触的冠面 {local.crossings} 个，其中未分型组织 {local.unclassifiedCrossings??0} 个。</small>}
       {toggleFlank&&<button className="line-action" data-testid="flank-map" aria-pressed={showFlank}
         onClick={toggleFlank}>{showFlank?'隐藏':'查看'}邻面分区（青色）</button>}
     </div>}
@@ -166,7 +181,7 @@ export function ReviewPanel({r,error,retry,showShadow,toggleShadow,motion,toggle
     <strong>导出复核 · 版本 {r.revision}</strong>
     <div className="map-label"><span>最低厚度</span><b>{mm(w.min)}</b></div>
     <small>{w.zoned?'按边缘过渡及局部下限':'独立冠法线测厚'} · 低于要求 {w.failed} 点 · 有效 {w.valid}/{w.total}</small>
-    <div className="map-label"><span>近中 / 远中{r.flanks?.length?'（估计）':''}</span><span>{mm(r.mesial?.minimum)} / {mm(r.distal?.minimum)}</span></div>
+    <div className="map-label"><span>近中 / 远中{r.flanks?.length?'（估计）':''}</span><span>{flankDistance(r,'mesial')} / {flankDistance(r,'distal')}</span></div>
     {r.shadow && <><div className="map-label"><span>就位道采样净余量</span>
       <b>{mm(r.shadow.minimum!=null&&Math.abs(r.shadow.minimum)<.0005?0:r.shadow.minimum)}</b></div>
       <small>{r.shadow.local?'局部估计':'邻牙分片'} · 覆盖 {r.shadow.sides} 侧 · 负值表示超出邻间距目标</small>
@@ -178,6 +193,7 @@ export function ReviewPanel({r,error,retry,showShadow,toggleShadow,motion,toggle
         XYZ · {r.shadow.point?.map(x=>x.toFixed(3)).join(' / ')} mm</small>}</>}
     {rimPanel}
     <div className="map-label"><span>对颌三维距离</span><span>{mm(r.antagonist)}</span></div>
+    {r.antagonistCrossings!=null&&<small>与对颌相交或接触的冠面 {r.antagonistCrossings} 个</small>}
     <div className="map-label"><span>静态 Z 向间隙</span><span>{mm(s?.min)}</span></div>
     {s&&<small>静态覆盖 {s.valid}/{s.total}</small>}
     {g&&<small>模拟引导角 {g.angle}° · 抬高 {g.lift} mm{g.reverse?' · 已反向':''}</small>}
@@ -192,8 +208,8 @@ export function ReviewPanel({r,error,retry,showShadow,toggleShadow,motion,toggle
         未投影点全程最近三维距离 {mm(p.offAxis.nearest)}（无符号）。
         {p.offAxis.measured<p.offAxis.samples&&'部分测点缺少三维读数。'}</small>}
     </div>)}
-    {r.issues.length>0?<p className="warn-box" role="status">{r.issues.join('、')}。{r.selfIntersection||!r.closed?
-      '请撤销或修复后重新复核，当前网格无法导出。':'仅导出待复核草稿。'}</p>:
+    {r.issues.length>0?<><CrownFindings report={r}/><p className="warn-box" role="status">{r.selfIntersection||!r.closed?
+      '请撤销或修复后重新复核，当前网格无法导出。':'仅导出待复核草稿。'}</p></>:
       <p className="hint">自动检查完成，请人工确认。</p>}
     <button className="line-action" onClick={retry}>重新复核</button>
   </div>;

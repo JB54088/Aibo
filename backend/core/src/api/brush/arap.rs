@@ -10,7 +10,7 @@ struct Edge {
     rest: DVec3,
 }
 
-pub(super) struct Arap {
+pub(in crate::api) struct Arap {
     rest: Vec<DVec3>,
     edges: Vec<Edge>,
     fixed: Vec<bool>,
@@ -20,7 +20,7 @@ pub(super) struct Arap {
 }
 
 impl Arap {
-    pub(super) fn new(
+    pub(in crate::api) fn new(
         rest: Vec<DVec3>,
         faces: &[[usize; 3]],
         mobility: &[f64],
@@ -125,7 +125,11 @@ impl Arap {
 
     /// Targets are absolute XYZ. On free vertices they only seed the local
     /// solve. Replaying a pose must not depend on intermediate pointer events.
-    pub(super) fn solve(&self, targets: &[DVec3], iterations: usize) -> Result<Vec<DVec3>, String> {
+    pub(in crate::api) fn solve(
+        &self,
+        targets: &[DVec3],
+        iterations: usize,
+    ) -> Result<Vec<DVec3>, String> {
         if targets.len() != self.rest.len()
             || iterations == 0
             || targets.iter().any(|p| !p.is_finite())

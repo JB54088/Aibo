@@ -52,7 +52,8 @@ import { defaults, type Plan, exportPlan, calculationKey, crownGeometryKey, mode
 import {initialGuidance,type Excursion} from './lib/jawMotion';
 import {volumeText} from './features/model-builder/format';
 import {contactOverlay,reviewTicket,shadowOverlay,motionOverlay,type RimSuggestion} from './lib/crownReview';
-import {AnatomyPanel,ContactPanel,FitComparison,ReviewPanel,RimPanel,mm,useCrownReview} from './components/CrownReview';
+import {AnatomyPanel,ContactPanel,CrownFindings,FitComparison,ReviewPanel,RimPanel,mm,useCrownReview} from './components/CrownReview';
+import {flankDistance} from './lib/crownQuality';
 import {fitOverlay,outerMovement,type FitView,type Movement} from './lib/refitComparison';
 
 /** 牙冠解剖形态参数（DentCraft anatomy 模板倍率）。 */
@@ -4010,11 +4011,11 @@ export default function App() {
       }
     }finally{if(clientRef.current===client)setAxisBusy(false)}
   };
-  const contactSummary = !crownBuffers?undefined:review?
-    (review.flanks?.length?'局部估计 · ':'')+'近中 '+mm(review.mesial?.minimum)+' · 远中 '+mm(review.distal?.minimum)
+  const distances = !crownBuffers?undefined:review?
+    (review.flanks?.length?'局部估计 · ':'')+'近中 '+flankDistance(review,'mesial')+' · 远中 '+flankDistance(review,'distal')
       +(review.antagonist!=null?' · 对颌三维 '+mm(review.antagonist):'')
-      +(review.issues.length?'。待复核 · '+review.issues.join('、'):'')
     :reviewError||'当前网格尚未复核';
+  const contactSummary=distances&&review?.issues.length?distances+'。待复核 · '+review.issues.join('、'):distances;
   const modelCheck = design && selected ? modelReview(plan, tooth, selected, dentition?.teeth ?? []) : undefined;
   const downloadTicket=()=>exportPlan(plan,tooth,contactSummary,review?reviewTicket(review):undefined,
     {单冠: design?.manufacturingReport, 配套牙模: modelCheck, 装配测距: design?.contactReport,
@@ -4867,10 +4868,11 @@ export default function App() {
                     </p>
                   )}
                   {contactSummary && <details className="check-info" key={String(needsContactReview)} open={needsContactReview || undefined}><summary>当前冠测距与复核提示</summary>
-                    <p className={/复核|重新检测/.test(contactSummary) ? 'warn-box' : 'hint'}>
-                      {contactSummary}
-                      {design?.contactReport&&<small style={{display:'block'}}>生成时三维测距（历史） · {design.contactReport}</small>}
-                    </p>
+                    <p className="hint">{distances}</p>
+                    {review&&<CrownFindings report={review}/>}
+                    {design?.contactReport&&<details className="check-info">
+                      <summary>生成时测距（历史）</summary><p className="hint">{design.contactReport}</p>
+                    </details>}
                   </details>}
                   {design && <details className="check-info" data-testid="prescription-report">
                     <summary>设计需求与生成核查</summary>
