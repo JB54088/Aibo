@@ -17,6 +17,17 @@ pub(in crate::api) struct Arap {
     free: Vec<usize>,
     row: Vec<usize>,
     factor: Factor,
+    guide: Vec<f64>,
+}
+
+// Retain storage, never poses. Each preview and the final solution use the
+// same immutable patch even after a rejected motion or irregular sampling.
+#[derive(Default)]
+pub(super) struct Workspace {
+    pub(super) x: Vec<DVec3>,
+    rotations: Vec<DMat3>,
+    rhs: Vec<DVec3>,
+    fixed_rhs: Vec<DVec3>,
 }
 
 impl Arap {
@@ -26,8 +37,22 @@ impl Arap {
         mobility: &[f64],
         handles: &[bool],
     ) -> Result<Self, String> {
+        Self::guided(rest, faces, mobility, handles, 0.)
+    }
+
+    /// Add an area-weighted pull toward the soft field on free vertices.
+    /// At zero stiffness the ordinary unconstrained ARAP model is unchanged.
+    pub(super) fn guided(
+        rest: Vec<DVec3>,
+        faces: &[[usize; 3]],
+        mobility: &[f64],
+        handles: &[bool],
+        stiffness: f64,
+    ) -> Result<Self, String> {
         let n = rest.len();
         if n == 0
+            || !stiffness.is_finite()
+            || stiffness < 0.
             || mobility.len() != n
             || handles.len() != n
             || rest.iter().any(|p| !p.is_finite())
@@ -38,6 +63,7 @@ impl Arap {
         let fixed: Vec<_> = mobility.iter().map(|&m| m == 0.).collect();
         let free: Vec<_> = (0..n).filter(|&i| !fixed[i] && !handles[i]).collect();
         let mut row = vec![usize::MAX; n];
+        let mut guide = Vec::with_capacity(free.len());
         for (r, &i) in free.iter().enumerate() {
             row[i] = r;
         }
@@ -98,6 +124,11 @@ impl Arap {
             let m = mobility[i];
             let penalty = area[i] * ((1. - m) / (0.25 * m)).powi(2);
             diagonal[r] += penalty.min(1e5 * diagonal[r]);
+            // A weakly mobile vertex must prefer the fixed rest position.
+            // Dirichlet handles and the halo are eliminated altogether.
+            let pull = area[i] * m * m * stiffness;
+            diagonal[r] += pull;
+            guide.push(pull);
         }
         let factor = Factor::new(&diagonal, &lower)?;
         Ok(Self {
@@ -107,6 +138,7 @@ impl Arap {
             free,
             row,
             factor,
+            guide,
         })
     }
 
@@ -123,55 +155,85 @@ impl Arap {
         }
     }
 
-    /// Targets are absolute XYZ. On free vertices they only seed the local
-    /// solve. Replaying a pose must not depend on intermediate pointer events.
+    /// Targets are absolute XYZ. On free vertices they seed the local solve
+    /// and, for guided models, set the soft displacement in the global solve.
     pub(in crate::api) fn solve(
         &self,
         targets: &[DVec3],
         iterations: usize,
     ) -> Result<Vec<DVec3>, String> {
+        let mut workspace = Workspace::default();
+        self.solve_in(targets, iterations, &mut workspace)?;
+        Ok(workspace.x)
+    }
+
+    pub(super) fn solve_in(
+        &self,
+        targets: &[DVec3],
+        iterations: usize,
+        workspace: &mut Workspace,
+    ) -> Result<(), String> {
         if targets.len() != self.rest.len()
             || iterations == 0
             || targets.iter().any(|p| !p.is_finite())
         {
             return Err("局部变形目标或迭代次数无效".into());
         }
-        let mut x = targets.to_vec();
+        let Workspace {
+            x,
+            rotations,
+            rhs,
+            fixed_rhs,
+        } = workspace;
+        x.clear();
+        x.extend_from_slice(targets);
         for (i, p) in x.iter_mut().enumerate() {
             if self.fixed[i] {
                 *p = self.rest[i];
             }
         }
         if self.free.is_empty() {
-            return Ok(x);
+            return Ok(());
         }
-        let mut rotations = vec![DMat3::ZERO; x.len()];
-        let mut rhs = vec![DVec3::ZERO; self.free.len()];
+        rotations.resize(x.len(), DMat3::ZERO);
+        fixed_rhs.clear();
+        fixed_rhs.extend(
+            self.free
+                .iter()
+                .zip(&self.guide)
+                .map(|(&i, &w)| (targets[i] - self.rest[i]) * w),
+        );
+        // The prescribed pose is constant across local-global iterations.
+        for e in &self.edges {
+            let (i, j) = (self.row[e.a], self.row[e.b]);
+            if i != usize::MAX && j == usize::MAX {
+                fixed_rhs[i] += (x[e.b] - self.rest[e.b]) * e.weight;
+            } else if j != usize::MAX && i == usize::MAX {
+                fixed_rhs[j] += (x[e.a] - self.rest[e.a]) * e.weight;
+            }
+        }
         for _ in 0..iterations {
-            self.rotations(&x, &mut rotations);
+            self.rotations(x, rotations);
             // Solve in displacement coordinates so large scanner origins
             // cancel out. Eliminate exact boundary and handle rows.
-            rhs.fill(DVec3::ZERO);
+            rhs.clone_from(fixed_rhs);
             for e in &self.edges {
                 let (i, j) = (self.row[e.a], self.row[e.b]);
+                if i == usize::MAX && j == usize::MAX {
+                    continue;
+                }
                 let rotated = (rotations[e.a] * e.rest + rotations[e.b] * e.rest) * 0.5;
                 let d = (rotated - e.rest) * e.weight;
                 if i != usize::MAX {
                     rhs[i] += d;
-                    if j == usize::MAX {
-                        rhs[i] += (x[e.b] - self.rest[e.b]) * e.weight;
-                    }
                 }
                 if j != usize::MAX {
                     rhs[j] -= d;
-                    if i == usize::MAX {
-                        rhs[j] += (x[e.a] - self.rest[e.a]) * e.weight;
-                    }
                 }
             }
-            self.factor.solve(&mut rhs);
+            self.factor.solve(rhs);
             let mut max_change = 0_f64;
-            for (&i, &delta) in self.free.iter().zip(&rhs) {
+            for (&i, &delta) in self.free.iter().zip(rhs.iter()) {
                 let q = self.rest[i] + delta;
                 if !q.is_finite() {
                     return Err("局部变形数值异常，未应用".into());
@@ -183,7 +245,7 @@ impl Arap {
                 break;
             }
         }
-        Ok(x)
+        Ok(())
     }
 }
 
@@ -318,6 +380,39 @@ mod tests {
         for (x, y) in out.iter().zip(pose) {
             assert!(x.distance(y) < 1e-10);
         }
+    }
+
+    #[test]
+    fn guided_pull_tracks_transition_without_weakening_the_dirichlet_boundary() {
+        let (p, faces) = fan();
+        let mut m = vec![1.; p.len()];
+        m[25..].fill(0.);
+        let mut handles = vec![false; p.len()];
+        handles[..9].fill(true);
+        let mut target = p.clone();
+        for (i, q) in target.iter_mut().enumerate() {
+            // A broad shoulder, followed by a low outer ring.
+            let t = [1., 1., 0.92, 0.12, 0.][i.div_ceil(8)];
+            *q += DVec3::new(0.17, 0., 0.06) * t;
+        }
+        let plain = Arap::new(p.clone(), &faces, &m, &handles).unwrap();
+        let guided = Arap::guided(p.clone(), &faces, &m, &handles, 2.).unwrap();
+        let mut scratch = Workspace::default();
+        guided.solve_in(&target, 10, &mut scratch).unwrap();
+        let initial = scratch.x.clone();
+        let memory = scratch.rotations.as_ptr();
+        let error = |x: &[DVec3]| {
+            (9..25)
+                .map(|i| x[i].distance_squared(target[i]))
+                .sum::<f64>()
+        };
+        assert!(error(&initial) < error(&plain.solve(&target, 10).unwrap()));
+        assert_eq!(initial[..9], target[..9]);
+        assert_eq!(initial[25..], p[25..]);
+        guided.solve_in(&p, 2, &mut scratch).unwrap();
+        guided.solve_in(&target, 10, &mut scratch).unwrap();
+        assert_eq!(memory, scratch.rotations.as_ptr());
+        assert_eq!(initial, scratch.x);
     }
 
     // Measure both directed residuals for each undirected edge at the

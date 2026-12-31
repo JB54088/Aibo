@@ -22,7 +22,8 @@ fn edges([a, b, c]: Triangle) -> Triangle {
     [b - a, c - b, a - c]
 }
 
-// Separating-axis test. The second primitive may also be a segment [p, q, p].
+// Separating-axis test. A segment [p, q, p] is also valid, and serves as
+// the reference for the specialised common-corner path below.
 // Edge cross products cover skew edges. In-plane edge normals are essential
 // for coplanar faces, where all nonzero edge cross products are parallel.
 fn intersects(a: Triangle, b: Triangle, eps: f64) -> bool {
@@ -49,6 +50,35 @@ fn intersects(a: Triangle, b: Triangle, eps: f64) -> bool {
     // a is always a triangle. Its normal also supplies a projection plane
     // for a segment lying on that triangle.
     !ea.into_iter().chain(eb).any(|e| separated(na.cross(e)))
+}
+
+// Most adjacent face pairs in a brush patch share exactly one vertex.
+// For [p,q,p], the second normal is zero and the edge directions are
+// (q-p), -(q-p), 0. SAT is unchanged by negating an axis. Test each
+// nonzero candidate only once and project the two endpoints directly.
+// Try the in-plane axes first for coplanar, fan-shaped neighbourhoods.
+#[inline]
+fn intersects_edge(a: Triangle, p: DVec3, q: DVec3, eps: f64) -> bool {
+    let ea = edges(a);
+    let na = ea[0].cross(-ea[2]);
+    let e = q - p;
+    let separated = |axis: DVec3| {
+        let pa = DVec3::from_array(a.map(|v| v.dot(axis)));
+        let left = p.dot(axis);
+        let right = q.dot(axis);
+        let gap = (pa.min_element() - left.max(right))
+            .max(left.min(right) - pa.max_element());
+        gap > eps * axis.abs().element_sum()
+    };
+    if separated(na) || separated(na.cross(e)) {
+        return false;
+    }
+    for u in ea {
+        if separated(na.cross(u)) || separated(u.cross(e)) {
+            return false;
+        }
+    }
+    true
 }
 
 pub(crate) fn collision(a: Triangle, b: Triangle) -> bool {
@@ -80,11 +110,8 @@ pub(crate) fn collision(a: Triangle, b: Triangle) -> bool {
             // Both triangles are convex. Any intersection extending beyond
             // their common vertex must reach at least one opposite edge.
             let (i, j) = common;
-            let opposite = |t: Triangle, v: usize| {
-                let (p, q) = (t[(v + 1) % 3], t[(v + 2) % 3]);
-                [p, q, p]
-            };
-            intersects(a, opposite(b, j), eps) || intersects(b, opposite(a, i), eps)
+            intersects_edge(a, b[(j + 1) % 3], b[(j + 2) % 3], eps)
+                || intersects_edge(b, a[(i + 1) % 3], a[(i + 2) % 3], eps)
         }
         2 => {
             // A legal common edge becomes a collision only if the faces
@@ -216,6 +243,31 @@ mod tests {
             first_intersection(&pair(BASE, [corner, corner + x, corner + y])),
             None
         );
+    }
+
+    #[test]
+    fn edge_sat_matches_degenerate_triangle_at_seams_and_grazing_contacts() {
+        let [o, x, y] = BASE;
+        let z = DVec3::Z;
+        for scale in [1e-6, 1., 1e5] {
+            let mut a = BASE.map(|p| p * scale);
+            let eps = 64. * f64::EPSILON * scale;
+            for _ in 0..3 {
+                a.rotate_left(1);
+                for height in [-scale, -eps * 1.01, -eps, 0., eps, eps * 1.01, scale] {
+                    for k in -36..=36 {
+                        let t = k as f64 / 18.;
+                        let p = (x * t + y * 0.25) * scale + z * height;
+                        for v in [o, x, y, x + y, -x, (x + y) * 0.5, x + z] {
+                            let q = v * scale;
+                            let expected = intersects(a, [p, q, p], eps);
+                            assert_eq!(intersects_edge(a, p, q, eps), expected);
+                            assert_eq!(intersects_edge(a, q, p, eps), expected);
+                        }
+                    }
+                }
+            }
+        }
     }
 
     #[test]

@@ -1,24 +1,26 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { BufferGeometry, Float32BufferAttribute, MeshStandardMaterial, Ray, ShaderLib, Vector3 } from 'three';
-import { brushKinds, initialBrushSettings, isPull, maskOperation, protectedVertices } from '../src/lib/crownBrush.ts';
+import { brushMode, initialBrushSettings, profileKey, maskOperation, protectedVertices } from '../src/lib/crownBrush.ts';
 import { BrushPreview } from '../src/viewer/BrushPreview.ts';
 import { updateAttribute } from '../src/viewer/CrownBuffers.ts';
 import { cachedSurface, getSurface } from '../src/lib/marginSection.ts';
 
 test('crown brush operations keep WASM geometry mode IDs and independent brush settings', () => {
-  assert.deepEqual(brushKinds.slice(0, 7), ['drag','add','remove','smooth','flatten','feature','rbf']);
-  assert.deepEqual(brushKinds.filter(isPull), ['drag','rbf']);
-  assert.equal(brushKinds[7], 'refine');
+  assert.deepEqual(brushMode,{drag:0,add:1,remove:2,smooth:3,flatten:4,refine:7,paint:8,erase:9});
   assert.equal(maskOperation(7), undefined);
   assert.equal(maskOperation(8), 'paint');
   assert.equal(maskOperation(9), 'erase');
   const brushes = initialBrushSettings();
-  assert.equal(brushes.length, brushKinds.length);
-  brushes[8].strength = .45;
-  assert.equal(brushes[9].strength, 1);
-  assert.equal(brushes[1].strength, .6);
-  assert(brushes[6].radius > brushes[1].radius);
+  assert.deepEqual(Object.keys(brushes).sort(),[...new Set(Object.keys(brushMode).map(profileKey))].sort());
+  brushes[profileKey('paint')].strength = .45;
+  assert.equal(brushes[profileKey('erase')].strength, .45);
+  brushes.smooth.radius=3.2;
+  assert.equal(brushes.flatten.radius,1.6);
+  assert.equal(brushes.add.strength,.6);
+  assert.equal(brushes.drag.radius,1.6);
+  brushes.drag.radius=2.4;
+  assert.equal(brushes.add.radius,1.6);
 });
 
 test('soft mask colors persist across position updates and hide without touching the measurement map or geometry', () => {

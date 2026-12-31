@@ -10,6 +10,7 @@ export class MarginSurface {
   readonly positions;
   readonly indices;
   private readonly blocks: Block[] = [];
+  private readonly expanded = new Set<number>();
   private readonly groups;
   private positionVersion;
   private readonly indexVersion;
@@ -70,24 +71,40 @@ export class MarginSurface {
   // Scans, topology changes and stale indices retain normal cache invalidation.
   refitCrown(geometry: BufferGeometry, moved: number[], adjacency: {
     incidentCorners(vertex: number, visit: (corner: number) => void): void;
-  }) {
+  }, streaming = false) {
     if (!this.ready || geometry.groups.length || this.groups.length !== 1 ||
         this.groups[0].start !== 0 || this.groups[0].count !== this.indices.count ||
         geometry.index !== this.indices || this.indices.version !== this.indexVersion ||
         geometry.getAttribute('position') !== this.positions || 'data' in this.positions ||
         this.positions.version !== this.positionVersion + 1 || !moved.length) return;
-    const changed = new Set<number>();
-    const mark = (corner: number) => { changed.add(Math.floor(corner / BLOCK_CORNERS)); };
-    for (const i of moved) adjacency.incidentCorners(i, mark);
+    // Moving a corner can only extend its old triangle bounds. Keep a
+    // conservative envelope while dragging; rays still test live triangles.
+    // This avoids rescanning up to 288 positions per block at every sample.
+    const point = new Vector3();
+    const mark = (corner: number) => {
+      const id = Math.floor(corner / BLOCK_CORNERS);
+      this.expanded.add(id);
+      if (streaming) this.blocks[id].bounds.expandByPoint(point);
+    };
+    for (const i of moved) {
+      if (streaming) point.fromBufferAttribute(this.positions, i);
+      adjacency.incidentCorners(i, mark);
+    }
+    this.positionVersion = this.positions.version;
+    if (!streaming) this.finishStroke();
+  }
+
+  finishStroke() {
+    if (!this.expanded.size) return;
     const p = new Vector3();
-    for (const id of changed) {
+    for (const id of this.expanded) {
       const {start, end, bounds} = this.blocks[id];
       bounds.makeEmpty();
       for (let j=start; j<end; j++) {
         bounds.expandByPoint(p.fromBufferAttribute(this.positions, this.indices.getX(j)));
       }
     }
-    this.positionVersion = this.positions.version;
+    this.expanded.clear();
   }
 
   hit(ray: Ray, visible?: (material: number) => boolean, maxDistance = Infinity, doubleSided = false) {

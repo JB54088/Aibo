@@ -46,13 +46,14 @@ export function applyBrushPatches(geometry:BufferGeometry, patches:Uint32Array[]
   }
   flush();
   for(const a of [pos,normal]){
+    if(a===pos&&!moved.length)continue;
     if(a.updateRanges.length>64){a.clearUpdateRanges();a.addUpdateRange(0,a.array.length)}
     a.needsUpdate=true;
   }
   geometry.boundingBox=null;
   if(sphere&&r2>sphere.radius**2)sphere.radius=Math.sqrt(r2)+1e-8;
   if(surface&&brush&&moved.length&&geometry.attributes.brushDistance===brush.attribute)
-    surface.refitCrown(geometry,moved,brush);
+    surface.refitCrown(geometry,moved,brush,true);
 }
 export function updateAttribute(attr: BufferAttribute, next: Float32Array, moved?: number[]) {
   const prev = attr.array;
@@ -73,7 +74,9 @@ export function updateAttribute(attr: BufferAttribute, next: Float32Array, moved
       moved.push(vertex);
     }
   }
-  attr.array = next;
+  // Matching the release snapshot allows keeping the private working array
+  // for the next stroke. Never transfer ownership of an immutable snapshot.
+  if (start >= 0 || !streaming.has(prev.buffer)) attr.array = next;
   if (start < 0) return false;
   attr.addUpdateRange(start, end - start + 1);
   if (attr.updateRanges.length > 64) {
@@ -89,6 +92,7 @@ export function updateCrownBuffers(geometry: BufferGeometry, xyz: Float32Array,
   const position = geometry.getAttribute('position') as BufferAttribute;
   const normal = geometry.getAttribute('normal') as BufferAttribute;
   const previous = cachedSurface(geometry);
+  if (!inStroke) previous?.finishStroke();
   const moved: number[] = [];
   updateAttribute(normal, normals);
   if (!updateAttribute(position, xyz, moved)) return;

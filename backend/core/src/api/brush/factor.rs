@@ -24,6 +24,93 @@ pub(super) struct Factor {
     lower: Vec<(usize, f64)>,
 }
 
+type Entry = (usize, f64);
+
+// Most patch rows are short, and an elimination adds an entire sorted
+// clique to each one. Merge it in a single sequential pass. An exceptional
+// hub (e.g. a fan with thousands of spokes) keeps a tree instead, so deleting
+// many degree-one neighbours does not copy the whole hub each time.
+enum Row {
+    Packed(Vec<Entry>),
+    Hub(BTreeMap<usize, f64>),
+}
+
+impl Row {
+    const MAX_PACKED: usize = 192;
+
+    fn from_map(row: BTreeMap<usize, f64>) -> Self {
+        if row.len() > Self::MAX_PACKED {
+            Self::Hub(row)
+        } else {
+            Self::Packed(row.into_iter().collect())
+        }
+    }
+
+    fn len(&self) -> usize {
+        match self {
+            Self::Packed(row) => row.len(),
+            Self::Hub(row) => row.len(),
+        }
+    }
+
+    fn take(&mut self) -> Vec<Entry> {
+        match self {
+            Self::Packed(row) => std::mem::take(row),
+            Self::Hub(row) => std::mem::take(row).into_iter().collect(),
+        }
+    }
+
+    fn eliminate(
+        &mut self,
+        pivot: usize,
+        slot: usize,
+        column: &[(usize, f64, f64)],
+        scratch: &mut Vec<Entry>,
+    ) {
+        let (i, a, l) = column[slot];
+        // Always divide the larger index by the pivot, exactly as in the
+        // lower triangle. This keeps both copies bitwise identical.
+        let product = |j, b, r| if j < i { l * b } else { r * a };
+        match self {
+            Self::Packed(row) => {
+                scratch.clear();
+                let mut k = 0;
+                for &(j, b, r) in column {
+                    if j == i {
+                        continue;
+                    }
+                    while k < row.len() && row[k].0 < j {
+                        if row[k].0 != pivot {
+                            scratch.push(row[k]);
+                        }
+                        k += 1;
+                    }
+                    let mut x = 0.;
+                    if k < row.len() && row[k].0 == j {
+                        x = row[k].1;
+                        k += 1;
+                    }
+                    scratch.push((j, x - product(j, b, r)));
+                }
+                scratch.extend(row[k..].iter().copied().filter(|&(j, _)| j != pivot));
+                if scratch.len() > Self::MAX_PACKED {
+                    *self = Self::Hub(scratch.drain(..).collect());
+                } else {
+                    std::mem::swap(row, scratch);
+                }
+            }
+            Self::Hub(row) => {
+                row.remove(&pivot);
+                for &(j, b, r) in column {
+                    if j != i {
+                        *row.entry(j).or_insert(0.) -= product(j, b, r);
+                    }
+                }
+            }
+        }
+    }
+}
+
 impl Factor {
     /// Strict lower triangle, once per edge. The original vertex labels
     /// remain in the factor so solves need no permutation or workspace.
@@ -45,6 +132,7 @@ impl Factor {
         }
         // Exact minimum degree. Break ties by vertex index for a reproducible
         // ordering even if input faces or matrix triplets arrive shuffled.
+        let mut rows: Vec<_> = rows.into_iter().map(Row::from_map).collect();
         let mut degrees: BTreeSet<_> = rows
             .iter()
             .enumerate()
@@ -55,6 +143,7 @@ impl Factor {
         let mut edges = lower.len();
         let mut budget = MAX_UPDATES;
         let mut neighbors = Vec::new();
+        let mut scratch = Vec::new();
         while let Some((degree, p)) = degrees.pop_first() {
             budget = budget
                 .checked_sub(degree * degree.saturating_sub(1) / 2)
@@ -70,36 +159,33 @@ impl Factor {
             }
             let start = entries.len();
             neighbors.clear();
-            neighbors.extend(std::mem::take(&mut rows[p]));
-            for &(i, _) in &neighbors {
-                degrees.remove(&(rows[i].len(), i));
-                rows[i].remove(&p);
-            }
-            // Rank-one Schur update on the current clique. Compute each
-            // coefficient just once so both copies are bitwise symmetric.
-            for (slot, &(i, a)) in neighbors.iter().enumerate() {
+            for (i, a) in rows[p].take() {
                 let l = a / pivot;
                 if !l.is_finite() {
                     return Err(SINGULAR.into());
                 }
+                neighbors.push((i, a, l));
                 entries.push((i, l));
                 d[i] -= l * a;
-                for &(j, b) in &neighbors[..slot] {
-                    let value = rows[i].entry(j).or_insert_with(|| {
-                        edges += 1;
-                        0.
-                    });
-                    if edges > MAX_EDGES {
-                        return Err(TOO_LARGE.into());
-                    }
-                    *value -= l * b;
-                    let updated = *value;
-                    rows[j].insert(i, updated);
+            }
+            let mut added = 0;
+            for (slot, &(i, _, _)) in neighbors.iter().enumerate() {
+                let old = rows[i].len();
+                rows[i].eliminate(p, slot, &neighbors, &mut scratch);
+                let new = rows[i].len();
+                // Removing the pivot freezes one edge. Each newly filled
+                // edge appears in two live rows, counted once in the budget.
+                added += new + 1 - old;
+                if edges + added / 2 > MAX_EDGES {
+                    return Err(TOO_LARGE.into());
+                }
+                if new != old {
+                    degrees.remove(&(old, i));
+                    degrees.insert((new, i));
                 }
             }
-            for &(i, _) in &neighbors {
-                degrees.insert((rows[i].len(), i));
-            }
+            debug_assert_eq!(added % 2, 0);
+            edges += added / 2;
             columns.push(Column {
                 pivot: p,
                 inverse: pivot.recip(),
@@ -187,6 +273,42 @@ mod tests {
         f.solve(&mut xyz);
         assert_eq!(xyz, [DVec3::X * 0.5, DVec3::Y * 0.25]);
         Factor::new(&[], &[]).unwrap().solve(&mut []);
+    }
+
+    #[test]
+    fn hub_and_packed_rows_keep_the_same_solution_under_reordered_input() {
+        let n = Row::MAX_PACKED * 2 + 1;
+        let mut edges = Vec::new();
+        let mut diag = vec![0.125; n];
+        for i in 1..n {
+            let next = if i == n - 1 { 1 } else { i + 1 };
+            for (j, w) in [(0, 0.1), (next, 0.7)] {
+                edges.push((i.max(j), i.min(j), -w));
+                diag[i] += w;
+                diag[j] += w;
+            }
+        }
+        let expected: Vec<_> = (0..n)
+            .map(|k| {
+                let t = k as f64 * 0.21;
+                DVec3::new(t.sin(), t.cos(), 0.25)
+            })
+            .collect();
+        let mut rhs: Vec<_> = expected.iter().zip(&diag).map(|(v, w)| *v * *w).collect();
+        for &(i, j, w) in &edges {
+            rhs[i] += expected[j] * w;
+            rhs[j] += expected[i] * w;
+        }
+        let mut reverse = rhs.clone();
+        Factor::new(&diag, &edges).unwrap().solve(&mut rhs);
+        edges.reverse();
+        Factor::new(&diag, &edges).unwrap().solve(&mut reverse);
+        assert_eq!(rhs, reverse);
+        assert!(
+            rhs.iter()
+                .zip(&expected)
+                .all(|(a, b)| a.distance(*b) < 1e-11)
+        );
     }
 
     #[test]

@@ -1,5 +1,5 @@
-// Compare both shipping smoothers on the same closed, analytically defined
-// crest / groove at two sampling densities. The model is in millimetres.
+// Compare the raw Taubin API with the adaptive smoothing brush on closed,
+// analytically defined flat / crest / groove surfaces at two densities.
 import assert from 'node:assert/strict'
 import { call } from './worker-harness.mjs'
 
@@ -33,7 +33,7 @@ function specimen(density,sign,seed){
 
 for(const density of [8,16]){
   const errors=[0,0,0]
-  for(const [sign,seed] of [[1,0],[-1,0],[1,17],[1,77],[1,608],[1,1099]]){
+  for(const [sign,seed] of [[1,0],[-1,0],[1,17],[1,77],[1,608],[1,1099],[0,17]]){
     const m=await call('crown_editor_open',{format:'obj',bytes:specimen(density,sign,seed)})
     const p=m.positions
     const k=p.findIndex((v,i)=>i%3===0 && v===0 && p[i+1]===0 && p[i+2]>1)
@@ -50,23 +50,36 @@ for(const density of [8,16]){
       return 1000*Math.sqrt(s/n)
     }
     const loss=[]
-    if(seed) errors[0]+=rms(p)/4
-    for(const mode of [3,5]){
+    if(seed && sign) errors[0]+=rms(p)/4
+    const flat=[rms(p)]
+    let adaptive
+    // Historical command 5 must still produce exactly the same geometry
+    // as command 4 on both a crest and a flat noisy patch.
+    for(const mode of seed===17 ? [3,4,5] : [3,4]){
       let result
       await call('crown_sculpt_begin')
       for(let i=0;i<10;i++) result=await call('crown_sculpt',{mode,pick,hit:[...p.slice(k,k+3)],
         delta:[0,0,0],radius:1.6,strength:.6,hardness:.5,falloff:'gaussian'})
       await call('crown_sculpt_end')
       assert(result.closed && result.undoSteps===1)
-      if(seed) errors[mode===3 ? 1 : 2]+=rms(result.positions)/4
+      if(mode===4)adaptive=result
+      if(mode===5){
+        assert.deepEqual(result.positions,adaptive.positions)
+        assert.deepEqual(result.normals,adaptive.normals)
+      }
+      else if(!sign)flat.push(rms(result.positions))
+      else if(seed) errors[mode===3 ? 1 : 2]+=rms(result.positions)/4
       else loss.push(400*(.25-sign*(result.positions[k+2]-2)))
       assert.deepEqual((await call('crown_undo')).positions,p)
     }
-    if(!seed){
+    if(!sign){
+      assert(flat[2]<flat[0] && flat[2]<flat[1])
+      console.log('PASS spacing and flat RMS in microns [input, Taubin, adaptive]',1/density,flat)
+    }else if(!seed){
       assert(Math.abs(loss[1])<.25 && Math.abs(loss[1])<Math.abs(loss[0]))
-      console.log('PASS spacing, sign, height loss % [Taubin, feature]',1/density,sign,loss)
+      console.log('PASS spacing, sign, height loss % [Taubin, adaptive]',1/density,sign,loss)
     }
   }
   assert(errors[2]<errors[0])
-  console.log('PASS spacing and crest RMS in microns [input, Taubin, feature]',1/density,errors)
+  console.log('PASS spacing and crest RMS in microns [input, Taubin, adaptive]',1/density,errors)
 }

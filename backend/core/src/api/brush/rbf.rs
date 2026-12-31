@@ -82,6 +82,20 @@ impl Field {
         axis: DVec3,
         radius: f64,
     ) -> Self {
+        Self::fit_core(mesh, active, walk, center, axis, radius, 0.25)
+    }
+
+    // The deform tool places the inner constraints at the user's handle rim.
+    // Standalone radial pulls use the original quarter-radius handles.
+    pub(super) fn fit_core(
+        mesh: &TriMesh,
+        active: &[(u32, f64)],
+        walk: &Walk,
+        center: DVec3,
+        axis: DVec3,
+        radius: f64,
+        core: f64,
+    ) -> Self {
         // Sample actual points along tangent sectors on the picked connected
         // component. Even at high density solve at most a 13 x 13 system.
         let axis = axis.try_normalize().unwrap_or(DVec3::Z);
@@ -92,12 +106,14 @@ impl Field {
             let p = mesh.positions[i as usize];
             let t = walk.distance[i as usize] / radius;
             let d = p - center;
-            let theta = d.dot(v).atan2(d.dot(u)).rem_euclid(std::f64::consts::TAU);
-            let (start, count, target) = match t {
-                0.14..=0.36 => (0, 4, 0.25),
-                0.72..=1. => (4, 8, 0.94),
-                _ => continue,
+            let (start, count, target) = if (t - core).abs() <= 0.11 {
+                (0, 4, core)
+            } else if t >= 0.72_f64.max(core + 0.15) && t <= 1. {
+                (4, 8, 0.94)
+            } else {
+                continue;
             };
+            let theta = d.dot(v).atan2(d.dot(u)).rem_euclid(std::f64::consts::TAU);
             let sector = theta * count as f64 / std::f64::consts::TAU;
             let k = start + sector.round() as usize % count;
             let score = (t - target).abs() + 0.14 * (sector - sector.round()).abs();
@@ -156,7 +172,13 @@ impl Field {
     /// lattice corners, then lift that smooth field onto fine material points.
     /// Fine XYZ residuals are kept exactly. Geodesic weights, manual locks,
     /// thickness, inversion and collision tests remain full-resolution.
-    fn lift(&self, mesh: &TriMesh, active: &mut [(u32, f64)], center: DVec3, radius: f64) {
+    pub(super) fn lift(
+        &self,
+        mesh: &TriMesh,
+        active: &mut [(u32, f64)],
+        center: DVec3,
+        radius: f64,
+    ) {
         if active.len() < 4096 {
             for (id, w) in active {
                 *w *= self.evaluate(mesh.positions[*id as usize]);

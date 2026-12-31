@@ -4,6 +4,8 @@ import { BufferGeometry, Float32BufferAttribute, MeshStandardMaterial, ShaderLib
 import { BrushFootprint } from '../src/viewer/BrushFootprint.ts';
 import { BrushPreview } from '../src/viewer/BrushPreview.ts';
 import { applyBrushPatches, updateCrownBuffers } from '../src/viewer/CrownBuffers.ts';
+import { Ray } from 'three';
+import { cachedSurface, getSurface } from '../src/lib/marginSection.ts';
 
 test('multiple streamed patches update local normals and never mutate a saved crown',()=>{
   const g=mesh([0,0,0, 1,0,0, 0,1,0],[0,1,2]);
@@ -29,8 +31,44 @@ test('multiple streamed patches update local normals and never mutate a saved cr
   updateCrownBuffers(g,committed,g.attributes.normal.array.slice(),false);
   values[3]=4;
   applyBrushPatches(g,[stamp]);
+  assert.equal(g.attributes.position.array,working,'reuse the private buffer across consecutive strokes');
   assert.equal(committed[5],3);
   assert.equal(g.attributes.position.getZ(1),4);
+});
+
+test('an extended pick block tests the live triangle, including inward motion and release',()=>{
+  const g=mesh([0,0,0, 1,0,0, 0,1,0],[0,1,2]);
+  const footprint=new BrushFootprint(g),surface=getSurface(g);
+  const ray=new Ray(new Vector3(1.5,.1,1),new Vector3(0,0,-1));
+  const stamp=new Uint32Array(7);
+  stamp[0]=1;
+  const coords=new Float32Array(stamp.buffer);
+  coords[6]=1;
+  for(const x of [3,1,2,1]){
+    coords[1]=x;
+    applyBrushPatches(g,[stamp],footprint);
+    assert.equal(cachedSurface(g),surface);
+    assert.equal(!!surface.hit(ray),x>1);
+  }
+  surface.finishStroke();
+  assert.equal(surface.hit(ray),null);
+  assert.equal(cachedSurface(g),surface);
+});
+
+test('a stationary hover shares the press footprint until the geometry or radius changes',()=>{
+  const g=mesh([0,0,0, 1,0,0, 0,1,0],[0,1,2]), b=new BrushPreview();
+  const project=()=>b.project(g,new Vector3(.1,.1,0),{a:0,b:1,c:2},0);
+  project();
+  const ink=g.attributes.brushDistance;
+  const version=ink.version;
+  project();
+  assert.equal(ink.version,version);
+  g.attributes.normal.needsUpdate=true;
+  project();
+  assert.equal(ink.version,version+1);
+  b.scale.setScalar(2);
+  project();
+  assert.equal(ink.version,version+2);
 });
 
 test('surface brush preview, connected sheet, edit refresh and inner partition', () => {

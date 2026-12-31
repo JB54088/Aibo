@@ -13,6 +13,7 @@
 - [inner.rs](dentcraft-design/src/inner.rs) 增加可选轴向补偿并再次校验间隙。[contacts.rs](dentcraft-design/src/contacts.rs) 支持额外的单向净距约束，保留原来的三项接触测量和安全检查。原始接口默认关闭这两项扩展。球头包络和邻牙倒凹投影位于 [Aibo 内核](../../core/src/api/manufacturing.rs)。升级时复核上述差异并保留原始许可及版权声明。
 - [bvh.rs](dentcraft-mesh/src/bvh.rs) 增加了包围盒查询和拓扑不变时的局部更新。最近点查询按中位分割树的深度上限使用栈空间，保留等距面的遍历顺序。[contacts.rs](dentcraft-design/src/contacts.rs) 在三角面顶点复用本轮已测量的距离和梯度。升级后请核对局部更新与完整重建的查询结果、接触优化前后的采样一致性，并保留原始许可及版权声明。
 - [crown.rs](dentcraft-design/src/crown.rs) 公开原有的 `face_samples`，供 Aibo 在雕刻后使用与接触适配一致的三角面采样复核邻牙倒凹。采样规则保持不变。
+- [bvh.rs](dentcraft-mesh/src/bvh.rs) 的 `refit_and_visit_leaf_pairs` 复用局部更新标记，成对遍历相交的叶节点。调用方继续检查精确面包围盒和三角形相交。升级时以原逐面查询核对移动与固定、移动与移动的候选对，并验证提前返回后标记已清除。
 - 本目录的 `Cargo.lock` 用于单独测试这六个库。Aibo 构建使用 [backend/core/Cargo.lock](../../core/Cargo.lock)。
 
 ## 验证和升级

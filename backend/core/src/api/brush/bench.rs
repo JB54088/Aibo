@@ -78,6 +78,9 @@ fn sculpt_timings() {
         let faces = surface.incident(active.iter().map(|v| v.0));
         measure("taubin", || surface.taubin(&mesh, &active));
         measure("plane", || fitted_plane(&mesh, &active, center, axis));
+        measure("adaptive smoothing", || {
+            surface.adaptive_smooth(&mesh, &active, center, axis)
+        });
         measure("refit", || surface.bvh.refit(&mesh, faces.iter().copied()));
         measure("normals+xyz", || surface.update_buffers(&mesh, &faces));
         let forward: Vec<_> = active

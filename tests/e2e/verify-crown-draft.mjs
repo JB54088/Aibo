@@ -75,7 +75,7 @@ async function verifyDraft(start,x,y){
   await page.waitForFunction(()=>!window.__aierState().sculptBusy && window.__aierViewport.sculptInfo().maskVisible)
   const mask = await id('mask-count').innerText()
   assert.match(mask,/[1-9]/)
-  await id('brush-feature').click()
+  await id('brush-flatten').click()
   assert.equal((await state()).editCrown.checksum,edited)
   await shot('tools')
   await id('save-crown-draft').click()

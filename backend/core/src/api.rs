@@ -675,6 +675,16 @@ struct SculptData {
     refit_summary: Option<(String, Option<f64>)>,
 }
 
+// Eight coordinates/settings, two profile values and optionally a four-word
+// barycentric pick. Local deformation also carries a seven-word handle pose.
+fn valid_stream_sample(mode: u8, sample: &[f64]) -> bool {
+    match mode {
+        0 => matches!(sample.len(), 17 | 21),
+        1..=5 => matches!(sample.len(), 10 | 14),
+        _ => false,
+    }
+}
+
 /// 最近一次牙冠生成的真实算法中间结果：变换/形态调整/雕刻都复用它。
 struct CrownBuildCache {
     inner: InnerSurface,
@@ -2327,12 +2337,15 @@ impl MarginTracerHandle {
         })
     }
 
-    /// Send only the changed vertices during a stamp stroke. The full result
+    /// Send only the changed vertices during a stamp or handle stroke. The full result
     /// is still available at release, including authoritative thickness.
     pub fn brush_delta(&mut self, mode:u8, sample:&[f64]) -> Result<Vec<u32>,JsValue> {
-        if !(1..=5).contains(&mode) || sample.len()<10
+        if !valid_stream_sample(mode, sample)
             || !self.crown_cache.as_ref().is_some_and(|c| c.stroke_active) {
             return Err(JsValue::from_str("雕刻笔画或参数无效"));
+        }
+        if let Some(data) = self.crown_cache.as_mut().and_then(|c| c.sculpt.as_mut()) {
+            data.surface.clear_patch();
         }
         self.apply_brush_crown(sample[0],sample[1],sample[2],sample[3],sample[4],sample[5],
             sample[6],sample[7],mode,&sample[8..])?;
@@ -2987,8 +3000,11 @@ impl CrownEditor {
     }
 
     pub fn brush_delta(&mut self, mode:u8, sample:&[f64]) -> Result<Vec<u32>,JsValue> {
-        if !(1..=5).contains(&mode) || sample.len()<10 || !self.stroke_active {
+        if !valid_stream_sample(mode, sample) || !self.stroke_active {
             return Err(JsValue::from_str("雕刻笔画或参数无效"));
+        }
+        if let Some(surface) = self.brush_surface.as_mut() {
+            surface.clear_patch();
         }
         self.apply_brush_edit(mode,sample[0],sample[1],sample[2],sample[3],sample[4],sample[5],
             sample[6],sample[7],&sample[8..],false)?;

@@ -94,6 +94,40 @@ for(const [mode,radius] of [[1,1.6],[2,.6],[3,3.2],[4,1.6],[1,3.2],[5,1.6]]){
     'p95 ms',times.sort((a,b)=>a-b)[18].toFixed(2),'transfer incl release %',((bytes+size)*100/(21*size)).toFixed(1))
 }
 
+// Gesture start/end may ride the first request and final snapshot. Check a
+// converged release and ensure its empty result cannot replay an older patch.
+const handle={kind:'translate',axis,amount:0,core:.32}
+const pose={...a,mode:0,radius:1.6,delta:[.024,0,0],arap:handle}
+const finish={...pose,delta:[0,0,0],arap:{...handle,final:true}}
+const local=p.slice(),directions=design.crown.normals.slice()
+let sent=0
+for(const [i,sample] of [pose,pose,finish,finish].entries()){
+  const batch=await call('brush_stream',{begin:i===0,samples:[sample]})
+  assert.equal(batch.error,undefined)
+  assert.equal(batch.processed,1)
+  if(i===3)assert.equal(batch.patches.length,0)
+  for(const patch of batch.patches){
+    apply(patch,local,directions)
+    sent+=patch.byteLength
+  }
+}
+const release=await call('brush_snapshot',{end:true})
+assert.deepEqual(local,release.crownPositions)
+assert.deepEqual(directions,release.crownNormals)
+assert.deepEqual(local.subarray(0,design.innerVertexCount*3),p.subarray(0,design.innerVertexCount*3))
+assert.notDeepEqual(local,p)
+assert((await call('brush_stream',{samples:[pose]})).error)
+assert.deepEqual((await call('undo_sculpt')).crownPositions,p)
+await call('sculpt_begin_stroke')
+await call('sculpt_crown',pose)
+await call('sculpt_crown',pose)
+const exact=await call('sculpt_crown',finish)
+await call('sculpt_end_stroke')
+assert.deepEqual(exact.crownPositions,local)
+assert.deepEqual(exact.crownNormals,directions)
+assert.deepEqual((await call('undo_sculpt')).crownPositions,p)
+console.log('PASS local handle, stable repeated release, unchanged lining, delta bytes',sent)
+
 const stl=readFileSync(new URL('../../fixtures/crown-16.stl',import.meta.url))
 const imported=await call('crown_editor_open',{format:'stl',bytes:new Uint8Array(stl).buffer})
 const pos=imported.positions.slice(),normals=imported.normals.slice()

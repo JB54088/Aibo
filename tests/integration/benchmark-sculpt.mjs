@@ -1,6 +1,6 @@
 // Production Worker + release WASM, without browser drawing or postMessage scheduling.
 // Run separately on the old build with --legacy for its two available imported tools.
-// node tests/integration/benchmark-sculpt.mjs --arap [--smoke] [--defaults]
+// node tests/integration/benchmark-sculpt.mjs --arap [--smoke] [--defaults | --compare-radius]
 // Timing pairs are [mean, nearest-rank P95] in ms. Smoke checks one stroke per case.
 import assert from 'node:assert/strict'
 import { call } from './worker-harness.mjs'
@@ -55,6 +55,38 @@ async function benchmarkArap(mesh, smoke) {
   assert(corner>=0)
   const pick=[Math.floor(corner/3),0,0,0]
   pick[1+corner%3]=1
+  if(process.argv.includes('--compare-radius')){
+    // Compare identical small translation gestures, including guard checks
+    // and patch packing. The final full snapshot is timed separately.
+    const runs=smoke?1:20
+    for(const radius of [1.6,2.4]){
+      const arap={kind:'translate',axis:[0,0,1],core:.32,amount:0,final:false}
+      const preview={hit:Array.from(p.subarray(k,k+3)),pick,mode:0,radius,strength:.6,delta:[.012,0,0],arap}
+      const release={...preview,delta:[0,0,0],arap:{...arap,final:true}}
+      const times={first:[],reuse:[],final:[],snapshot:[]}
+      for(let i=smoke?0:-1;i<runs;i++){
+        await call('warm_sculpt_index')
+        for(const stage of ['first','reuse','final']){
+          const start=performance.now()
+          const batch=await call('brush_stream',{begin:stage==='first',samples:[stage==='final'?release:preview]})
+          if(i>=0) times[stage].push(performance.now()-start)
+          assert.equal(batch.error,undefined)
+          assert.equal(batch.processed,1)
+          if(stage!=='final')assert.equal(batch.patches.length,1)
+        }
+        const start=performance.now()
+        const end=await call('brush_snapshot',{end:true})
+        if(i>=0) times.snapshot.push(performance.now()-start)
+        assert(end.closed && end.canUndo && end.undoSteps===1)
+        assert.notDeepEqual(end.positions,p)
+        assert.deepEqual((await call('crown_undo')).positions,p)
+      }
+      const result={faces:mesh.triangleCount,radius,runs}
+      for(const [stage,values] of Object.entries(times))result[stage]=stats(values)
+      console.log(JSON.stringify(result))
+    }
+    return
+  }
   const defaults=process.argv.includes('--defaults')
   const [radius,strength,core]=defaults?[1.6,.6,.32]:[.85,1,.36]
   const base={hit:Array.from(p.subarray(k,k+3)),pick,mode:0,radius,strength}

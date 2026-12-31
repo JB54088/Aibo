@@ -133,6 +133,26 @@ try {
     await id('sculpt-undo').click()
     await page.waitForFunction(()=>window.__aierState().sculptSteps===0)
     console.log('PASS local brush delta before release, undo, redo and restore')
+    for(const kind of ['smooth','flatten','translate']){
+      if(kind==='translate'){
+        await button('变形').click()
+        await id('arap-translate').click()
+      }else await id('brush-'+kind).click()
+      const version=await page.evaluate(()=>window.__aierViewport.sculptInfo().positionVersion)
+      await page.mouse.move(x,y)
+      await page.mouse.down()
+      await page.mouse.move(x+4,y-3,{steps:4})
+      await page.waitForFunction(v=>window.__aierViewport.sculptInfo().positionVersion>v||
+        document.querySelector('[data-testid=sculpt-status]'),version,{timeout:15000})
+      await page.mouse.up()
+      await page.waitForFunction(()=>!window.__aierState().sculptBusy)
+      assert.equal((await id('sculpt-status').allTextContents()).join(''),'',kind)
+      assert.equal(await page.evaluate(()=>window.__aierState().sculptSteps),1,kind)
+      await id('sculpt-undo').click()
+      await page.waitForFunction(()=>window.__aierState().sculptSteps===0)
+      console.log('PASS local',kind,'live edit, one-step undo')
+    }
+    await button('雕刻').click()
   }
   await checkSection(page)
   if(process.env.AIBO_CHECK_PATHS){

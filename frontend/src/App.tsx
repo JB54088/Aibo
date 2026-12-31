@@ -47,7 +47,7 @@ import { occlusionMap } from './lib/occlusion';
 import {liveOverlay, type LiveRequest, type LiveOverlay} from './lib/liveContacts';
 import { displayMap, Profile, type SectionPlane } from './components/Inspection';
 import { deformationAxis, gestureAmount, operations, type ArapCommand, type ArapKind } from './lib/arap';
-import { brushKinds, initialBrushSettings, isPull, maskOperation, protectedVertices, type BrushKind } from './lib/crownBrush';
+import { brushMode, initialBrushSettings, maskOperation, profileKey, protectedVertices, type BrushKind } from './lib/crownBrush';
 import { Layer, Views, ToolPanel, MarginHelp, Stepper, BrushControls, BrushIcon, type Detector, type Tool } from './components/Workbench';
 import { defaults, type Plan, exportPlan, calculationKey, crownGeometryKey, modelReview } from './lib/prescription';
 import {initialGuidance,type Excursion} from './lib/jawMotion';
@@ -234,7 +234,7 @@ interface MarginMeta {
 }
 
 type SculptQueueItem =
-  | { kind: 'begin' }
+  | { kind: 'begin'; stream: boolean }
   | { kind: 'mask'; op: 'clear' | 'invert' | 'soften' | 'undo' }
   | {
       kind: 'stroke';
@@ -337,7 +337,6 @@ export default function App() {
   const [prepSegments,setPrepSegments] = useState<Float32Array|null>(null);
   const [inspectionRevision,recheck] = useState(0);
   const [localDeform,setLocalDeform] = useState(true);
-  const [preserve, setPreserve] = useState(true);
   const [arapKind, setArapKind] = useState<ArapKind>('translate');
   const [coreRatio, setCoreRatio] = useState(.32);
   const [basis, setBasis] = useState<Parameters<typeof deformationAxis>[0]>('auto');
@@ -391,7 +390,7 @@ export default function App() {
   const [editStatus, setEditStatus] = useState<string | null>(null);
   const [editCanUndo, setEditCanUndo] = useState(false);
   const [editMultiSource, setEditMultiSource] = useState(false);
-  const [brushKind, setBrushKind] = useState<BrushKind>('add');
+  const [sculptKind, setBrushKind] = useState<Exclude<BrushKind,'drag'>>('add');
   const [exportStatus, setExportStatus] = useState<string | null>(null);
   const [exportBusy, setExportBusy] = useState(false);
 
@@ -438,20 +437,21 @@ export default function App() {
   const [shapeStatus, setShapeStatus] = useState<string | null>(null);
 
   // 局部雕刻（笔刷形变）
-  const [crownBrush, setCrownBrush] = useState(1);
   const [sculptMode, setSculptMode] = useState(false);
   const [brushSettings, setBrushSettings] = useState(initialBrushSettings);
   const [crownMask,setCrownMask] = useState<Float32Array | null>(null);
   const [maskVisible,setMaskVisible] = useState(true);
   const protectedCount = useMemo(() => protectedVertices(crownMask), [crownMask]);
-  const brushIndex = importMode === 'crown' ? brushKinds.indexOf(brushKind) : crownBrush;
+  const brushKind: BrushKind = tool==='deform' ? 'drag' : sculptKind;
+  const brushIndex = brushMode[brushKind];
+  const settingsKey = profileKey(brushKind);
   const maskMode = maskOperation(brushIndex);
-  const pullBrush = isPull(brushKinds[brushIndex]);
-  const refineMode = brushKinds[brushIndex] === 'refine';
-  const activeArap = tool === 'deform' && localDeform && brushIndex === 0 && preserve;
-  const {radius: sculptRadius, strength: sculptStrength, hardness, falloff} = brushSettings[brushIndex];
-  const updateBrush = (change: Partial<typeof brushSettings[number]>) =>
-    setBrushSettings(all => all.map((b, i) => i === brushIndex ? {...b, ...change} : b));
+  const pullBrush = brushKind === 'drag';
+  const refineMode = brushKind === 'refine';
+  const activeArap = pullBrush && localDeform;
+  const {radius: sculptRadius, strength: sculptStrength, hardness, falloff} = brushSettings[settingsKey];
+  const updateBrush = (change: Partial<typeof brushSettings.add>) =>
+    setBrushSettings(all => ({...all, [settingsKey]: {...all[settingsKey], ...change}}));
   const setSculptRadius = (radius: number) => updateBrush({radius});
   const setSculptStrength = (strength: number) => updateBrush({strength});
   const [sculptStatus, setSculptStatus] = useState<string | null>(null);
@@ -547,7 +547,7 @@ export default function App() {
   const params = { gridStep, plan };
   const paramsRef = useRef(params);
   paramsRef.current = params;
-  const strokeProfile = useRef({mode:brushIndex, ...brushSettings[brushIndex]});
+  const strokeProfile = useRef({mode:brushIndex, ...brushSettings[settingsKey]});
   type StrokeSample = Extract<SculptQueueItem, {kind:'stroke'}>;
   const arapStart = useRef<ArapCommand | null>(null);
   const lastArap = useRef<StrokeSample | null>(null);
@@ -559,6 +559,7 @@ export default function App() {
   const strokeDirtyRef = useRef(false);
   const brushStream = useRef<((patches:Uint32Array[])=>void)|null>(null);
   const streamStroke = useRef(false);
+  const beginPending = useRef(false);
   const streamedChanges = useRef(false);
   /** 是否正在等待用户在模型上点选目标牙（全牙列模型） */
   const awaitingPickRef = useRef(false);
@@ -1414,7 +1415,7 @@ export default function App() {
       setNearOnly(false);
       setDrawing(false);
       setError(null);
-      if (crownBrush === 0) setCrownBrush(1);
+      if (!refit) setBrushKind('add');
       setSculptMode(!inspectAfter && !combined);
       setFocusColors(null);
       setLayerOpen(window.innerWidth > 760);
@@ -2940,30 +2941,36 @@ export default function App() {
         if (item.kind === 'begin') {
           canRefine.current = false;
           strokeDirtyRef.current = false;
-          streamStroke.current=false;
+          streamStroke.current=item.stream;
+          beginPending.current=item.stream;
           streamedChanges.current=false;
           setSculptStatus(null);
+          // The first stamp carries the begin marker. Never wait for an
+          // empty round trip before dispatching the first geometry change.
+          if(item.stream)continue;
           try {
             await client.call<boolean>(crownMode ? 'crown_sculpt_begin' : 'sculpt_begin_stroke');
             if(epoch!==sculptEpochRef.current)return;
-            streamStroke.current=!!brushStream.current&&!liveRequestRef.current;
           } catch {
             // 开始标记失败时后续雕刻仍按独立笔处理
           }
           continue;
         }
         if (item.kind === 'end') {
-          try {
-            await client.call<boolean>(crownMode ? 'crown_sculpt_end' : 'sculpt_end_stroke');
-          } catch {
-            // 结束标记失败不影响已完成的形变
+          if(!streamedChanges.current && !beginPending.current){
+            try {
+              await client.call<boolean>(crownMode ? 'crown_sculpt_end' : 'sculpt_end_stroke');
+            } catch {
+              // 结束标记失败不影响已完成的形变
+            }
           }
           if(epoch!==sculptEpochRef.current)return;
+          beginPending.current=false;
           streamStroke.current=false;
           if(streamedChanges.current){
             streamedChanges.current=false;
             try{
-              const res=await client.call<SculptResult|EditResult>('brush_snapshot');
+              const res=await client.call<SculptResult|EditResult>('brush_snapshot',{end:true});
               if(epoch!==sculptEpochRef.current)return;
               setLive(undefined);
               if('crownPositions' in res){
@@ -3004,7 +3011,7 @@ export default function App() {
           }
           continue;
         }
-        if (brushKinds[item.mode] === 'refine') {
+        if (item.mode === brushMode.refine) {
           try {
             setSculptStatus(null);
             await refineCrownPatch(item.hit, item.radius, item.pick);
@@ -3014,20 +3021,26 @@ export default function App() {
           }
           continue;
         }
+        // A release-only solve is valid only after a successful preview.
+        // Never overwrite the error of a rejected motion with a no-op.
+        if (item.arap?.final && !item.arap.amount && !item.delta.some(Boolean) && !canRefine.current) continue;
+        canRefine.current = false;
         // The ordered queue keeps the exact path (including corners and
         // oversampled pointer events). Never take samples across a pen-up.
-        if(streamStroke.current && item.mode>=1 && item.mode<=5 && !item.arap){
+        if(streamStroke.current){
           const samples=[item];
           for(const pending of sculptQueueRef.current){
-            if(samples.length>=8||pending.kind!=='stroke'||pending.mode!==item.mode||pending.arap)break;
+            if(item.arap||samples.length>=8||pending.kind!=='stroke'||pending.mode!==item.mode||pending.arap)break;
             samples.push(pending);
           }
           try {
-            const reply=await client.call<BrushStreamReply>('brush_stream',{samples});
+            const reply=await client.call<BrushStreamReply>('brush_stream',{samples,begin:beginPending.current});
             if(epoch!==sculptEpochRef.current)return;
+            beginPending.current=false;
             sculptQueueRef.current.splice(0,reply.processed-1);
             if(reply.patches.length){
               streamedChanges.current=true;
+              canRefine.current=!!item.arap;
               brushStream.current?.(reply.patches);
             }
             if(reply.error)setSculptStatus(reply.error);
@@ -3037,10 +3050,6 @@ export default function App() {
           }
           continue;
         }
-        // A release-only solve is valid only after a successful preview.
-        // Never overwrite the error of a rejected motion with a no-op.
-        if (item.arap?.final && !item.arap.amount && !item.delta.some(Boolean) && !canRefine.current) continue;
-        canRefine.current = false;
         const request=liveRequestRef.current;
         const {kind: _kind, ...sample} = item;
         if (!crownMode && crownOverride) {
@@ -3118,14 +3127,14 @@ export default function App() {
 
   const handleSculptStart = () => {
     setStrokeActive(true);
-    strokeProfile.current = {mode:brushIndex, ...brushSettings[brushIndex]};
+    strokeProfile.current = {mode:brushIndex, ...brushSettings[settingsKey]};
     lastArap.current = null;
     arapStart.current = activeArap ? {
       kind: arapKind, core: coreRatio, amount: 0,
       axis: deformationAxis(basis, isUpperFdi(tooth), importMode === 'crown' ? undefined : design?.placement.occlusal),
     } : null;
     if (refineMode) return;
-    sculptQueueRef.current.push({ kind: 'begin' });
+    sculptQueueRef.current.push({kind:'begin',stream:!maskMode && !!brushStream.current && !liveRequestRef.current});
     void drainSculptQueue();
   };
 
@@ -3162,7 +3171,7 @@ export default function App() {
 
   const handleSculptEnd = () => {
     setStrokeActive(false);
-    if (brushKinds[strokeProfile.current.mode] === 'refine') return;
+    if (strokeProfile.current.mode === brushMode.refine) return;
     const last = lastArap.current;
     if (last?.arap) {
       if (sculptQueueRef.current.at(-1) === last) last.arap.final = true;
@@ -3711,12 +3720,8 @@ export default function App() {
       setTransformStatus(null);
     }
     if (next !== 'sculpt') setSculptMode(false);
-    if (next === 'sculpt' && crownBrush === 0) setCrownBrush(1);
-    if (next === 'sculpt' && brushKind === 'drag') setBrushKind('add');
     if (next === 'deform') {
       setLocalDeform(true);
-      setCrownBrush(0);
-      setBrushKind('drag');
       setSculptMode(true);
     }
     if (next && ['axis', 'model', 'margin', 'sink'].includes(next)) {
@@ -4300,12 +4305,10 @@ export default function App() {
       <button className="line-action" onClick={()=>recheck(n=>n+1)}>重新检测</button>
     </details>}
   </div>;
-  const chooseBrush = (kind: BrushKind) => {
+  const chooseBrush = (kind: typeof sculptKind) => {
     if (locked) return;
-    const index = brushKinds.indexOf(kind);
-    if (direct) setBrushKind(kind);
-    else setCrownBrush(index);
-    if (maskOperation(index)) {
+    setBrushKind(kind);
+    if (maskOperation(brushMode[kind])) {
       activateCheck(null);
       setMaskVisible(true);
     }
@@ -4326,9 +4329,9 @@ export default function App() {
       <button aria-label="撤销模型编辑" disabled={!reconCanUndo || locked} onClick={()=>void reconOp('undo')}><Icon name="undo"/></button>
       <button aria-label="重置模型" disabled={!reconCanUndo || locked} onClick={()=>void reconOp('reset')}><Icon name="reset"/></button>
     </div> : tool === 'sculpt' && maskMode ? <div className="margin-actions">
-      <button aria-label="撤销区域保护" title="撤销区域保护" disabled={locked}
+      <button data-testid="mask-undo" aria-label="撤销区域保护" title="撤销区域保护" disabled={locked}
         onClick={()=>changeMask('undo')}><Icon name="undo"/></button>
-      <button aria-label="清空区域保护" title="清空区域保护" disabled={locked || !protectedCount}
+      <button data-testid="mask-clear" aria-label="清空区域保护" title="清空区域保护" disabled={locked || !protectedCount}
         onClick={()=>changeMask('clear')}><Icon name="reset"/></button>
     </div> : group === 1 ? <div className="margin-actions">
       <button data-testid="sculpt-undo" aria-label="撤销冠编辑" title="撤销冠编辑" disabled={locked || !(direct ? editCanUndo : crownOverride?.canUndo || sculptSteps)}
@@ -4355,22 +4358,22 @@ export default function App() {
   };
   const nearSide = crownReview?.mesial?.values ? 'mesial' : 'distal';
   const brushTools = [
-    ['add','添加','沿表面法线增加材料'],['remove','去除','沿表面法线减少材料'],
-    ['smooth','光滑','双向光滑，减弱起伏并减少收缩'],['flatten','平滑','向局部拟合平面靠拢'],
-    ['feature','保形平滑','保护牙尖、牙嵴与沟底'],['rbf','柔性拉伸','联动调整周围牙面'],
-    ['paint','涂保护','涂抹保护权重'],['erase','擦保护','擦除保护权重'],
+    ['add','添加','沿牙面法线增加材料',0],
+    ['remove','去除','沿牙面法线减少材料',1],
+    ['smooth','光滑','双向滤波，减弱细小起伏并减少收缩',2],
+    ['flatten','平滑','平坦处向拟合面靠拢，牙尖、牙嵴和沟窝处保留起伏',3],
   ] as const;
-  const brushRow = (offset:0|4) => (
-    <div className="brush-grid crown-sculpt-grid" role="group" aria-label={offset?'精细笔刷':'牙冠笔刷'}>
-      {brushTools.slice(offset,offset+4).map(([kind,label,title],i)=>
+  const brushRow = (
+    <div className="brush-grid crown-sculpt-grid" role="group" aria-label="牙冠笔刷">
+      {brushTools.map(([kind,label,title,icon])=>
         <button key={kind} disabled={locked} data-testid={'brush-'+kind} title={title}
-          aria-pressed={brushKinds[brushIndex]===kind && sculptMode}
+          aria-pressed={settingsKey===kind && sculptMode}
           onClick={()=>chooseBrush(kind)}>
-          <BrushIcon index={i+offset}/>{label}
+          <BrushIcon index={icon}/>{label}
         </button>)}
     </div>
   );
-  const maskControls = <>
+  const protectionInfo = (!!protectedCount || maskMode) && <>
     <div className="mask-controls" role="group" aria-label="区域保护">
       <button data-testid="mask-toggle" disabled={locked} aria-pressed={maskVisible && !detection && !fitMap}
         title="隐藏保护色仍保留保护权重"
@@ -4378,25 +4381,17 @@ export default function App() {
           if (detection) activateCheck(null);
           setFitView(null);
           setMaskVisible(!maskVisible || !!detection || !!fitMap);
-        }}><i/>{maskVisible && !detection && !fitMap ? '隐藏' : '显示'}</button>
-      <button data-testid="mask-invert" disabled={locked} onClick={()=>changeMask('invert')}>反选</button>
-      <button data-testid="mask-soften" disabled={locked || !protectedCount}
-        title="柔化保护边界" onClick={()=>changeMask('soften')}>柔化</button>
-      <button data-testid="mask-undo" disabled={locked} title="仅撤销保护操作"
-        onClick={()=>changeMask('undo')}>撤销</button>
-      <button data-testid="mask-clear" disabled={locked || !protectedCount}
-        onClick={()=>changeMask('clear')}>清空</button>
+        }}><i/>{maskVisible && !detection && !fitMap ? '隐藏保护' : '显示保护'}</button>
+      {maskMode && <>
+        <button data-testid="mask-invert" disabled={locked} onClick={()=>changeMask('invert')}>反选</button>
+        <button data-testid="mask-soften" disabled={locked || !protectedCount}
+          title="柔化保护边界" onClick={()=>changeMask('soften')}>柔化</button>
+      </>}
     </div>
-  </>;
-  const protectionInfo = <>
-    {(!!protectedCount || maskMode) && <p className="mask-legend">
+    <p className="mask-legend">
       <span data-testid="mask-count">{protectedCount.toLocaleString()} 个顶点受保护</span>
       {maskVisible && !detection && !fitMap ? <span>弱<i/>强</span> : <span>保护仍生效</span>}
-    </p>}
-    {maskMode ? <p className="hint">在牙冠表面{maskMode==='paint'?'涂抹':'擦除'}保护权重。紫色越深，雕刻位移越小。</p>
-      : brushKinds[brushIndex]==='feature' ? <p className="hint">按牙面曲率平滑，减少牙尖、嵴线和沟底的细节损失。</p>
-      : brushKinds[brushIndex]==='rbf' ? <p className="hint">按住牙面拖动，周围区域随距离柔和过渡。可增大半径联动调整。</p>
-      : null}
+    </p>
   </>;
   const brushSize = (
     <BrushControls radius={sculptRadius} strength={sculptStrength} setRadius={setSculptRadius}
@@ -4414,9 +4409,6 @@ export default function App() {
     </div>
     </>}
   </>;
-  const sliders = <>{brushSize}{brushProfileControls}</>;
-  const advancedName = refineMode ? '优化局部网格' : brushIndex===0 ? '拖动形变'
-    : brushTools.slice(4).find(([kind])=>kind===brushKinds[brushIndex])?.[1];
   const canAdapt = !!(review?.mesial || review?.distal) && !review?.flanks?.length;
   const showMissing =
     tool !== 'export' && tool !== 'result' && (group === 0 ? needTarget : !crownBuffers);
@@ -4664,7 +4656,7 @@ export default function App() {
               opposingSource={oppositeIndex}
               crownOuterOffset={editCrown?.outerOffset ?? crownOverride?.outerOffset ?? design?.innerVertexCount ?? 0}
               brushStamp={!pullBrush}
-              reliefBrush={brushKinds[brushIndex] === 'add' || brushKinds[brushIndex] === 'remove'}
+              reliefBrush={brushKind === 'add' || brushKind === 'remove'}
               singleDab={refineMode}
               updatingCrown={!maskMode && (strokeActive || sculptBusy)}
               brushStream={brushStream}
@@ -5764,22 +5756,22 @@ export default function App() {
                   )}
                   {tool === 'sculpt' && (editCrown || design) && (
                     <div className="transform-box" data-testid="sculpt-panel">
-                      {brushRow(0)}
+                      {brushRow}
                       {brushSize}
                       <details className="brush-advanced" data-testid="brush-advanced">
-                        <summary>精细笔刷与保护{advancedName && sculptMode ? ' · '+advancedName : ''}</summary>
-                        {brushRow(4)}
-                        <div className="patch-tools">
-                          {direct && <button className="line-action" data-testid="brush-drag" disabled={locked}
-                            aria-pressed={brushKind === 'drag' && sculptMode}
-                            onClick={()=>chooseBrush('drag')}>拖动形变</button>}
-                          <button className="line-action refine-patch" data-testid="brush-refine"
-                            aria-pressed={refineMode && sculptMode} disabled={locked} onClick={()=>chooseBrush('refine')}>
-                            优化局部网格
-                          </button>
-                        </div>
+                        <summary>笔刷设置与保护{sculptMode && (refineMode || maskMode)
+                          ? ' · '+(refineMode?'优化局部网格':maskMode==='paint'?'涂保护':'擦保护') : ''}</summary>
                         {brushProfileControls}
-                        {maskControls}
+                        <div className="switch-row protection-mode" role="group" aria-label="修改保护">
+                          <button data-testid="brush-paint" disabled={locked} aria-pressed={maskMode==='paint' && sculptMode}
+                            onClick={()=>chooseBrush('paint')}><BrushIcon index={6}/>涂保护</button>
+                          <button data-testid="brush-erase" disabled={locked} aria-pressed={maskMode==='erase' && sculptMode}
+                            onClick={()=>chooseBrush('erase')}><BrushIcon index={7}/>擦保护</button>
+                        </div>
+                        <button className="line-action refine-patch" data-testid="brush-refine"
+                          aria-pressed={refineMode && sculptMode} disabled={locked} onClick={()=>chooseBrush('refine')}>
+                          优化局部网格
+                        </button>
                       </details>
                       {protectionInfo}
                       {refineMode && <p className="hint">单击外冠，优化平缓、未保护区域的细长三角面。</p>}
@@ -5832,17 +5824,12 @@ export default function App() {
                       <div className="transform-box" data-testid="crown-edit-box">
                         {tool === 'deform' && <div className="switch-row">
                           <button aria-pressed={localDeform} disabled={locked} onClick={()=>{
-                            setLocalDeform(true);setSculptMode(true);setCrownBrush(0);setBrushKind('drag')
+                            setLocalDeform(true);setSculptMode(true)
                           }}>局部变形</button>
                           <button aria-pressed={!localDeform} disabled={locked}
                             onClick={()=>{setLocalDeform(false);setSculptMode(false)}}>整体变形</button>
                         </div>}
                         {tool === 'deform' && localDeform ? <>
-                          <div className="switch-row arap-row" role="group" aria-label="局部变形算法">
-                            <button disabled={locked} aria-pressed={preserve} onClick={()=>setPreserve(true)}>保形 ARAP</button>
-                            <button disabled={locked} aria-pressed={!preserve} onClick={()=>setPreserve(false)}>普通拖动</button>
-                          </div>
-                          {activeArap ? <>
                             <div className="switch-row arap-row" role="group" aria-label="局部变形方式">
                               {operations.map((kind,i)=><button key={kind} data-testid={'arap-'+kind}
                                 aria-pressed={arapKind===kind} disabled={locked} onClick={()=>setArapKind(kind)}>
@@ -5863,13 +5850,12 @@ export default function App() {
                                 : '使用当前牙冠的咬合轴。'}</p>}
                             </>}
                             <p className="hint">{{
-                              translate:'拖动牙尖或牙嵴，沿屏幕平面移动。',
+                              translate:'拖动牙尖或牙嵴，中心保形，周围牙面柔性跟随。',
                               rotate:'左右拖动，绕选定轴旋转。',
                               scale:'上拖放大，下拖缩小。',
                               occlusal:'上下拖动，沿选定轴升降咬合面。'
                             }[arapKind]}青色为移动区，蓝色为过渡区，圈外固定。</p>
                             {direct && !editCrown?.outerOffset && <p className="hint">未识别内冠分区，请避开内壁和颈缘，编辑后复核壁厚。</p>}
-                          </> : <>{sliders}<p className="hint">拖动牙冠局部变形，按住 Alt 翻转。</p></>}
                           {sculptStatus && <p className="warn-box" data-testid="sculpt-status">{sculptStatus}</p>}
                         </> : tool === 'deform' ? (
                           <>

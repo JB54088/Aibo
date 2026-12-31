@@ -14,7 +14,7 @@ pub(super) use margin_band::MarginBand;
 use super::{Bvh, DVec3, SCULPT_LOCK_DISTANCE_MM, TriMesh};
 use dentcraft_mesh::VertexAdjacency;
 use std::cmp::Reverse;
-use std::collections::{BinaryHeap, HashMap, HashSet};
+use std::collections::{BinaryHeap, HashSet};
 
 // Keep the first position of each vertex across overlapping dabs.
 pub(super) fn merge_undo(stroke: &mut Vec<(u32, DVec3)>, dab: Vec<(u32, DVec3)>) {
@@ -290,6 +290,11 @@ impl Surface {
         (self.positions.clone(), self.normals.clone())
     }
 
+    // An already converged release has no new geometry to send.
+    pub(super) fn clear_patch(&mut self) {
+        self.updated.clear();
+    }
+
     pub(super) fn patch(&self) -> Vec<u32> {
         // Keep indices lossless even on meshes with > 2^24 vertices.
         let mut words = Vec::with_capacity(7 * self.updated.len());
@@ -302,24 +307,44 @@ impl Surface {
         words
     }
 
-    fn incident(&self, moved: impl IntoIterator<Item = u32>) -> Vec<u32> {
-        let mut faces: Vec<_> = moved
-            .into_iter()
-            .flat_map(|v| self.adjacency.faces(v).iter().copied())
-            .collect();
+    fn incident(&mut self, moved: impl IntoIterator<Item = u32>) -> Vec<u32> {
+        // Collect a face only once, before sorting. Reuse the transient
+        // broad-phase slots and release them before checking the patch.
+        let moved = moved.into_iter();
+        let mut faces = Vec::with_capacity(moved.size_hint().0 * 2);
+        for v in moved {
+            for &f in self.adjacency.faces(v) {
+                let flag = &mut self.touched[f as usize];
+                if *flag == 0 {
+                    *flag = 1;
+                    faces.push(f);
+                }
+            }
+        }
+        for &f in &faces {
+            self.touched[f as usize] = 0;
+        }
         faces.sort_unstable();
-        faces.dedup();
         faces
     }
 
     fn update_buffers(&mut self, mesh: &TriMesh, faces: &[u32]) {
-        let mut ring: Vec<_> = faces
-            .iter()
-            .flat_map(|&f| mesh.triangles[f as usize])
-            .collect();
+        // move_index is idle after proposal generation. Avoid appending
+        // and sorting six copies of each vertex in a regular interior.
+        let mut ring = std::mem::take(&mut self.updated);
+        ring.clear();
+        for &f in faces {
+            for v in mesh.triangles[f as usize] {
+                let slot = &mut self.move_index[v as usize];
+                if *slot == u32::MAX {
+                    *slot = 0;
+                    ring.push(v);
+                }
+            }
+        }
         ring.sort_unstable();
-        ring.dedup();
         for &v in &ring {
+            self.move_index[v as usize] = u32::MAX;
             let k = 3 * v as usize;
             let n = self.normal(mesh, v);
             let n = if n == DVec3::ZERO { DVec3::Z } else { n };
@@ -362,7 +387,6 @@ impl Surface {
             }
             return Err("雕刻会导致网格折叠，请减小力度或笔刷半径后重试".into());
         }
-        self.bvh.refit(mesh, faces.iter().copied());
         // A moved face can be visited from many overlapping BVH leaves.
         // Reuse its exact post-edit bounds; only load candidate XYZ after
         // overlap, and never keep stale boxes across rollback / undo.
@@ -371,26 +395,29 @@ impl Surface {
             bounds(mesh.triangle(i as usize))
         }).collect();
         let mut crossing = None;
-        for (&i, region) in faces.iter().zip(regions.iter().copied()) {
-            let a = mesh.triangle(i as usize);
-            let mut other = None;
-            self.bvh.visit_aabb(&region, |j| {
-                let slot = self.touched[j as usize];
-                if slot != 0 && (j <= i || !overlaps(region, regions[slot as usize - 1])) {
-                    return false;
-                }
-                let b = mesh.triangle(j as usize);
-                if (slot != 0 || overlaps(region, bounds(b))) && collision(a, b) {
-                    other = Some(j);
-                    return true;
-                }
-                false
-            });
-            if let Some(j) = other {
-                crossing = Some((i, j));
-                break;
+        self.bvh.refit_and_visit_leaf_pairs(mesh, faces.iter().copied(), |f, g| {
+            let (sf, sg) = (self.touched[f as usize], self.touched[g as usize]);
+            if sf == 0 && sg == 0 {
+                return false;
             }
-        }
+            // Preserve the previous operand order, including its local
+            // origin for numerical tolerances: moved first, then lower ID.
+            let (i, j, si, sj) = if sf == 0 || (sg != 0 && f > g) {
+                (g, f, sg, sf)
+            } else {
+                (f, g, sf, sg)
+            };
+            let region = regions[si as usize - 1];
+            if sj != 0 && !overlaps(region, regions[sj as usize - 1]) {
+                return false;
+            }
+            let b = mesh.triangle(j as usize);
+            if (sj != 0 || overlaps(region, bounds(b))) && collision(mesh.triangle(i as usize), b) {
+                crossing = Some((i, j));
+                return true;
+            }
+            false
+        });
         for &i in &faces {
             self.touched[i as usize] = 0;
         }
@@ -496,14 +523,11 @@ impl Surface {
             return Vec::new();
         };
         let active = self.active_vertices(&stamp, axis);
-        let plane = if stamp.mode == 4 {
-            fitted_plane(mesh, &active, center, axis)
-        } else {
-            (center, axis)
-        };
         let smoothed = match stamp.mode {
             3 => Some(self.taubin(mesh, &active)),
-            5 => Some(self.feature_smooth(mesh, &active)),
+            // Both historic flatten and feature-smoothing commands use the
+            // same adaptive brush. Mode 3 remains the raw Taubin API.
+            4 | 5 => Some(self.adaptive_smooth(mesh, &active, center, axis)),
             _ => None,
         };
         let mut moves: Vec<_> = active
@@ -514,8 +538,7 @@ impl Surface {
                 let motion = match stamp.mode {
                     1 => self.normal(mesh, v) * 0.055,
                     2 => self.normal(mesh, v) * -0.055,
-                    3 | 5 => smoothed.as_ref().unwrap()[j] - p,
-                    4 => plane.1 * (plane.0 - p).dot(plane.1).clamp(-0.08, 0.08),
+                    3..=5 => smoothed.as_ref().unwrap()[j] - p,
                     _ => stamp.delta,
                 };
                 let target = p + motion * weight;
@@ -566,37 +589,39 @@ impl Surface {
         }
     }
 
-    // Extract the touched one-rings. The locked halo gives every active vertex
-    // exactly its original neighbours in both Jacobi passes, including at the
-    // brush edge. Blend the *pair's* output to keep lambda and mu balanced.
-    fn taubin(&self, mesh: &TriMesh, active: &[(u32, f64)]) -> Vec<DVec3> {
-        let mut faces: Vec<_> = active
-            .iter()
-            .flat_map(|&(i, _)| self.adjacency.faces(i).iter().copied())
-            .collect();
-        faces.sort_unstable();
-        faces.dedup();
-        let mut map = HashMap::new();
-        let mut patch = TriMesh::default();
+    // Same two Jacobi passes as DentCraft taubin_smooth(1, .5, -.53).
+    // Reuse the full mesh adjacency. Only free vertices need scratch space;
+    // all halo vertices are read at their original positions on both passes.
+    fn taubin(&mut self, mesh: &TriMesh, active: &[(u32, f64)]) -> Vec<DVec3> {
+        let mut first = Vec::with_capacity(active.len());
         for &(i, _) in active {
-            map.insert(i, patch.vertex_count() as u32);
-            patch.positions.push(mesh.positions[i as usize]);
-        }
-        for f in faces {
-            let t = mesh.triangles[f as usize].map(|i| {
-                *map.entry(i).or_insert_with(|| {
-                    let j = patch.vertex_count() as u32;
-                    patch.positions.push(mesh.positions[i as usize]);
-                    j
-                })
+            let p = mesh.positions[i as usize];
+            let ring = self.adjacency.neighbors(i);
+            self.move_index[i as usize] = first.len() as u32;
+            first.push(if self.adjacency.is_boundary(i) || ring.is_empty() {
+                p
+            } else {
+                let sum: DVec3 = ring.iter().map(|&j| mesh.positions[j as usize]).sum();
+                p + (sum / ring.len() as f64 - p) * 0.5
             });
-            patch.triangles.push(t);
         }
-        let mut locked = vec![true; patch.vertex_count()];
-        locked[..active.len()].fill(false);
-        patch.taubin_smooth(1, 0.5, -0.53, Some(&locked), false);
-        patch.positions.truncate(active.len());
-        patch.positions
+        let mut output = Vec::with_capacity(active.len());
+        for (&(i, _), &p) in active.iter().zip(&first) {
+            let ring = self.adjacency.neighbors(i);
+            output.push(if self.adjacency.is_boundary(i) || ring.is_empty() {
+                p
+            } else {
+                let sum: DVec3 = ring.iter().map(|&j| {
+                    first.get(self.move_index[j as usize] as usize)
+                        .copied().unwrap_or_else(|| mesh.positions[j as usize])
+                }).sum();
+                p - (sum / ring.len() as f64 - p) * 0.53
+            });
+        }
+        for &(i, _) in active {
+            self.move_index[i as usize] = u32::MAX;
+        }
+        output
     }
 }
 
@@ -670,6 +695,26 @@ mod tests {
         assert!(Profile::parse(&[f64::NAN, 0.]).is_err());
         assert!(Profile::parse(&[0.5, 0., 0.2, 0., 0., 1.]).is_err());
         assert!(Profile::parse(&[0.5, 0., 1., 0.5, 0.5, 0.5]).is_err());
+    }
+
+    #[test]
+    fn sparse_marks_preserve_sorted_patch_and_release_scratch_slots() {
+        let mesh = TriMesh::uv_sphere(2., 16, 8);
+        let mut surface = Surface::new(&mesh, 0, &[], &[]);
+        for ids in [[4, 5, 6, 4], [0, 1, 4, 0], [6, 5, 4, 6]] {
+            let faces = surface.incident(ids);
+            let expected: Vec<_> = mesh.triangles.iter().enumerate()
+                .filter(|(_, t)| t.iter().any(|v| ids.contains(v)))
+                .map(|(i, _)| i as u32).collect();
+            assert_eq!(faces, expected);
+            surface.update_buffers(&mesh, &faces);
+            let mut ring: Vec<_> = expected.iter().flat_map(|&f| mesh.triangles[f as usize]).collect();
+            ring.sort_unstable();
+            ring.dedup();
+            assert_eq!(surface.updated, ring);
+            assert!(surface.touched.iter().all(|&v| v == 0));
+            assert!(surface.move_index.iter().all(|&v| v == u32::MAX));
+        }
     }
 
     #[test]
@@ -822,7 +867,7 @@ mod tests {
     #[test]
     fn local_taubin_matches_locked_whole_mesh_and_reduces_laplacian_shrinkage() {
         let mesh = TriMesh::uv_sphere(2., 32, 16);
-        let surface = Surface::new(&mesh, 0, &[], &[]);
+        let mut surface = Surface::new(&mesh, 0, &[], &[]);
         let mut locked = vec![true; mesh.vertex_count()];
         let mut active = Vec::new();
         for (i, p) in mesh.positions.iter().enumerate() {

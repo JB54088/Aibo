@@ -1,6 +1,12 @@
 //! An ARAP region is selected once, in the coordinates at pointer down.
 //! Each trial is solved from that rest shape, never from a previous preview.
-use super::{Stamp, Surface, arap::Arap, facing, smooth};
+use super::{
+    Stamp, Surface,
+    arap::{Arap, Workspace},
+    facing,
+    rbf::Field,
+    smooth,
+};
 use dentcraft_mesh::TriMesh;
 use glam::{DQuat, DVec3};
 use std::collections::HashMap;
@@ -68,6 +74,8 @@ struct Motion {
 
 pub(super) struct Stroke {
     solver: Arap,
+    workspace: Workspace,
+    targets: Vec<DVec3>,
     ids: Vec<u32>,
     rest: Vec<DVec3>,
     influence: Vec<f64>,
@@ -166,6 +174,23 @@ impl Stroke {
         let mut handles = vec![false; ids.len()];
         let mut influence = vec![0.; ids.len()];
         let inner = stamp.radius * command.core;
+        let translating = matches!(command.kind, Kind::Translate | Kind::Occlusal);
+        let mut radial = Vec::new();
+        if translating {
+            // Exactly one fit per drag. Fit control points on this connected
+            // geodesic patch before the clearance walk overwrites distances.
+            radial.extend(ids[..movable].iter().map(|&i| (i, 1.)));
+            let field = Field::fit_core(
+                mesh,
+                &radial,
+                &surface.walk,
+                center,
+                normal,
+                stamp.radius,
+                command.core,
+            );
+            field.lift(mesh, &mut radial, center, stamp.radius);
+        }
         let mut guards = Vec::new();
         let mut closest = None;
         let mut nearest = f64::INFINITY;
@@ -193,7 +218,17 @@ impl Stroke {
             let t = ((d - inner) / (stamp.radius - inner)).clamp(0., 1.);
             mobility[i] = weight * smooth((1. - t) / 0.24);
             handles[i] = d <= inner && anatomical >= 0.99;
-            influence[i] = weight * (1. - smooth(t));
+            let envelope = 1. - smooth(t);
+            // Match the rigid core and the geodesic rim with zero end slope,
+            // even where Euclidean proximity across a fold is misleading.
+            // Let the sampled RBF field shape the middle of the transition.
+            let gain = if translating {
+                let blend = (4. * t * (1. - t)).powi(2);
+                envelope + blend * (radial[i].1 - envelope)
+            } else {
+                envelope
+            };
+            influence[i] = weight * gain;
             if anatomical >= 0.99 && d < nearest {
                 nearest = d;
                 closest = Some(i);
@@ -246,9 +281,18 @@ impl Stroke {
                 influence[i] = surface.mask[k] / surface.base_mask[k];
             }
         }
-        let solver = Arap::new(rest.clone(), &faces, &mobility, &handles)?;
+        // Normalize in mm by transition width, not vertex count. A small
+        // patch gets a bounded guide so the cotangent term can still relax it.
+        let stiffness = if translating {
+            2. / (stamp.radius - inner).max(0.35).powi(2)
+        } else {
+            0.
+        };
+        let solver = Arap::guided(rest.clone(), &faces, &mobility, &handles, stiffness)?;
         Ok(Self {
             solver,
+            workspace: Workspace::default(),
+            targets: rest.clone(),
             ids,
             rest,
             influence,
@@ -291,23 +335,27 @@ impl Stroke {
         } else {
             1.
         };
-        let targets: Vec<_> = self
-            .rest
-            .iter()
-            .zip(&self.influence)
-            .map(|(&p, &a)| {
-                let goal =
-                    self.center + rotation * ((p - self.center) * scale) + motion.translation;
-                p.lerp(goal, a)
-            })
-            .collect();
-        let goals = self
-            .solver
-            .solve(&targets, if cmd.refine { 10 } else { 3 })?;
-        let mut moves = Vec::new();
-        for (i, (&v, q)) in self.ids.iter().zip(goals).enumerate() {
+        let translating = matches!(cmd.kind, Kind::Translate | Kind::Occlusal);
+        for ((q, &p), &a) in self.targets.iter_mut().zip(&self.rest).zip(&self.influence) {
+            *q = if translating {
+                p + motion.translation * a
+            } else {
+                p.lerp(self.center + rotation * ((p - self.center) * scale), a)
+            };
+        }
+        let iterations = if cmd.refine {
+            10
+        } else if translating {
+            2
+        } else {
+            3
+        };
+        self.solver
+            .solve_in(&self.targets, iterations, &mut self.workspace)?;
+        let mut moves = Vec::with_capacity(self.ids.len());
+        for (i, (&v, &q)) in self.ids.iter().zip(&self.workspace.x).enumerate() {
             let p = mesh.positions[v as usize];
-            if !q.is_finite() || (self.handles[i] && q.distance(targets[i]) > 1e-6) {
+            if !q.is_finite() || (self.handles[i] && q.distance(self.targets[i]) > 1e-6) {
                 return Err("局部变形求解失败，请调整范围".into());
             }
             if p.distance(q) > 1e-7 {
@@ -329,6 +377,52 @@ impl Stroke {
 mod tests {
     use super::super::Profile;
     use super::*;
+
+    #[test]
+    #[ignore = "release microbenchmark; excludes wall and intersection checks"]
+    fn local_pull_timings() {
+        use std::{hint::black_box, time::Instant};
+        for (cols, bands) in [(250, 200), (400, 250), (500, 500)] {
+            let mut mesh = TriMesh::uv_sphere(5., cols, bands + 1);
+            for p in &mut mesh.positions {
+                p.y *= 0.9;
+                p.z = 0.8 * p.z + 0.23 * (p.x * 1.6).cos() * (p.y * 1.3).sin();
+            }
+            let mut surface = Surface::new(&mesh, 0, &[], &[]);
+            let stamp = |refine| Stamp {
+                profile: Profile::parse(&[0.5, 0., 0., 0., 0., 1., 0., 0.32, refine]).unwrap(),
+                mode: 0,
+                hit: DVec3::X * 5.,
+                delta: DVec3::new(0.06, 0.01, 0.),
+                radius: 1.6,
+                strength: 0.6,
+            };
+            for (name, fresh, refine) in [
+                ("build+preview", true, 0.),
+                ("reuse", false, 0.),
+                ("final", false, 1.),
+            ] {
+                let mut samples = [0.; 20];
+                for i in 0..22 {
+                    if fresh {
+                        surface.end_deformation();
+                    }
+                    let start = Instant::now();
+                    black_box(surface.propose_edit(&mesh, stamp(refine), true).unwrap());
+                    if i >= 2 {
+                        samples[i - 2] = start.elapsed().as_secs_f64() * 1000.;
+                    }
+                }
+                samples.sort_by(f64::total_cmp);
+                println!(
+                    "{} faces {name}: {:.3} / {:.3} ms",
+                    mesh.triangle_count(),
+                    samples.iter().sum::<f64>() / 20.,
+                    samples[18]
+                );
+            }
+        }
+    }
 
     #[test]
     fn imported_tip_drag_keeps_sliver_triangles_oriented_during_preview() {

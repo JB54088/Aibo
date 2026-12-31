@@ -144,9 +144,95 @@ impl Bvh {
     /// Update touched leaves and ancestors after a local deformation. Supply
     /// *all* faces incident to moved vertices. Connectivity must be unchanged.
     pub fn refit(&mut self, mesh: &TriMesh, faces: impl IntoIterator<Item = u32>) {
+        let dirty = self.refit_marked(mesh, faces);
+        self.unmark(dirty);
+    }
+
+    // Aibo extension. Reuse the exact same refit indices for a paired
+    // traversal instead of descending from the root once per edited face.
+    /// Refit as in [Self::refit], then visit unordered pairs in overlapping
+    /// leaves where at least one leaf was updated. A leaf can also contain
+    /// stationary faces; the caller filters these and tests exact bounds.
+    /// Each pair is emitted at most once. Returning true stops the visit.
+    pub fn refit_and_visit_leaf_pairs(
+        &mut self,
+        mesh: &TriMesh,
+        faces: impl IntoIterator<Item = u32>,
+        mut visit: impl FnMut(u32, u32) -> bool,
+    ) {
+        let dirty = self.refit_marked(mesh, faces);
+        if dirty.is_empty() {
+            return;
+        }
+        let marked = &self.refit.as_ref().unwrap().dirty;
+        // A median split has depth <= 32 for u32 face indices. Each pair
+        // descends both branches together, leaving at most three siblings.
+        let mut stack = [(0u32, 0u32); 1 + 3 * u32::BITS as usize];
+        let mut len = 1;
+        'pairs: while len != 0 {
+            len -= 1;
+            let (i, j) = stack[len];
+            if !marked[i as usize] && !marked[j as usize] {
+                continue;
+            }
+            let a = &self.nodes[i as usize];
+            let b = &self.nodes[j as usize];
+            if i != j && (a.bounds.max.cmplt(b.bounds.min).any()
+                || a.bounds.min.cmpgt(b.bounds.max).any())
+            {
+                continue;
+            }
+            let (l, r) = (a.first, b.first);
+            match (a.count == 0, b.count == 0) {
+                (true, true) => {
+                    // On the diagonal, omit the transposed sibling pair.
+                    stack[len] = (l, r);
+                    stack[len + 1] = (l + 1, r + 1);
+                    stack[len + 2] = (l, r + 1);
+                    len += 3;
+                    if i != j {
+                        stack[len] = (l + 1, r);
+                        len += 1;
+                    }
+                }
+                (true, false) => {
+                    stack[len] = (l, j);
+                    stack[len + 1] = (l + 1, j);
+                    len += 2;
+                }
+                (false, true) => {
+                    stack[len] = (i, r);
+                    stack[len + 1] = (i, r + 1);
+                    len += 2;
+                }
+                (false, false) => {
+                    let right = self.leaf(b);
+                    for (k, &f) in self.leaf(a).iter().enumerate() {
+                        let start = if i == j { k + 1 } else { 0 };
+                        for &g in &right[start..] {
+                            if visit(f, g) {
+                                break 'pairs;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        self.unmark(dirty);
+    }
+
+    fn unmark(&mut self, dirty: Vec<usize>) {
+        if let Some(index) = self.refit.as_mut() {
+            for i in dirty {
+                index.dirty[i] = false;
+            }
+        }
+    }
+
+    fn refit_marked(&mut self, mesh: &TriMesh, faces: impl IntoIterator<Item = u32>) -> Vec<usize> {
         assert_eq!(mesh.triangle_count(), self.order.len());
         if self.nodes.is_empty() {
-            return;
+            return Vec::new();
         }
         let index = self.refit.get_or_insert_with(|| {
             let mut parent = vec![0; self.nodes.len()];
@@ -178,7 +264,7 @@ impl Bvh {
         // Children were allocated after their parent. Resolve bottom-up.
         dirty.sort_unstable();
         let pad = DVec3::splat(self.nodes[0].bounds.diagonal() * 1e-9 + f64::MIN_POSITIVE);
-        for i in dirty.into_iter().rev() {
+        for &i in dirty.iter().rev() {
             let n = self.nodes[i];
             self.nodes[i].bounds = if n.count == 0 {
                 union(
@@ -195,8 +281,8 @@ impl Bvh {
                 bounds.max += pad;
                 bounds
             };
-            index.dirty[i] = false;
         }
+        dirty
     }
 
     /// Nearest hit of the ray `origin + t·dir`, `t ≥ 0`, on either side of a triangle.
@@ -490,6 +576,60 @@ mod tests {
         (0..mesh.triangle_count())
             .map(|t| closest_on_triangle(mesh.triangle(t), p).distance(p))
             .fold(f64::INFINITY, f64::min)
+    }
+
+    #[test]
+    fn paired_leaf_traversal_matches_per_face_queries_after_refit() {
+        use std::collections::BTreeSet;
+        let mut mesh = sphere();
+        let rest = mesh.positions.clone();
+        let adj = mesh.vertex_adjacency();
+        let mut tree = Bvh::build(&mesh);
+        let mut old = tree.clone();
+        let pair = |i: u32, j: u32| (i.min(j), i.max(j));
+        for (vertex, scale) in [(0, 0.95), (51, 1.4), (400, -1.1), (951, 1.01)] {
+            mesh.positions[vertex] = rest[vertex] * scale;
+            let changed = adj.faces(vertex as u32);
+            let boxes: Vec<_> = (0..mesh.triangle_count())
+                .map(|i| triangle_bounds(mesh.triangle(i)))
+                .collect();
+            let overlap = |i: u32, j: u32| {
+                let (a, b) = (boxes[i as usize], boxes[j as usize]);
+                a.min.cmple(b.max).all() && b.min.cmple(a.max).all()
+            };
+            old.refit(&mesh, changed.iter().copied());
+            let mut expected = BTreeSet::new();
+            for &i in changed {
+                old.visit_aabb(&boxes[i as usize], |j| {
+                    if i != j && overlap(i, j) {
+                        expected.insert(pair(i, j));
+                    }
+                    false
+                });
+            }
+            assert!(expected.iter().any(|&(i,j)| changed.contains(&i) && changed.contains(&j)));
+            assert!(expected.iter().any(|&(i,j)| !changed.contains(&i) || !changed.contains(&j)));
+            let mut actual = BTreeSet::new();
+            let mut raw = BTreeSet::new();
+            // Duplicate input IDs must not duplicate pairs.
+            tree.refit_and_visit_leaf_pairs(&mesh, changed.iter().chain(changed).copied(), |i, j| {
+                assert_ne!(i, j);
+                assert!(raw.insert(pair(i,j)));
+                if (changed.contains(&i) || changed.contains(&j)) && overlap(i,j) {
+                    actual.insert(pair(i,j));
+                }
+                false
+            });
+            assert_eq!(actual, expected);
+            let mut count = 0;
+            tree.refit_and_visit_leaf_pairs(&mesh, changed.iter().copied(), |_,_| {
+                count += 1;
+                true
+            });
+            assert_eq!(count, 1);
+            assert!(tree.refit.as_ref().unwrap().dirty.iter().all(|x| !x));
+            tree.refit_and_visit_leaf_pairs(&mesh, [], |_,_| panic!("empty patch"));
+        }
     }
 
     #[test]

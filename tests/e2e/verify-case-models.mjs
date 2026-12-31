@@ -29,6 +29,9 @@ try {
       if (data?.action === 'open') arch.set(this,data.sample)
       if (data?.action === 'build' && arch.get(this)) stats[arch.get(this)]++
       if (data?.method === 'design_crown') stats.design++
+      if (data?.method === 'brush_stream') for(const {arap} of data.args.samples) {
+        if (arap) window.sculptCommands.push([arap.kind,!!arap.final,'stream'])
+      }
       if (data?.method === 'crown_sculpt') window.sculptCommands.push([
         data.args.arap?.kind ?? 'legacy', !!data.args.arap?.final,
       ])
@@ -89,11 +92,12 @@ try {
   if (!await page.getByTestId('brush-add').isVisible()) await button('雕刻').click()
   await page.getByTestId('brush-add').waitFor()
   assert.deepEqual(await page.getByRole('group',{name:'牙冠笔刷'}).getByRole('button').allTextContents(),['添加','去除','光滑','平滑'])
-  assert.equal(await page.getByTestId('brush-feature').isVisible(),false)
+  for(const removed of ['feature','rbf','drag'])assert.equal(await page.getByTestId('brush-'+removed).count(),0)
+  assert.equal(await page.getByTestId('brush-paint').isVisible(),false)
   await page.getByTestId('brush-advanced').locator('summary').click()
   const before = await page.evaluate(()=>window.__aierState().editCrown.checksum)
   const [rimX,rimY] = await page.evaluate(()=>window.__aierViewport.crownExtremeScreenPoint([0,0,-1]))
-  for (const kind of ['add','remove','smooth','flatten','drag','feature','rbf']) {
+  for (const kind of ['add','remove','smooth','flatten']) {
     await page.getByTestId('brush-'+kind).click()
     await page.getByTestId('sculpt-hardness').focus()
     await page.keyboard.press('ArrowRight')
@@ -113,7 +117,7 @@ try {
     await page.getByTestId('sculpt-undo').click()
     await page.waitForFunction(sum=>window.__aierState().editCrown.checksum===sum,before)
   }
-  console.log('PASS imported crown, six original/new shaping brushes, drag, hardness, smoothstep and undo')
+  console.log('PASS four primary brushes, independent Taubin and adaptive smoothing, hardness, smoothstep and undo')
 
   // A mask must stay on the same material vertices when a tool changes.
   // Its own undo must never move teeth or consume a crown undo step.
@@ -137,7 +141,7 @@ try {
   await waitMask(true)
   const painted = await maskCount()
   assert(painted>0)
-  await page.getByTestId('brush-feature').click()
+  await page.getByTestId('brush-flatten').click()
   await waitMask(true)
   assert.equal(await maskCount(),painted)
   await page.getByTestId('mask-toggle').click()
@@ -145,6 +149,7 @@ try {
   assert.equal(await maskCount(),painted)
   await page.getByTestId('mask-toggle').click()
   await waitMask(true)
+  await page.getByTestId('brush-paint').click()
   await page.getByTestId('mask-undo').click()
   await waitMask(false)
   await page.getByTestId('brush-erase').click()
@@ -158,29 +163,24 @@ try {
 
   await button('变形').click()
   await page.getByTestId('arap-translate').waitFor()
-  assert.equal(await button('保形 ARAP').getAttribute('aria-pressed'),'true')
-  for (const kind of ['translate','rotate','scale','occlusal','legacy']) {
+  assert.equal(await button('普通拖动').count(),0)
+  for (const kind of ['translate','rotate','scale','occlusal']) {
     await page.evaluate(()=>{window.sculptCommands.length=0})
-    if (kind==='legacy') await button('普通拖动').click()
-    else await page.getByTestId('arap-'+kind).click()
+    await page.getByTestId('arap-'+kind).click()
+    const version=await page.evaluate(()=>window.__aierViewport.sculptInfo().positionVersion)
     await page.mouse.move(rimX,rimY)
     await page.mouse.down()
     await page.mouse.move(rimX+4,rimY-3,{steps:5})
-    // ARAP previews before release. This motion is shorter than one legacy
-    // step on the fixture, so the legacy path flushes its tail on pointerup.
-    if (kind!=='legacy') {
-      await page.waitForFunction(sum=>window.__aierState().editCrown.checksum!==sum ||
-        document.querySelector('[data-testid=sculpt-status]'),before,{timeout:20000})
-      assert.notEqual(await page.evaluate(()=>window.__aierState().editCrown.checksum),before,kind)
-    }
+    await page.waitForFunction(v=>window.__aierViewport.sculptInfo().positionVersion>v,version,{timeout:20000})
+    assert.equal(await page.evaluate(()=>window.__aierState().editCrown.checksum),before,kind)
     await page.mouse.up()
-    await page.waitForFunction(legacy=>{
+    await page.waitForFunction(()=>{
       const state=window.__aierState()
-      return !state.sculptBusy && state.sculptSteps===1 && (legacy || window.sculptCommands.at(-1)?.[1])
-    },kind==='legacy',{timeout:20000})
+      return !state.sculptBusy && state.sculptSteps===1 && window.sculptCommands.at(-1)?.[1]
+    },null,{timeout:20000})
     const commands=await page.evaluate(()=>window.sculptCommands)
-    assert.deepEqual(commands[0],[kind,false])
-    assert.equal(commands.filter(([,final])=>final).length,kind==='legacy'?0:1)
+    assert.deepEqual(commands[0],[kind,false,'stream'])
+    assert.equal(commands.filter(([,final])=>final).length,1)
     const result=await page.evaluate(()=>window.__aierState())
     assert.equal(result.sculptSteps,1,kind)
     assert.notEqual(result.editCrown.checksum,before,kind)
@@ -188,7 +188,7 @@ try {
     await button('撤销冠编辑').click()
     await page.waitForFunction(sum=>window.__aierState().editCrown.checksum===sum,before)
   }
-  console.log('PASS ARAP move, rotate, scale, occlusal, legacy drag and one-step undo')
+  console.log('PASS streamed local move, rotate, scale, occlusal and one-step undo')
 
   // An unrelated partial OBJ under 22 mm, with no tooth or registration.
   // Include a broken second jaw and a scanner screenshot to verify that an

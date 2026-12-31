@@ -1550,7 +1550,11 @@ export default function Viewport({
   }, [crown, crownPivot]);
 
   useEffect(() => {
-    if (!updatingCrown) crownRef.current?.geometry.computeBoundingSphere();
+    const geometry=crownRef.current?.geometry;
+    if (!updatingCrown && geometry) {
+      cachedSurface(geometry)?.finishStroke();
+      geometry.computeBoundingSphere();
+    }
   }, [updatingCrown]);
 
   // 任务 5：把未确认的增量变换应用到预览外层组（与算法端 CrownPlacement 变换完全一致的语义：

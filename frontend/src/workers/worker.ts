@@ -862,8 +862,8 @@ export type CoreRequest =
       };
     }
   | { id: number; method: 'warm_sculpt_index' }
-  | { id: number; method: 'brush_stream'; args:{samples:Stamp[]} }
-  | { id: number; method: 'brush_snapshot' }
+  | { id: number; method: 'brush_stream'; args:{samples:Stamp[];begin?:boolean} }
+  | { id: number; method: 'brush_snapshot'; args?:{end?:boolean} }
   | { id: number; method: 'save_crown_draft' }
   | { id: number; method: 'build_minimum_shell'; args: {data:Uint8Array} }
   | { id: number; method: 'restore_crown_draft'; args: {data: Uint8Array} }
@@ -1571,17 +1571,25 @@ self.onmessage = async (event: MessageEvent<CoreRequest>) => {
         if(!crownEditor)ensureToothFresh();
         const {samples}=req.args;
         if(!samples.length||samples.length>8)throw Error('笔画采样数无效');
+        if(req.args.begin){
+          const edit=crownEditor??crownEdit9;
+          if(edit)edit.begin_stroke();
+          else marginTracer!.begin_sculpt_stroke();
+        }
         const start=performance.now();
         const reply:BrushStreamReply={processed:0,patches:[]};
         // Check each hit against the last accepted mesh. Yield to the viewport
         // between short bursts even when more pointer samples are pending.
         for(const a of samples){
           try{
-            if(a.hit.length!==3||a.delta.length!==3||a.arap)throw Error('笔画采样无效');
+            if(a.hit.length!==3||a.delta.length!==3 || (a.mode===0)!==!!a.arap)
+              throw Error('笔画采样无效');
             const patch=editor.brush_delta(a.mode,new Float64Array([
               ...a.hit,...a.delta,a.radius,a.strength,...brushProfile(a)]));
-            reply.patches.push(patch);
-            transfer.push(patch.buffer);
+            if(patch.length){
+              reply.patches.push(patch);
+              transfer.push(patch.buffer);
+            }
           }catch(e){reply.error=e instanceof Error?e.message:String(e)}
           reply.processed++;
           if(performance.now()-start>=7)break;
@@ -1595,6 +1603,10 @@ self.onmessage = async (event: MessageEvent<CoreRequest>) => {
       }
       case 'brush_snapshot': {
         const edit=crownEditor??crownEdit9;
+        if(req.args?.end){
+          if(edit)edit.end_stroke();
+          else marginTracer?.end_sculpt_stroke();
+        }
         if(edit){
           const packed=packEditResult(edit.brush_snapshot(),0,false);
           packed.out.outerOffset=edit.outer_offset;

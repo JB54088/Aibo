@@ -12,6 +12,7 @@ export class BrushPreview extends Object3D {
   private lastHit?: {
     geometry: BufferGeometry; face: Face; offset: number; radius: number;
     index: BufferGeometry['index']; version: number;
+    posVersion: number; normalVersion: number; relief: boolean;
   };
   private point = new Vector3();
   private hasSurface = false;
@@ -68,18 +69,28 @@ export class BrushPreview extends Object3D {
   }
 
   project(geometry: BufferGeometry, p: Vector3, face: Face, offset: number) {
-    this.hasSurface = false;
     const {index} = geometry;
     if (!index) {
+      this.hasSurface = false;
       this.lastHit = undefined;
       return;
     }
+    const posVersion=(geometry.attributes.position as BufferAttribute).version;
+    const normalVersion=(geometry.attributes.normal as BufferAttribute | undefined)?.version ?? -1;
+    const relief=this.uniforms.reliefBrush.value, last=this.lastHit;
+    // A click normally starts at exactly the last hover. Reuse its measured
+    // footprint only while the surface, vertex normals and tool still match.
+    if (last && last.geometry===geometry && last.index===index && last.version===index.version &&
+        last.posVersion===posVersion && last.normalVersion===normalVersion && last.relief===relief &&
+        last.offset===offset && last.radius===this.scale.x && this.point.equals(p) &&
+        last.face.a===face.a && last.face.b===face.b && last.face.c===face.c &&
+        this.footprint?.attribute===geometry.attributes.brushDistance) return;
     if (!this.footprint || this.footprint.attribute !== geometry.attributes.brushDistance ||
         !this.lastHit || this.lastHit.index !== index || this.lastHit.version !== index.version) {
       this.footprint = new BrushFootprint(geometry);
     }
     this.point.copy(p);
-    this.lastHit = {geometry, face, offset, radius:this.scale.x, index, version:index.version};
+    this.lastHit = {geometry, face, offset, radius:this.scale.x, index, version:index.version, posVersion, normalVersion, relief};
     this.hasSurface = this.footprint.update(geometry, p, face, this.scale.x, offset, this.uniforms.reliefBrush.value);
     this.uniforms.brushAxis.value.copy(this.footprint.axis);
   }
