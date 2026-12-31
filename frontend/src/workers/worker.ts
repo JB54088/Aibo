@@ -3,6 +3,7 @@
 
 import {reviewCrown, type ReviewRequest, type Feature} from '../lib/crownReview';
 import {adaptDynamic, type DynamicRequest} from '../lib/dynamicAdapt';
+import {referenceGroups, sliceLayers, sliceSurface, type SectionPlane} from '../lib/sectionMeasure';
 import type {LiveRequest, LiveSamples} from '../lib/liveContacts';
 import { crownGeometryKey, crownInputs, grooveInputs, validate, type Plan } from '../lib/prescription';
 import type { RimSuggestion } from '../lib/crownReview';
@@ -160,6 +161,26 @@ export interface MeshBuffers {
   normals: Float32Array;
 }
 
+export interface MinimumReference extends MeshBuffers {
+  margin:Float32Array;
+  faceErrors:Float32Array;
+  uncertainFaces:number;
+  usableRms:number;
+  maxError:number;
+  rmsError:number;
+  minWall:number;
+  minOcclusal:number;
+  marginThickness:number;
+  warning:string;
+}
+export interface CrownSection {
+  crown:Float32Array;
+  inner:Float32Array;
+  outer:Float32Array;
+  prep:Float32Array|null;
+  opposing:Float32Array|null;
+}
+
 export interface DesignGenResult {
   /** Triangle IDs in the selected scan patch, never indices into the crown. */
   flankFaces?: [Uint32Array,Uint32Array];
@@ -211,6 +232,7 @@ export interface SculptResult {
 
 /// 导入牙冠模型（直接编辑）的结果：打开 / 雕刻 / 变换 / 撤销 / 重置共用。
 export interface EditResult {
+  referenceChanged?:boolean;
   dynamicStatus?: string;
   live?: LiveSamples;
   outerOffset?: number;
@@ -261,6 +283,29 @@ let reconEditor: CrownEditor | null = null;
 /// 任务 9：已生成牙冠的自由网格编辑器（冠编辑：变形 / 螺丝通道）。为空时检测与导出走 marginTracer。
 let crownEdit9: CrownEditor | null = null;
 let crownRevision=0;
+type Surface=Pick<MeshBuffers,'positions'|'indices'>;
+let sectionMesh:(Surface & {offset:number;bounds:number[]})|undefined;
+const sectionJaws=new WeakMap<ImportedMesh,Surface>();
+
+// Exclude distant parts of the same jaw from the profile's auto-fit.
+function opposingLines(jaw:ImportedMesh,plane:SectionPlane,bounds:number[]){
+  let mesh=sectionJaws.get(jaw);
+  if(!mesh){
+    mesh={positions:jaw.positions(),indices:jaw.indices()};
+    sectionJaws.set(jaw,mesh);
+  }
+  const lines=sliceSurface(mesh,plane);
+  let end=0;
+  for(let i=0;i<lines.length;i+=6){
+    let near=true;
+    for(let j=0;j<3;j++){
+      const a=lines[i+j],b=lines[i+j+3];
+      if(Math.min(a,b)>bounds[j+3]+4||Math.max(a,b)<bounds[j]-4){near=false;break}
+    }
+    if(near){lines.copyWithin(end,i,i+6);end+=6}
+  }
+  return lines.slice(0,end);
+}
 // Keep only the selected measurement's immutable scan/BVH in WASM. Any
 // change of case, tooth or prescription replaces it, even at equal mesh size.
 let liveProbe: {key:string; map:LiveContactMap} | undefined;
@@ -725,6 +770,7 @@ export type CoreRequest =
       args: { threshold: number; tooth: number; opposing?: number; prep?: boolean };
     }
   | { id: number; method: 'crown_slice'; args: { origin: number[]; normal: number[] } }
+  | { id: number; method: 'crown_section'; args: SectionPlane & {prep:boolean;opposing?:number} }
   | { id: number; method: 'select_tooth'; args: { point: number[] } }
   | { id: number; method: 'select_shell'; args: { point: number[] } }
   | { id: number; method: 'estimate_axis' }
@@ -811,6 +857,7 @@ export type CoreRequest =
     }
   | { id: number; method: 'warm_sculpt_index' }
   | { id: number; method: 'save_crown_draft' }
+  | { id: number; method: 'build_minimum_shell'; args: {data:Uint8Array} }
   | { id: number; method: 'restore_crown_draft'; args: {data: Uint8Array} }
   | { id: number; method: 'refine_patch'; args: BrushOptions & {hit:number[]; radius:number} }
   | { id: number; method: 'crown_mask'; args: BrushOptions & (
@@ -1177,6 +1224,35 @@ self.onmessage = async (event: MessageEvent<CoreRequest>) => {
         const packed = packHeatmap(heat);
         result = packed.out;
         transfer = packed.transfer;
+        break;
+      }
+      case 'crown_section': {
+        ensureToothFresh();
+        const plane=req.args;
+        const [x,y,z]=plane.origin,[a,b,c]=plane.normal;
+        if(!sectionMesh){
+          const temporary=!crownEditor&&!crownEdit9 ? marginTracer?.fitted_editor() : null;
+          const editor=crownEditor??crownEdit9??temporary;
+          if(!editor)throw Error('请先生成牙冠，再生成剖面图解');
+          try{
+            const model=editor.result();
+            try{
+              sectionMesh={positions:model.positions(),indices:model.indices(),
+                bounds:Array.from(model.bounds()),offset:editor.outer_offset};
+            }finally{model.free()}
+          }finally{temporary?.free()}
+        }
+        const jaw=plane.opposing===undefined?null:sources[plane.opposing];
+        const out:CrownSection={
+          crown:sliceSurface(sectionMesh,plane),
+          ...sliceLayers(sectionMesh,sectionMesh.offset,plane),
+          prep:plane.prep&&reconEditor ? reconEditor.slice(x,y,z,a,b,c):null,
+          opposing:jaw ? opposingLines(jaw,plane,sectionMesh.bounds):null,
+        };
+        result=out;
+        transfer=[out.crown.buffer,out.inner.buffer,out.outer.buffer];
+        if(out.prep)transfer.push(out.prep.buffer);
+        if(out.opposing)transfer.push(out.opposing.buffer);
         break;
       }
       case 'crown_slice': {
@@ -1594,6 +1670,27 @@ self.onmessage = async (event: MessageEvent<CoreRequest>) => {
         transfer = packed.transfer;
         break;
       }
+      case 'build_minimum_shell': {
+        // Restore only a temporary editor. A measurement never replaces the live
+        // crown, advances the geometry revision or touches the undo stack.
+        const editor=restore_crown_draft(req.args.data);
+        try{
+          const cap=editor.minimum_shell();
+          try{
+            const indices=cap.indices(),faceErrors=cap.face_errors();
+            const out:MinimumReference={
+              positions:cap.positions(),indices,normals:cap.normals(),
+              margin:cap.margin_points(),faceErrors,...referenceGroups(indices,faceErrors),
+              maxError:cap.max_error,rmsError:cap.rms_error,
+              minWall:cap.min_wall,minOcclusal:cap.min_occlusal,
+              marginThickness:cap.margin_thickness,warning:cap.warning(),
+            };
+            result=out;
+            transfer=[out.positions.buffer,out.indices.buffer,out.normals.buffer,out.margin.buffer,out.faceErrors.buffer];
+          }finally{cap.free()}
+        }finally{editor.free()}
+        break;
+      }
       case 'save_crown_draft': {
         const temporary = !crownEditor && !crownEdit9 ? marginTracer?.fitted_editor() : null;
         const editor = crownEditor ?? crownEdit9 ?? temporary;
@@ -1745,6 +1842,7 @@ self.onmessage = async (event: MessageEvent<CoreRequest>) => {
     }
     if(crownEditor && ['crown_editor_open','crown_reset','crown_undo','crown_transform','crown_sculpt','crown_screw_channel','crown_deform'].includes(req.method)){
       (result as EditResult).outerOffset=crownEditor.outer_offset;
+      (result as EditResult).referenceChanged=['crown_reset','crown_undo','crown_transform','crown_screw_channel'].includes(req.method);
     }
     if (['design_crown','shape_crown','transform_crown','apply_rim_axis'].includes(req.method) && marginTracer) {
       if(toothMesh && selectedComponent===null){
@@ -1757,10 +1855,13 @@ self.onmessage = async (event: MessageEvent<CoreRequest>) => {
         return {name,vertex:Number(vertex),axial:axial==='1'};
       });
     }
-    if (['open_stl','open_mesh','append_mesh','select_tooth','extract_component','design_crown',
+    if (['open_stl','open_mesh','append_mesh','select_tooth','select_shell','extract_component','design_crown',
       'apply_rim_axis','shape_crown','transform_crown','crown_editor_open','crown_transform','crown_deform',
       'crown_screw_channel','edit_feature','adapt_current','adapt_dynamic','shell_brush','crown_sculpt',
-      'sculpt_crown','undo_sculpt','reset_sculpt','crown_undo','crown_reset','refine_patch','restore_crown_draft'].includes(req.method)) crownRevision++;
+      'sculpt_crown','undo_sculpt','reset_sculpt','crown_undo','crown_reset','refine_patch','restore_crown_draft'].includes(req.method)) {
+      crownRevision++;
+      sectionMesh=undefined;
+    }
     if (firstFreeEdit && !(result as EditResult).canUndo) dropCrownEdit9();
     if (fittedTemplate) transfer.push(fittedTemplate.buffer);
     self.postMessage({ id: req.id, ok: true, result, transfer, fittedTemplate }, transfer);

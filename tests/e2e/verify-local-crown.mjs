@@ -5,6 +5,7 @@ import assert from 'node:assert/strict'
 import {readFileSync,readdirSync} from 'node:fs'
 import {join} from 'node:path'
 import {createRequire} from 'node:module'
+import {checkSection} from './verify-section.mjs'
 
 const {chromium}=createRequire(import.meta.url)('playwright-core')
 const dir=process.env.AIBO_PAIR
@@ -15,7 +16,8 @@ const files=['LowerJaw','UpperJaw'].map(arch=>{
   assert.equal(paths.length,1,'Expected a unique '+arch+' PLY')
   return {name:arch+'.ply',mimeType:'application/octet-stream',buffer:readFileSync(join(dir,paths[0]))}
 })
-const origin='http://127.0.0.1:4174'
+const origin=new URL(process.argv[2]||'http://127.0.0.1:4174').origin
+assert(['127.0.0.1','localhost','[::1]'].includes(new URL(origin).hostname))
 const browser=await chromium.launch({channel:process.env.AIBO_BROWSER||'msedge',headless:true,
   args:['--disable-background-networking','--enable-unsafe-swiftshader']})
 try {
@@ -105,6 +107,7 @@ try {
   }
   await button('影像数据').click()
   await button('冠编辑').click()
+  await checkSection(page)
   if(process.env.AIBO_CHECK_PATHS){
     await button('邻接检测').click()
     await id('flank-map').click()

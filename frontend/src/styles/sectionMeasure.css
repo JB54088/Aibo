@@ -1,0 +1,73 @@
+.section-reader {
+  margin:8px 0;
+  padding:5px;
+  font-size:12px;
+  line-height:1.45;
+  font-variant-numeric:tabular-nums;
+  color:#243954;
+  background:#fff;
+  border:1px solid #dce5f4;
+  border-radius:8px;
+  min-width:0;
+}
+.section-reader.expanded {
+  position:fixed;
+  z-index:45;
+  right:clamp(12px,2vw,32px);
+  top:50%;
+  transform:translateY(-50%);
+  width:min(49vw,670px);
+  max-height:calc(100dvh - 38px);
+  margin:0;
+  padding:12px;
+  overflow:auto;
+  border-radius:12px;
+  box-shadow:0 5px 32px #1a355637;
+}
+.section-reader .section-canvas {
+  display:block;
+  width:100%;
+  height:clamp(150px,21vh,216px);
+  background:#f7fafe;
+  box-shadow:inset 0 0 0 1px #e3eaf6;
+  border-radius:4px;
+  touch-action:none;
+  cursor:crosshair;
+  overflow:hidden;
+  user-select:none;
+}
+.section-reader.expanded .section-canvas { height:clamp(170px,57dvh,610px) }
+.section-reader .section-canvas:active { cursor:grabbing }
+.section-reader .section-canvas g { pointer-events:none }
+.section-reader .section-mark text { font-size:11px; font-weight:600 }
+.section-reader .section-actions, .section-reader .section-key {
+  display:flex;
+  align-items:center;
+  gap:3px;
+  padding:2px 0 4px;
+}
+.section-reader .section-actions button {
+  min-width:24px;
+  min-height:25px;
+  padding:2px 3px;
+  color:#476292;
+  border-radius:5px;
+  flex:none;
+}
+.section-reader .section-actions button:enabled:hover { background:#edf3ff; color:#315ed8 }
+.section-reader .section-actions strong, .section-reader output { margin-right:auto }
+.section-reader .section-key { font-size:11px; gap:3px 9px; flex-wrap:wrap; padding:5px 0 1px }
+.section-reader .section-key span { display:inline-flex; align-items:center; gap:4px; white-space:nowrap }
+.section-reader .section-key i { display:inline-block; width:12px; height:2px }
+.section-reader output { font-size:11.5px }
+.section-reader output b { color:#b22342; white-space:nowrap }
+.section-reader small { display:block; color:#637492; font-size:11px }
+.section-reader .section-help { min-height:33px; font-size:11px }
+.section-reader .section-help span { display:inline-block; white-space:nowrap; margin-right:7px }
+.section-reader .section-warning { color:#aa5208; margin-top:3px }
+.section-reader.expanded .section-actions strong { font-size:14px }
+.section-reader.expanded output { font-size:13px }
+.section-reader.expanded .section-actions button { min-width:30px; min-height:29px }
+@media(max-width:760px) {
+  .section-reader.expanded { right:8px; width:calc(100vw - 16px) }
+}

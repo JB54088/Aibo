@@ -5,12 +5,15 @@ import { lazy, Suspense, useEffect, useMemo, useRef, useState } from 'react';
 import { MarginStroke, marginHandles, moveMarginAt, rememberMargin, restoreMargin, type MarginHistory } from './lib/margin';
 import { finalizeRedraw, redrawMargin } from './lib/marginRedraw';
 import { CoreClient } from './services/coreClient';
+import { useMinimumShell } from './services/useMinimumShell';
+import { sliceReference, type SectionMark } from './lib/sectionMeasure';
 import { storeCrown, listCrowns, forgetCrown, readCrown, type DraftHeader } from './services/crownDrafts';
 import { makeChannel, throughPoint, type Tilt } from './lib/channel';
 import type {
   AppendResult,
   AxisAnalyzeResult,
   DesignGenResult,
+  CrownSection,
   EditOpenResult,
   EditResult,
   HeatmapPack,
@@ -113,6 +116,7 @@ type BrushPick = [number, number, number, number];
 
 /** 正在直接编辑的导入牙冠网格（坐标保持导入时的模型坐标系，毫米）。 */
 interface EditCrown {
+  referenceKey:object;
   outerOffset?:number;
   positions: Float32Array;
   indices: Uint32Array;
@@ -325,6 +329,9 @@ export default function App() {
   const [drawing,setDrawing] = useState(false);
   const [drawnPlane,setDrawnPlane] = useState<SectionPlane|null>(null);
   const [sectionPlane,setSectionPlane] = useState<SectionPlane|null>(null);
+  const [sectionLayers,setSectionLayers]=useState<CrownSection|null>(null);
+  const [sectionMarks,setSectionMarks]=useState<SectionMark[]>([]);
+  const [showSectionJaw,setShowSectionJaw]=useState(true);
   const [prepSegments,setPrepSegments] = useState<Float32Array|null>(null);
   const [inspectionRevision,recheck] = useState(0);
   const [localDeform,setLocalDeform] = useState(true);
@@ -1511,6 +1518,7 @@ export default function App() {
         ? {
             ...prev,
             indices: res.indices ?? prev.indices,
+            referenceKey:res.referenceChanged ? {} : prev.referenceKey,
             outerOffset:res.outerOffset ?? prev.outerOffset,
             triangleCount: res.triangleCount,
             vertexCount: res.vertexCount,
@@ -1529,6 +1537,7 @@ export default function App() {
   const applyEditOpen = (res: EditOpenResult, keepArch=false) => {
     const b = res.bounds;
     setEditCrown({
+      referenceKey:{},
       outerOffset:res.outerOffset,
       positions: res.positions,
       indices: res.indices,
@@ -2317,6 +2326,13 @@ export default function App() {
   // on a new stroke, detector change or case switch, and coalesce drag updates.
   const prepCheck = tool === 'model' || (tool === 'margin' && detection === 'occlusion');
   const measured = prepCheck ? focus?.positions : crownBuffers?.positions;
+  const liningKey=importMode==='crown' ? (editCrown?.outerOffset ? editCrown.referenceKey : undefined)
+    : design && (crownOverride?.outerOffset ?? design.innerVertexCount)===design.innerVertexCount
+      ? design.inner.positions : undefined;
+  const reference=useMinimumShell(clientRef,page==='editor'?liningKey:undefined);
+  const minimum=reference.mesh;
+  const minimumSegments=useMemo(()=>minimum && sectionPlane && detection==='slice'
+    ? sliceReference(minimum,sectionPlane) : null,[minimum,sectionPlane,detection]);
   const threshold = detection === 'thickness' ? heatThreshold : occlusionThreshold;
   const geometryBusy = strokeActive || sculptBusy || reconBusy || designBusy || crownEditBusy || transformBusy || shapeBusy || editBusy;
   // Keep the exact post-stroke checks out of the paint loop, including
@@ -2375,6 +2391,8 @@ export default function App() {
     setSliceBusy(false);
     setSliceSegments(null);
     setPrepSegments(null);
+    setSectionLayers(null);
+    if(detection!=='slice')setSectionPlane(null);
     setSliceStatus(null);
     setHeatStatus(null);
     if (!client || !measured || !detection || detection==='contacts' || page !== 'editor' ||
@@ -2383,7 +2401,9 @@ export default function App() {
       return;
     }
     if (geometryBusy) return;
-    setHeat(null);
+    // Retain a valid antagonist colour map when opening a section over it.
+    setHeat(prev=>detection==='slice' && !occlusionIssue && prev?.mode==='occlusion' &&
+       prev.positions===measured && !prev.prep && prev.threshold===occlusionThreshold ? prev : null);
     if (detection === 'slice') setSliceBusy(true);
     else setHeatBusy(true);
     const timer = window.setTimeout(async () => {
@@ -2393,14 +2413,15 @@ export default function App() {
           const normal = ['x','y','z'].map(k => Number(k === sliceAxis));
           const origin = normal.map((n,i) => (b[i]+b[i+3])/2 + n*sliceOffset);
           const plane = drawnPlane ?? {origin, normal};
-          const [crown, prep] = await Promise.all([
-            client.call<Float32Array>('crown_slice', {...plane}),
-            focus && importMode === 'prep' ? client.call<Float32Array>('prep_slice', {...plane}) : null
-          ]);
+          const layers=await client.call<CrownSection>('crown_section',{
+            ...plane,prep:!!focus&&importMode==='prep',
+            opposing:showSectionJaw&&alignedJaws ? oppositeIndex : undefined,
+          });
           if (cancelled) return;
           setSectionPlane(plane);
-          setSliceSegments(crown);
-          setPrepSegments(prep);
+          setSectionLayers(layers);
+          setSliceSegments(layers.crown);
+          setPrepSegments(layers.prep);
         } else {
           const res = await client.call<HeatmapPack>(
             detection === 'thickness' ? 'crown_thickness_map' : 'crown_occlusion_map',
@@ -2422,10 +2443,11 @@ export default function App() {
       } finally {
         if (!cancelled) {setHeatBusy(false); setSliceBusy(false)}
       }
-    }, 140);
+    }, detection==='slice'?45:140);
     return () => {cancelled = true; window.clearTimeout(timer)};
   }, [detection, measured, threshold, page, tooth, prepCheck, geometryBusy, sliceAxis, sliceOffset,
-      drawnPlane, focus, importMode, sources, inspectionRevision, occlusionIssue]);
+      drawnPlane, focus, importMode, sources, inspectionRevision, occlusionIssue, showSectionJaw,
+      alignedJaws, oppositeIndex, occlusionThreshold]);
 
   const activateCheck = (mode: Detector | null) => {
     setDetection(mode);
@@ -3852,8 +3874,8 @@ export default function App() {
     });
   }, [soloArch, models.arch]);
   const visibleAlpha = useMemo(() => {
-    if (!assembly) return alpha;
-    const defaults: Record<string,number> = {};
+    const defaults: Record<string,number> = {minimum:80};
+    if (!assembly) return {...defaults,...alpha};
     for (const { arch, index, job } of models.parts) {
       if (!job.valid) continue;
       defaults['source'+index] = 0;
@@ -4041,7 +4063,8 @@ export default function App() {
     if (details && !inOverview) showOverview();
     openTool(panel);
   };
-  const currentHeat = heat && heat.prep === prepCheck && detection === heat.mode &&
+  const currentHeat = heat && heat.prep === prepCheck &&
+    (detection === heat.mode || (detection==='slice' && heat.mode==='occlusion')) &&
     heat.positions === measured && heat.threshold === threshold ? heat : null;
   const liveMap=live && live.request===liveRequest && live.positions===measured &&
     (detection==='contacts' ? !review&&!reviewError : !currentHeat&&!heatStatus) ? live : undefined;
@@ -4151,7 +4174,13 @@ export default function App() {
       </button>
     </div>
     {drawing && <p className="hint">按住左键拖过牙冠绘制剖面线</p>}
-    {sectionPlane && sliceSegments && <Profile plane={sectionPlane} prep={prepSegments} crown={sliceSegments}/>}
+    {sectionPlane && sliceSegments && <Profile plane={sectionPlane} prep={prepSegments} crown={sliceSegments}
+      inner={sectionLayers?.inner} outer={sectionLayers?.outer} opposing={sectionLayers?.opposing}
+      minimum={minimumSegments?.minimum} uncertain={minimumSegments?.uncertain}
+      minimumVisible={visibleAlpha.minimum>0} onMeasure={setSectionMarks}/>}
+    {alignedJaws && <label className="check"><input type="checkbox" checked={showSectionJaw}
+      onChange={e=>setShowSectionJaw(e.target.checked)}/>显示局部对颌截线</label>}
+    {minimum && visibleAlpha.minimum>0 && <p className="hint">灰线为最小厚度参考面。两点距离不区分内外，实际最薄处请复核厚度检测。</p>}
     {sliceBusy && <p className="hint">正在计算截线…</p>}
     {sliceStatus && <p className="warn-box">{sliceStatus}</p>}
     <details><summary>剖面方向与偏移</summary>
@@ -4169,6 +4198,8 @@ export default function App() {
         <span>{heatBusy || geometryBusy ? '更新中…' : '悬停查看数值'}</span>
       </div>
       <div className="scale-bar thickness"/>
+      {minimum && <p className="hint">设计下限 · 侧壁 {minimum.minWall.toFixed(2)} mm，咬合面 {minimum.minOcclusal.toFixed(2)} mm，颈缘 {minimum.marginThickness.toFixed(2)} mm</p>}
+      {!liningKey && <p className="hint">缺少可靠的内外壁分区，无法建立最小厚度参考面。</p>}
       <div className="map-label"><span>0.00</span><span>{mapLimit.toFixed(2)} mm</span></div>
       {heatStatus && <p className="warn-box" data-testid="heat-status">{heatStatus}</p>}
     </>}
@@ -4572,16 +4603,16 @@ export default function App() {
               view={view}
               inner={importMode === 'crown' ? null : (design?.inner ?? null)}
               crown={crownBuffers}
+              minimumShell={!inspectBoth && !trimView && !pendingEdit && tool!=='channel' ? minimum??null : null}
               showInner={showInner && !trimView && tool !== 'channel'}
               showCrown={showCrown && !trimView}
               showModel={pairedCrown || (!editCrown && !(focus && !multiTooth))}
               crownXray={importMode === 'crown' ? false : crownXray}
               seed={!marginPoints || (tool === 'margin' && marginExtras) ? seed : null}
-              marginPoints={inspectBoth || (inOverview && (!assembly || showCrown ||
-                !models.layers.some(l=>l.key===dieKey(models.arch) && (visibleAlpha[l.key] ?? 100)>0))) ||
+              marginPoints={inspectBoth ||
                 (tool === 'margin' && !marginEditMode) ? null :
                 tool === 'sink' ? sinkLayers[0] ? appliedSink?.before ?? marginPoints : null :
-                tool === 'margin' ? rimPreview ?? marginPoints : marginPoints}
+                tool === 'margin' ? rimPreview ?? marginPoints : marginPoints??minimum?.margin??null}
               marginTool={marginTool}
               marginSnap={marginTool === 'point' ? marginSnap : lineSnap}
               marginPending={projectingMargin}
@@ -4618,7 +4649,15 @@ export default function App() {
               flankFaces={showFlank?currentFlank:undefined}
               focusColors={currentHeat?.prep ? heatColors ?? null : focusColors ?? focus?.scanColors}
               crownColors={fitMap?.colors??liveMap?.colors??neighborColors??featureColors??(currentHeat && !currentHeat.prep ? heatColors ?? null : null)}
-              sectionSegments={detection === 'slice' ? sliceSegments : null}
+              sectionPlane={detection==='slice' ? drawnPlane??sectionPlane : null}
+              onSectionMove={detection==='slice'&&!drawing ? setDrawnPlane : undefined}
+              sectionMarks={detection==='slice' && sliceSegments ? sectionMarks : undefined}
+              sectionSegments={detection==='slice' ? sliceSegments : null}
+              prepSegments={detection==='slice' ? prepSegments : null}
+              innerSegments={detection==='slice' ? sectionLayers?.inner : null}
+              opposingSegments={detection==='slice' ? sectionLayers?.opposing : null}
+              minimumSegments={sliceSegments ? minimumSegments?.minimum : null}
+              uncertainSegments={sliceSegments ? minimumSegments?.uncertain : null}
               reconBrushMode={reconBrushMode}
               onReconBrush={(p) => void handleReconBrush(p)}
               onPickSeed={!locked && !inspectBoth && (awaitingPick ||
@@ -4780,10 +4819,28 @@ export default function App() {
                 </div>
                 {!trimView && crownBuffers && row('crown', tooth + ' · 单冠', 'tooth')}
                 {!trimView && design && row('inner', '内表面', 'layers')}
+                {!trimView && crownBuffers && (marginPoints || minimum?.margin.length) ? row('margin','边缘线','layers') : null}
                 {assembly && models.parts.map(({arch,job})=>job.valid &&
                   row(printKey(arch), names[arch]+'牙模', 'arch'))}
                 {assembly && models.parts.map(({arch,job})=>job.valid?.die &&
                   row(dieKey(arch), plan.die, 'cube', plan.die === '额外代型' ? 0 : 100))}
+                {!trimView && liningKey && !pendingEdit && tool!=='channel' && <div className="reference-layer" data-testid="minimum-reference">
+                  <div className="dock-title" title="由当前内冠和分区厚度生成的只读参考面，不参与牙冠导出">
+                    最小厚度模型
+                    {minimum && <small>{minimum.minWall.toFixed(2)} mm</small>}
+                  </div>
+                  {reference.busy && <p role="status" className="hint">正在计算参考面…</p>}
+                  {reference.error && <p className="warn-box">{reference.error}
+                    <button className="line-action" onClick={reference.retry}>重新计算</button></p>}
+                  {minimum && row('minimum',tooth+' · 最小厚度模型','tooth',80)}
+                  {minimum && <details className="minimum-info">
+                    <summary>{minimum.warning?'局部需复核 · 查看精度':'参考面精度'}</summary>
+                    <p>内壁距离与分区设计值之差，按顶点和面心抽样。均方根 {minimum.rmsError.toFixed(3)} mm，最大 {minimum.maxError.toFixed(3)} mm。</p>
+                    {!!minimum.uncertainFaces && <p>橙色面待复核，占三角面数的 {(300*minimum.uncertainFaces/minimum.indices.length).toFixed(1)}%。橙色截线不参与吸附和自动测距。</p>}
+                    {minimum.warning && <p>{minimum.warning}</p>}
+                    <p>参考面仅用于测量，不参与导出。</p>
+                  </details>}
+                </div>}
               </>}
               {canBuildArch && <button type="button" className="build-from-scan" data-testid="build-arch-only"
                 title={plan.range !== '全颌' && !marginPoints && !(selected && toothRegion)

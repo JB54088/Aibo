@@ -10,6 +10,7 @@ import { PrintAssembly, type PrintLayer } from '../viewer/PrintAssembly';
 import { standardDirections, standardDistance, visibleBounds } from '../viewer/standardView';
 import { ChannelHandle } from '../viewer/ChannelHandle';
 import { BrushPreview } from '../viewer/BrushPreview';
+import { SectionContours, projectSection, moveSection, paintSection } from '../viewer/SectionGuide';
 import type { MaskOperation } from '../lib/crownBrush';
 import { brushPick, StrokeSampler, strokeMetric, strokeSpacing, type BrushPick } from '../viewer/StrokeSampler';
 import type { ChannelPreview, Point3, Tilt } from '../lib/channel';
@@ -18,7 +19,7 @@ import { TransformControls } from 'three/examples/jsm/controls/TransformControls
 import type { AxisAnalyzeResult, CrownPlacementData, MeshBuffers, OpenStlResult } from '../workers/worker';
 import type { CrownTransform, TransformMode } from '../lib/transform';
 
-import type { SectionPlane } from './Inspection';
+import type { SectionMark, SectionPlane } from '../lib/sectionMeasure';
 
 export type { PrintLayer };
 
@@ -27,6 +28,9 @@ interface ViewportProps {
   readings?: {values: Float32Array; prep:boolean; checkFront:boolean} | null;
   sinkLine?: {points:Float32Array;applied:boolean} | null;
   onSection?: (p:SectionPlane) => void;
+  onSectionMove?: (p:SectionPlane) => void;
+  sectionPlane?: SectionPlane | null;
+  sectionMarks?: SectionMark[];
   sourceCounts: number[];
   patchFaces?: Uint32Array;
   colorArch: boolean;
@@ -42,6 +46,7 @@ interface ViewportProps {
   view: { id: number; animate?: boolean };
   mesh: OpenStlResult | null;
   inner: MeshBuffers | null;
+  minimumShell?: (MeshBuffers & {uncertainFaces?:number}) | null;
   crown: MeshBuffers | null;
   showInner: boolean;
   showCrown: boolean;
@@ -94,6 +99,11 @@ interface ViewportProps {
   crownColors?: Float32Array | null;
   /** 任务 9：剖面图解线段（扁平 x1,y1,z1,x2,y2,z2 ...） */
   sectionSegments?: Float32Array | null;
+  innerSegments?: Float32Array | null;
+  prepSegments?: Float32Array | null;
+  minimumSegments?: Float32Array | null;
+  uncertainSegments?: Float32Array | null;
+  opposingSegments?: Float32Array | null;
   /** 任务 9：模型编辑笔刷模式（点击目标牙表面触发 onReconBrush） */
   reconBrushMode?: boolean;
   onReconBrush?: (point: [number, number, number]) => void;
@@ -182,7 +192,8 @@ function makeMeshObject(data: MeshBuffers, material: THREE.Material): THREE.Mesh
 }
 
 export default function Viewport({
-  directionRef, readings, sinkLine, onSection,
+  directionRef, readings, sinkLine, onSection, onSectionMove,
+  sectionPlane = null, sectionMarks = [],
   mesh,
   sourceCounts,
   patchFaces,
@@ -200,6 +211,7 @@ export default function Viewport({
   printLayers,
   view,
   inner,
+  minimumShell = null,
   crown,
   showInner,
   showCrown,
@@ -243,6 +255,7 @@ export default function Viewport({
   survey = null,
   crownColors = null,
   sectionSegments = null,
+  innerSegments = null, prepSegments = null, minimumSegments = null, uncertainSegments = null, opposingSegments = null,
   reconBrushMode = false,
   onReconBrush,
   onPickSeed,
@@ -297,11 +310,17 @@ export default function Viewport({
   });
   const lineRef = useRef<MarginTube | null>(null);
   const focusRef = useRef<THREE.Mesh | null>(null);
-  const sectionRef = useRef<THREE.LineSegments | null>(null);
+  const sectionRef = useRef<SectionContours | null>(null);
+  const guideRef = useRef<SVGSVGElement>(null);
+  const sectionState = useRef<{plane:SectionPlane|null; marks:SectionMark[]}>({plane:null,marks:[]});
+  const guideDrag = useRef<{
+    id:number; x:number; y:number; normal:THREE.Vector2; start:SectionPlane; preview:SectionPlane;
+  }|null>(null);
   const probeRef = useRef<MarginProbe | null>(null);
   const handleGroupRef = useRef<THREE.Group | null>(null);
   const seedRef = useRef<THREE.Sprite | null>(null);
   const innerRef = useRef<THREE.Mesh | null>(null);
+  const minimumRef = useRef<THREE.Mesh | null>(null);
   const crownRef = useRef<THREE.Mesh | null>(null);
   const savedMarginView = useRef<{
     target: THREE.Vector3; orientation: THREE.Quaternion; distance: number;
@@ -313,6 +332,9 @@ export default function Viewport({
   // 原生指针事件读取最新回调
   useEffect(() => {
     const live = liveRef.current;
+    const plane = onSection ? null : sectionPlane;
+    if (plane !== sectionState.current.plane) guideDrag.current = null;
+    sectionState.current = {plane, marks:sectionMarks};
     if (!marginEditMode || !marginPoints || marginTool !== live.marginTool) {
       live.cancelMargin?.();
       probeRef.current?.hide();
@@ -487,7 +509,15 @@ export default function Viewport({
         inspectHover(lastPointer);
       }
       inspectionLight.visible = live.marginView;
+      if (sectionRef.current) sectionRef.current.visible = !guideDrag.current;
       renderer.render(scene, camera);
+      const {plane,marks} = sectionState.current;
+      if (plane && guideRef.current) {
+        const preview = guideDrag.current?.preview;
+        const projection = projectSection(preview ?? plane, camera, content.position,
+          host.clientWidth, host.clientHeight);
+        paintSection(guideRef.current, projection, preview ? [] : marks);
+      }
     }
 
     live.camera = camera;
@@ -995,6 +1025,15 @@ export default function Viewport({
     window.addEventListener('keydown', cancelDrag);
     renderer.domElement.addEventListener('lostpointercapture', cancelDrag);
 
+    const layerInfo = () => ({
+      minimum: !!minimumRef.current?.visible,
+      hasMinimum: !!minimumRef.current,
+      minimumOpacity: (Array.isArray(minimumRef.current?.material)
+        ? minimumRef.current.material[0] : minimumRef.current?.material)?.opacity ?? 0,
+      minimumFaces: (minimumRef.current?.geometry.index?.count ?? 0)/3,
+      marginVisible: !!lineRef.current?.visible,
+      marginOpacity: lineRef.current?.material.opacity ?? 0,
+    });
     (window as unknown as Record<string, unknown>).__aierViewport = {
       projectionInfo: () => ({
         parallel:camera.isOrthographicCamera, heightMm:camera.top-camera.bottom,
@@ -1008,12 +1047,12 @@ export default function Viewport({
       visibility: () => {
         const st = liveRef.current;
         return {
+          ...layerInfo(),
           model: st.meshObj?.visible ?? false,
           inner: st.innerObj?.visible ?? false,
           crown: st.crownObj?.visible ?? false,
           hasInner: !!st.innerObj,
           hasCrown: !!st.crownObj,
-          marginVisible: !!lineRef.current?.visible,
           inkSegments: ink.visible ? ink.geometry.instanceCount : 0,
           sectionVisible: probe.sectionVisible,
           handlesVisible: !!handleGroupRef.current?.visible,
@@ -1134,12 +1173,8 @@ export default function Viewport({
         const crownMat = crown?.material as THREE.MeshStandardMaterial | undefined;
         const focusGeo = focus?.geometry as THREE.BufferGeometry | undefined;
         const focusMat = focus?.material as THREE.MeshStandardMaterial | undefined;
-        let sectionCount = 0;
-        if (sectionRef.current) {
-          const attr = sectionRef.current.geometry.getAttribute('position');
-          sectionCount = attr ? Math.floor(attr.count / 2) : 0;
-        }
         return {
+          ...layerInfo(),
           crownColored: !!crownMat?.vertexColors,
           scanColorCount: st.meshObj?.geometry.getAttribute('color')?.count ?? 0,
           crownColorCount: crownGeo?.getAttribute('color')?.count ?? 0,
@@ -1147,7 +1182,13 @@ export default function Viewport({
           flankFaceCount: ((focus?.getObjectByName('flank') as THREE.Mesh|undefined)?.geometry.index?.count??0)/3,
           focusColorCount: focusGeo?.getAttribute('color')?.count ?? 0,
           hasFocus: !!focus,
-          sectionCount,
+          sectionCount: sectionRef.current?.count('crown') ?? 0,
+          innerSectionCount: sectionRef.current?.count('inner') ?? 0,
+          prepSectionCount: sectionRef.current?.count('prep') ?? 0,
+          minimumSectionCount: sectionRef.current?.count('minimum') ?? 0,
+          opposingSectionCount: sectionRef.current?.count('opposing') ?? 0,
+          sectionMarkCount: sectionState.current.plane ? sectionState.current.marks.length : 0,
+          sectionGuideVisible: guideRef.current?.querySelector('[data-guide-line]')?.getAttribute('visibility') === 'visible',
           reconBrushMode: st.reconBrushMode,
         };
       },
@@ -1258,9 +1299,11 @@ export default function Viewport({
       lineRef.current = null;
       focusRef.current = null;
       sectionRef.current = null;
+      guideDrag.current = null;
       handleGroupRef.current = null;
       seedRef.current = null;
       innerRef.current = null;
+      minimumRef.current = null;
       crownRef.current = null;
       crownRootRef.current = null;
     };
@@ -1407,6 +1450,33 @@ export default function Viewport({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [inner]);
 
+  // 以预备体为基准的最低厚度包络，保持在扫描坐标系内，不随外冠拖动或参与拾取。
+  useEffect(() => {
+    const {content} = liveRef.current;
+    if (!content) return;
+    if (minimumRef.current) {
+      content.remove(minimumRef.current);
+      disposeObject(minimumRef.current);
+      minimumRef.current = null;
+    }
+    if (!minimumShell?.indices.length) return;
+    const shell = makeMeshObject(minimumShell, new THREE.MeshStandardMaterial({
+      color:0x85858d, roughness:0.73, side:THREE.DoubleSide,
+    }));
+    if(minimumShell.uncertainFaces){
+      const end=minimumShell.indices.length-3*minimumShell.uncertainFaces;
+      shell.geometry.addGroup(0,end,0);
+      shell.geometry.addGroup(end,3*minimumShell.uncertainFaces,1);
+      shell.material=[shell.material as THREE.Material,
+        new THREE.MeshStandardMaterial({color:0xf39a40,roughness:.73,side:THREE.DoubleSide})];
+    }
+    shell.name = 'minimum-thickness';
+    shell.renderOrder = 2.5;
+    shell.raycast = () => {};
+    content.add(shell);
+    minimumRef.current = shell;
+  }, [minimumShell]);
+
   // 牙冠（真实算法：参数化模板 + 自动放置 + 厚度矫正 + 颈缘缝合）
   // 外层组 crownOuter 位于当前算法就位枢轴（placement.origin），变换预览/手柄都作用在它上面；
   // 子组 offset 反向平移枢轴，使几何体仍保持模型坐标系。
@@ -1529,15 +1599,18 @@ export default function Viewport({
 
   // 编辑时同样遵守三维深度，背面的轮廓和控制点由牙面自然遮挡。
   useEffect(() => {
-    const hide = (marginView && alpha.focus === 0) || (showCrown && !!crown && !crownXray && !marginEditMode);
+    const opacity = marginEditMode || marginView ? 1 : (alpha.margin ?? 100)/100;
+    const hide = (marginView && alpha.focus === 0) || opacity <= 0;
     if (hide) probeRef.current?.hide();
     if (lineRef.current) {
       lineRef.current.renderOrder = marginView ? 25 : 5;
+      lineRef.current.material.opacity = opacity;
       lineRef.current.visible = !hide;
     }
     if (handleGroupRef.current) handleGroupRef.current.visible = !hide && marginEditMode && marginTool === 'point';
-    if (seedRef.current) seedRef.current.visible = !hide && !!seed;
-  }, [showCrown, crown, crownXray, marginPoints, marginHandles, seed, marginEditMode, marginTool, marginView, alpha.focus]);
+    const hideSeed = showCrown && !!crown && !crownXray && !marginEditMode;
+    if (seedRef.current) seedRef.current.visible = !hide && !!seed && !hideSeed;
+  }, [showCrown, crown, crownXray, marginPoints, marginHandles, seed, marginEditMode, marginTool, marginView, alpha.focus, alpha.margin]);
 
   // The preparation and margin use the same parent and model coordinates.
   // Depth-test sample points; only the two endpoints stay visible through the die.
@@ -1771,32 +1844,23 @@ export default function Viewport({
     mat.needsUpdate = true;
   }, [crownColors, crown]);
 
-  // 任务 9：剖面图解（平面与牙冠相交线段）
+  // 三维交线和右侧剖面窗共享同一批实测线段。仅替换更新的图层。
   useEffect(() => {
-    const live = liveRef.current;
-    const content = live.content;
+    const {content} = liveRef.current;
     if (!content) return;
-    if (sectionRef.current) {
-      content.remove(sectionRef.current);
-      sectionRef.current.geometry.dispose();
-      (sectionRef.current.material as THREE.Material).dispose();
-      sectionRef.current = null;
+    if (!sectionRef.current) {
+      sectionRef.current = new SectionContours();
+      content.add(sectionRef.current);
     }
-    if (!sectionSegments || sectionSegments.length < 6) return;
-    const geo = new THREE.BufferGeometry();
-    geo.setAttribute('position', new THREE.BufferAttribute(sectionSegments, 3));
-    geo.computeBoundingSphere();
-    const mat = new THREE.LineBasicMaterial({
-      color: 0x00e5ff,
-      depthTest: false,
-      transparent: true,
-      opacity: 0.95,
-    });
-    const lines = new THREE.LineSegments(geo, mat);
-    lines.renderOrder = 40;
-    content.add(lines);
-    sectionRef.current = lines;
-  }, [sectionSegments]);
+    const lines = sectionRef.current;
+    lines.setLayer('crown', sectionSegments, showCrown);
+    lines.setLayer('inner', innerSegments, showInner || showCrown);
+    lines.setLayer('minimum', minimumSegments, (alpha.minimum ?? 0) > 0);
+    lines.setLayer('uncertain', uncertainSegments, (alpha.minimum ?? 0) > 0);
+    lines.setLayer('prep', prepSegments, (alpha.focus ?? 100) > 0);
+    lines.setLayer('opposing', opposingSegments, showModel && (alpha['source'+opposingSource] ?? 100) > 0);
+  }, [sectionSegments, innerSegments, minimumSegments, uncertainSegments, prepSegments, opposingSegments,
+      alpha, showCrown, showInner, showModel, opposingSource]);
 
   useEffect(() => {
     const live = liveRef.current;
@@ -1814,8 +1878,15 @@ export default function Viewport({
       opacity(focusRef.current.material as THREE.Material, n);
     }
     if (innerRef.current) opacity(innerRef.current.material as THREE.Material, alpha.inner ?? 100);
+    if (minimumRef.current) {
+      const n = alpha.minimum ?? 0;
+      minimumRef.current.visible = n > 0;
+      const material=minimumRef.current.material;
+      if(Array.isArray(material))material.forEach(m=>opacity(m,n));
+      else opacity(material,n);
+    }
     if (crownRef.current) opacity(crownRef.current.material as THREE.Material, alpha.crown ?? 100);
-  }, [alpha, mesh, focus, inner, crown, crownXray, showCrown, showInner]);
+  }, [alpha, mesh, focus, inner, minimumShell, crown, crownXray, showCrown, showInner]);
 
   // Print results are in bed coordinates. The scan's parent already applies
   // scene centering, so only the inverse build transform belongs on each part.
@@ -1919,7 +1990,7 @@ export default function Viewport({
     if (!mesh || !live.camera || !live.controls || !live.content) return;
     const bounds=new THREE.Box3(new THREE.Vector3().fromArray(mesh.bounds),
       new THREE.Vector3().fromArray(mesh.bounds,3)).translate(live.content.position);
-    for (const obj of [live.focusObj,live.crownObj,live.innerObj,...live.print.parts.values()]) {
+    for (const obj of [live.focusObj,live.crownObj,live.innerObj,minimumRef.current,...live.print.parts.values()]) {
       if (!obj) continue;
       obj.updateWorldMatrix(true,false);
       const geo=obj.geometry;
@@ -1928,7 +1999,7 @@ export default function Viewport({
         .getBoundingBox(new THREE.Box3()));
     }
     live.camera.cover(bounds,live.controls.target);
-  }, [mesh,focus,crown,crownPivot,crownTransform,inner,printLayers]);
+  }, [mesh,focus,crown,crownPivot,crownTransform,inner,minimumShell,printLayers]);
 
   useEffect(() => {
     const { camera, controls, content, meshObj } = liveRef.current;
@@ -1997,7 +2068,7 @@ export default function Viewport({
     } else if (id === 11 || standardDirections[id]) {
       const parts = liveRef.current.print.parts;
       dir = new THREE.Vector3(...standardDirections[id === 11 ? 0 : id]);
-      const box = visibleBounds([meshObj, focusRef.current, crownRef.current, innerRef.current, ...parts.values()]);
+      const box = visibleBounds([meshObj, focusRef.current, crownRef.current, innerRef.current, minimumRef.current, ...parts.values()]);
       if (channelPreview && showCrown) {
         const { axis, center: pivot, height, radius } = channelPreview;
         const half = new THREE.Vector3(...axis).multiplyScalar(height / 2);
@@ -2021,7 +2092,7 @@ export default function Viewport({
       }
     } else {
       const target =
-        (id === 6 && ((crownRef.current?.visible ? crownRef.current : null) ?? focusRef.current)) ||
+        (id === 6 && [crownRef.current, minimumRef.current, focusRef.current, innerRef.current].find(obj=>obj?.visible)) ||
         meshObj;
       const bound = new THREE.Box3().setFromObject(target).getBoundingSphere(new THREE.Sphere());
       center.copy(bound.center);
@@ -2046,6 +2117,7 @@ export default function Viewport({
 
   const strokeRef = useRef<SVGLineElement>(null);
   const startRef = useRef<{x:number;y:number;id:number}|null>(null);
+  useEffect(() => { if (!onSection) startRef.current = null; }, [onSection]);
   useEffect(() => {
     directionRef.current = () => liveRef.current.camera?.getWorldDirection(new THREE.Vector3()).negate().toArray();
     return () => { directionRef.current = null; };
@@ -2091,11 +2163,15 @@ export default function Viewport({
   // All changes to props have now been applied to the Three.js scene.
   useEffect(() => { liveRef.current.invalidate?.(); });
 
+  const cancelSection = (event:React.PointerEvent<SVGSVGElement>) => {
+    if (startRef.current?.id !== event.pointerId) return;
+    startRef.current = null;
+    strokeRef.current?.setAttribute('visibility','hidden');
+  };
   const finishSection = (event:React.PointerEvent<SVGSVGElement>) => {
     const start = startRef.current;
     if (!start || start.id !== event.pointerId) return;
-    startRef.current=null;
-    strokeRef.current?.setAttribute('visibility','hidden');
+    cancelSection(event);
     const {camera,renderer,content} = liveRef.current;
     if (!camera || !renderer || !content || Math.hypot(start.x-event.clientX,start.y-event.clientY)<6) return;
     const rect=renderer.domElement.getBoundingClientRect();
@@ -2103,17 +2179,86 @@ export default function Viewport({
       .unproject(camera);
     const a=unproject(start.x,start.y), b=unproject(event.clientX,event.clientY);
     const along=new THREE.Vector3().subVectors(b,a).normalize();
-    // Parallel rays share a direction, not an origin. Anchor on the drawn line.
-    const n=camera.getWorldDirection(new THREE.Vector3()).cross(along).normalize();
-    onSection?.({normal:n.toArray(), origin:content.worldToLocal(a).toArray(), along:along.toArray()});
+    // Anchor at the middle of the stroke, at the crown depth. Moving the
+    // anchor along a parallel viewing ray preserves the exact drawn plane.
+    const forward=camera.getWorldDirection(new THREE.Vector3());
+    const n=forward.clone().cross(along).normalize();
+    const midpoint=a.lerp(b,0.5);
+    const crownObject=crownRef.current;
+    const center=crownObject?.geometry.boundingSphere?.center;
+    if (center && crownObject) {
+      const target=crownObject.localToWorld(center.clone());
+      midpoint.addScaledVector(forward,target.sub(midpoint).dot(forward));
+    }
+    onSection?.({normal:n.toArray(), origin:content.worldToLocal(midpoint).toArray(), along:along.toArray()});
+  };
+
+  // Preview a translation locally. Only releasing the handle queues an
+  // intersection calculation, so orbiting and dragging need no worker calls.
+  const beginGuideDrag = (event:React.PointerEvent<SVGCircleElement>) => {
+    const {camera,content,controls} = liveRef.current;
+    const host = hostRef.current;
+    if (!host || !camera || !content || !sectionPlane || !onSectionMove ||
+        guideDrag.current || event.button !== 0) return;
+    controls?.stopNavigation();
+    const projection = projectSection(sectionPlane,camera,content.position,host.clientWidth,host.clientHeight);
+    if (!projection.visible) return;
+    event.stopPropagation();
+    event.currentTarget.setPointerCapture(event.pointerId);
+    guideDrag.current = {id:event.pointerId,x:event.clientX,y:event.clientY,
+      normal:projection.delta,start:sectionPlane,preview:sectionPlane};
+  };
+  const updateGuideDrag = (event:React.PointerEvent<SVGCircleElement>) => {
+    const drag = guideDrag.current;
+    if (!drag || drag.id !== event.pointerId) return;
+    event.stopPropagation();
+    drag.preview = moveSection(drag.start,drag.normal,event.clientX-drag.x,event.clientY-drag.y);
+    liveRef.current.invalidate?.();
+  };
+  const cancelGuideDrag = (event:React.PointerEvent<SVGCircleElement>) => {
+    if (guideDrag.current?.id !== event.pointerId) return;
+    guideDrag.current = null;
+    liveRef.current.invalidate?.();
+  };
+  const commitGuideDrag = (event:React.PointerEvent<SVGCircleElement>) => {
+    const drag = guideDrag.current;
+    if (!drag || drag.id !== event.pointerId) return;
+    updateGuideDrag(event);
+    cancelGuideDrag(event);
+    if (drag.preview !== drag.start) onSectionMove?.(drag.preview);
   };
 
   return (
     <div className="viewport" ref={hostRef}>
       <output hidden ref={readingRef} className="probe-reading"/>
+      {sectionPlane && !onSection && <svg ref={guideRef} visibility="hidden" data-testid="section-guide"
+        aria-label="三维剖面及测量" style={{position:'absolute',inset:0,width:'100%',height:'100%',
+          zIndex:2,pointerEvents:'none',overflow:'hidden'}}>
+        <line data-guide-line="" stroke="#151619" strokeWidth="2.6"/>
+        <g data-guide-handle="">
+          <circle data-testid="section-move" r="12" fill="#2959e6" stroke="#113397" strokeWidth="1.5"
+            style={onSectionMove ? {pointerEvents:'visiblePainted',cursor:'move',touchAction:'none'} : undefined}
+            onPointerDown={beginGuideDrag} onPointerMove={updateGuideDrag} onPointerUp={commitGuideDrag}
+            onPointerCancel={cancelGuideDrag} onLostPointerCapture={cancelGuideDrag}>
+            <title>{onSectionMove ? '拖动平移剖面' : '剖面中心'}</title>
+          </circle>
+          <circle cx="-2" cy="-2" r="8" fill="#5a87ff" opacity="0.75"/>
+          <circle cx="-4" cy="-5" r="3.2" fill="#cce3ff" opacity="0.85"/>
+        </g>
+        {sectionMarks.map((mark,i)=><g key={i} data-section-mark="">
+          <line data-leader="" stroke="#282c37" strokeWidth="1.2"/>
+          <line data-span="" stroke="#da3159" strokeWidth="3" strokeLinecap="round"/>
+          <g data-label="">
+            <rect x="-33" y="-12" width="66" height="24" rx="4" fill="#252934" fillOpacity="0.95"/>
+            <text data-testid="section-label" fill="white" textAnchor="middle" y="4.5"
+              fontSize="12" fontWeight="500">{mark.mm.toFixed(3)} mm</text>
+          </g>
+        </g>)}
+      </svg>}
       {onSection && <svg className="draw-section" aria-label="拖动绘制剖面线"
         onPointerDown={e=>{
-          if (e.button !== 0) return;
+          if (e.button !== 0 || startRef.current) return;
+          liveRef.current.controls?.stopNavigation();
           e.currentTarget.setPointerCapture(e.pointerId);
           startRef.current={x:e.clientX,y:e.clientY,id:e.pointerId};
           const line=strokeRef.current!;
@@ -2129,8 +2274,8 @@ export default function Viewport({
           strokeRef.current?.setAttribute('y2',String(e.nativeEvent.offsetY));
         }}
         onPointerUp={finishSection}
-        onPointerCancel={()=>{startRef.current=null;strokeRef.current?.setAttribute('visibility','hidden')}}>
-        <line ref={strokeRef} visibility="hidden" stroke="#1b5bff" strokeWidth="2" pointerEvents="none" />
+        onPointerCancel={cancelSection} onLostPointerCapture={cancelSection}>
+        <line ref={strokeRef} visibility="hidden" stroke="#151619" strokeWidth="2.6" pointerEvents="none" />
       </svg>}
       <div className="viewport-hint">
         {marginEditMode ? '悬停看剖面 · 拖动牙面翻转' : sculptMode || transformEnabled ? 'Alt + 左键自由翻转' : '左键自由翻转'}

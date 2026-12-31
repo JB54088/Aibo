@@ -5,6 +5,7 @@
 
 use std::collections::{HashMap, HashSet};
 
+mod minimum_shell;
 mod review;
 pub(super) use review::anatomical_vertices;
 

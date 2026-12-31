@@ -11,6 +11,7 @@ import { makeChannel, throughPoint } from '../src/lib/channel.ts';
 import { ChannelHandle } from '../src/viewer/ChannelHandle.ts';
 import { visibleBounds } from '../src/viewer/standardView.ts';
 import { PrintAssembly } from '../src/viewer/PrintAssembly.ts';
+import { SectionContours, projectSection, moveSection } from '../src/viewer/SectionGuide.ts';
 
 const frames = new Map();
 let frameId = 0, time = 0, renderer, rays = 0, profiles = 0;
@@ -76,6 +77,23 @@ function box(size){
   return {positions:g.attributes.position.array,normals:g.attributes.normal.array,
     indices:g.index.array,triangleCount:g.index.count/3,bounds:[-size/2,-size/2,-1,size/2,size/2,1]};
 }
+// Bind the section overlay's actual JSX refs and attributes without a browser.
+function svgNode({props}) {
+  const children = [props.children].flat(2).filter(child=>child?.props).map(svgNode);
+  const attrs = {...props};
+  const node = {
+    props, setPointerCapture(){},
+    setAttribute(k,v){ attrs[k]=v; }, getAttribute(k){ return attrs[k]; },
+    querySelectorAll(key){
+      return children.flatMap(child=>[
+        ...(key.slice(1,-1) in child.props ? [child] : []), ...child.querySelectorAll(key),
+      ]);
+    },
+    querySelector(key){ return this.querySelectorAll(key)[0]; },
+  };
+  if (props.ref) props.ref.current = node;
+  return node;
+}
 function mount(options) {
   globalThis.window=Object.assign(new EventTarget(),{devicePixelRatio:1,requestAnimationFrame,cancelAnimationFrame});
   const host=element(), directionRef={};
@@ -90,6 +108,8 @@ function mount(options) {
   root.props.ref.current=host;
   const label=element();
   root.props.children.find(child=>child?.type==='output').props.ref.current=label;
+  const overlay=root.props.children.find(child=>child?.type==='svg');
+  const svg=overlay && svgNode(overlay);
   const cleanup=effects.map(fn=>fn());
   frame();
   assert(renderer.draws>0,'initial scene missing');
@@ -109,7 +129,7 @@ function mount(options) {
     assert.equal(frames.size,0,'frame left queued after unmount');
     assert(!renderer.loop);
   }
-  return {send,unmount,label,api:window.__aierViewport,direction:directionRef.current};
+  return {send,unmount,label,svg,api:window.__aierViewport,direction:directionRef.current};
 }
 
 function pickedPoint(crown,[face,...weights]) {
@@ -569,4 +589,132 @@ for (const picking of [false,true]) {
   assert(Math.hypot(x-u,y-v)<.01,picking?'double-click must respect seed mode':'double-click should center the hit');
   unmount();
 }
-console.log('PASS six views, scan masks, registered print layers, assembly framing, occlusion, hover, idle drawing, strokes, local pull, channel tilt/cancel, margin drag and focus');
+const marginLoop = new Float32Array([-2,-2,-1, 2,-2,-1, 2,2,-1, -2,2,-1]);
+for (const [showCrown,minimum,margin] of [[true,45,100],[false,100,50],[true,0,0]]) {
+  const shell = box(5);
+  const {api,unmount}=mount({
+    crown:box(6),showCrown,minimumShell:shell,marginPoints:marginLoop,
+    marginHandles:[0,1,2,3],marginEditMode:false,alpha:{minimum,margin},
+    crownTransform:{tx:1,ty:2,tz:3,rx:0,ry:0,rz:0,scale:1},
+  });
+  const info=api.heatInfo();
+  assert.equal(info.hasMinimum,true);
+  assert.equal(info.minimum,minimum>0);
+  assert.equal(info.minimumFaces,shell.triangleCount);
+  assert.equal(info.minimumOpacity,minimum/100);
+  assert.equal(info.marginVisible,margin>0);
+  assert.equal(info.marginOpacity,margin/100);
+  assert(!api.visibility().handlesVisible,'persistent margin should not enter edit mode');
+  const obj=renderer.scene.getObjectByName('minimum-thickness');
+  assert.equal(obj.geometry.attributes.position.array,shell.positions);
+  assert.equal(obj.material.depthWrite,minimum===100);
+  assert(obj.getWorldPosition(new THREE.Vector3()).length()<1e-6,'shell moved with the crown');
+  const ray=new THREE.Raycaster(new THREE.Vector3(0,0,10),new THREE.Vector3(0,0,-1));
+  assert.equal(ray.intersectObject(obj).length,0,'reference must not intercept sculpting');
+  let disposed=false;
+  obj.geometry.addEventListener('dispose',()=>{disposed=true});
+  unmount();
+  assert(disposed);
+}
+{
+  const contours = new SectionContours();
+  const trace=new Float32Array([0,0,0, 0,1,0]);
+  contours.setLayer('minimum',trace,true);
+  const obj=contours.children[0];
+  assert(obj.material.depthTest && !obj.material.depthWrite);
+  let releases=0;
+  obj.geometry.addEventListener('dispose',()=>releases++);
+  obj.material.addEventListener('dispose',()=>releases++);
+  contours.setLayer('minimum',trace,false);
+  assert.equal(contours.children[0],obj,'visibility must not remesh');
+  assert(!obj.visible);
+  assert.equal(releases,0);
+  contours.setLayer('minimum',null,false);
+  assert.equal(contours.count('minimum'),0);
+  assert.equal(releases,2);
+}
+{
+  const camera = new THREE.OrthographicCamera(-10,10,6,-6,0.1,100);
+  camera.position.z=20;
+  camera.updateMatrixWorld();
+  const offset=new THREE.Vector3(-10,-20,-30);
+  const plane={origin:[10,20,30],normal:[2,0,0],along:[0,1,0]};
+  const view=projectSection(plane,camera,offset,1000,600);
+  assert(view.visible);
+  assert.deepEqual(view.center.toArray(),[500,300]);
+  assert.deepEqual(view.project([11,20,30]).toArray(),[550,300]);
+  assert.deepEqual(moveSection(plane,view.delta,100,-90).origin,[12,20,30]);
+  assert.equal(moveSection(plane,view.delta,0,-90),plane);
+  camera.position.set(20,0,0);
+  camera.lookAt(0,0,0);
+  camera.updateMatrixWorld();
+  assert(!projectSection(plane,camera,offset,1000,600).visible,'no line when viewing a plane face-on');
+}
+{
+  let plane;
+  const {svg,api,unmount}=mount({
+    view:{id:2},crown:box(6),showCrown:true,onSection:value=>{plane=value},
+  });
+  const pointer=(x,y)=>({pointerId:3,button:0,clientX:x,clientY:y,currentTarget:svg,
+    nativeEvent:{offsetX:x,offsetY:y}});
+  const a=pointer(450,250), b=pointer(600,320);
+  svg.props.onPointerDown(a);
+  svg.props.onLostPointerCapture(a);
+  svg.props.onPointerUp(b);
+  assert(!plane,'cancelled line must not produce a plane');
+  svg.props.onPointerDown(a);
+  svg.props.onPointerMove(b);
+  svg.props.onPointerUp(b);
+  const [x,y]=api.modelScreenPoint(plane.origin);
+  assert(Math.hypot(x-525,y-285)<1e-4,'guide should be centered on the stroke');
+  assert(Math.abs(plane.origin[2])<1e-4,'anchor should stay at crown depth on orbit');
+  const along=new THREE.Vector3(...plane.along), normal=new THREE.Vector3(...plane.normal);
+  assert(Math.abs(along.dot(normal))<1e-6 && Math.abs(normal.length()-1)<1e-6);
+  const [u,v]=api.modelScreenPoint(new THREE.Vector3(...plane.origin).add(along).toArray());
+  assert(Math.abs((v-y)/(u-x)-70/150)<1e-6,'projected plane must match the line direction');
+  unmount();
+}
+{
+  const changes=[];
+  const trace=new Float32Array([0,-3,1, 0,3,1]);
+  const sectionPlane={origin:[0,0,0],normal:[1,0,0],along:[0,1,0]};
+  const a=[0,-1,0],b=[0,0.2,0];
+  const {svg,api,unmount}=mount({
+    view:{id:2},crown:box(6),showCrown:true,minimumShell:box(5),alpha:{minimum:40},
+    sectionPlane,sectionMarks:[{a,b,mm:1.2},{a,b,mm:1.2}],
+    sectionSegments:trace,minimumSegments:trace,innerSegments:trace,prepSegments:trace,opposingSegments:trace,
+    onSectionMove:plane=>changes.push(plane),
+  });
+  const info=api.heatInfo();
+  assert(info.sectionGuideVisible);
+  for (const key of ['sectionCount','minimumSectionCount','innerSectionCount','prepSectionCount','opposingSectionCount'])
+    assert.equal(info[key],1);
+  assert.equal(info.sectionMarkCount,2);
+  const labels=svg.querySelectorAll('[data-label]');
+  assert.notEqual(labels[0].getAttribute('transform'),labels[1].getAttribute('transform'));
+  const span=svg.querySelector('[data-span]');
+  for (const [suffix,p] of [[1,a],[2,b]]) {
+    const [x,y]=api.modelScreenPoint(p);
+    assert(Math.abs(Number(span.getAttribute('x'+suffix))-x)<1e-4);
+    assert(Math.abs(Number(span.getAttribute('y'+suffix))-y)<1e-4);
+  }
+  const handle=svg.querySelector('[data-guide-handle]');
+  const events=handle.querySelector('[data-testid]').props;
+  const pointer=(x,y)=>({pointerId:4,button:0,clientX:x,clientY:y,currentTarget:handle,stopPropagation(){}});
+  const start=handle.getAttribute('transform');
+  events.onPointerDown(pointer(500,300));
+  events.onPointerMove(pointer(550,300)); frame();
+  assert.notEqual(start,handle.getAttribute('transform'));
+  assert.equal(changes.length,0,'drag preview must not queue section work');
+  assert.equal(svg.querySelector('[data-section-mark]').getAttribute('visibility'),'hidden');
+  events.onPointerCancel(pointer(550,300)); frame();
+  assert.equal(start,handle.getAttribute('transform'));
+  assert.equal(changes.length,0);
+  events.onPointerDown(pointer(500,300));
+  events.onPointerUp(pointer(530,300)); frame();
+  assert.equal(changes.length,1);
+  const [x,y]=api.modelScreenPoint(changes[0].origin);
+  assert(Math.hypot(x-530,y-300)<1e-4);
+  unmount();
+}
+console.log('PASS six views, scan masks, registered print layers, assembly framing, occlusion, hover, idle drawing, strokes, local pull, channel tilt/cancel, margin drag, focus, minimum shell, persistent margin and 3D section guides');

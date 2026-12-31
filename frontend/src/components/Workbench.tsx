@@ -353,9 +353,9 @@ export function Layer({
       </button>
       <div className="layer-icon" aria-hidden="true">
         {jaw ? <JawIcon lower={label.startsWith('下颌')} printed={kind?.startsWith('print-') ?? false}/> :
-          kind === 'crown' ? <b>{label.split(' ')[0]}</b> : <Icon name={icon} size={21} />}
+          kind === 'crown' || kind==='minimum' ? <b>{label.split(' ')[0]}</b> : <Icon name={icon} size={21} />}
       </div>
-      <span className={jaw || shortcut || kind==='crown' || kind==='inner' || icon==='cube' ? 'sr-only' : undefined}
+      <span className={jaw || shortcut || kind==='crown' || kind==='minimum' || kind==='inner' || icon==='cube' ? 'sr-only' : undefined}
         title={label}>{label}</span>
       <input
         type="range"
