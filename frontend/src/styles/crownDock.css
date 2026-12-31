@@ -1,0 +1,160 @@
+/* Match the edit rail without resizing the scan, overview, or export panels. */
+.app .studio:has(.crown-dock) { --right:min(324px,calc(100vw - 34px)) }
+.app .studio .crown-dock {
+  --blue:#5280ff;
+  --row:44px;
+  --field:43px;
+  gap:10px;
+  scrollbar-width:thin;
+}
+.studio .crown-dock .tool-body { padding:8px; background:white }
+.crown-dock .trim-heading { padding:1px 0 6px 7px; font-size:16px; color:#202c42 }
+.crown-dock .trim-heading button { color:#73829d; width:34px }
+.crown-dock .margin-actions button { color:#26334b }
+.crown-dock .trim-heading button:disabled { opacity:.32 }
+.crown-dock .trim-heading button:not(.brush-settings-toggle) svg { stroke-width:2.8 }
+.crown-dock .trim-heading button.brush-settings-toggle { color:#73829d }
+.crown-dock .lining-warning { position:relative; margin:0 5px }
+.crown-dock .lining-warning summary {
+  padding:0; list-style:none; width:18px; line-height:18px; border-radius:50%;
+  background:#ffecd0; color:#914a00; font-weight:bold; text-align:center;
+}
+.crown-dock .lining-warning span {
+  position:absolute; right:-90px; top:24px; background:#fff6e9; border:1px solid #ffc993; color:#914a00;
+  z-index:1; padding:8px; width:205px; border-radius:6px; font-size:13px;
+}
+.app .studio .crown-dock .trim-row {
+  height:var(--row);
+  padding:0 12px;
+  gap:12px;
+  font-size:14px;
+  color:#6e7f9f;
+  font-weight:500;
+}
+.crown-dock .trim-row svg:first-child { color:#6f788a }
+.crown-dock .trim-row svg:last-child { width:17px; height:17px; stroke-width:2.5; opacity:.8 }
+.app .studio .crown-dock .trim-row[aria-expanded=true],
+.crown-dock .trim-row[aria-expanded=true] svg { color:var(--blue) }
+.crown-dock .trim-item.expanded { background:#f5f8fc; border-radius:9px }
+.crown-dock .trim-content { padding:0 12px 8px }
+.crown-dock .crown-sculpt-grid { gap:10px; padding:6px 0 }
+.crown-dock .crown-sculpt-grid button {
+  height:50px; justify-content:center; gap:6px; border-radius:7px;
+  color:#435677; border-color:#dce2ec; font-size:13px;
+}
+.crown-dock .crown-sculpt-grid button svg { width:21px; height:15px; stroke-width:2.1 }
+.crown-dock .crown-sculpt-grid button[aria-pressed=true] { background:white; color:var(--blue); border-color:var(--blue) }
+.crown-dock .crown-sculpt-grid button:enabled:hover,
+.crown-dock .contact-action:enabled:hover { background:#edf3ff; border-color:var(--blue) }
+.crown-dock .fit-inputs { grid-template-columns:minmax(0,1fr) 30px; column-gap:6px }
+.crown-dock .fit-inputs .step-field,
+.crown-dock .sculpt-panel > .brush-field {
+  min-height:var(--field); font-size:14px; font-weight:500; white-space:nowrap; color:#425779;
+}
+.crown-dock .fit-inputs .step-field > span::after,
+.crown-dock .sculpt-panel > .brush-field span::after { content:'：' }
+.crown-dock .sculpt-panel > .brush-field output { display:none }
+.crown-dock .sculpt-panel > .brush-field input {
+  appearance:none;
+  flex:none;
+  width:59%;
+  height:12px;
+  margin:0;
+  border:0;
+  border-radius:0;
+  background:linear-gradient(var(--blue),var(--blue)) no-repeat left center,#dfe4ea;
+  box-shadow:inset 0 4px #f5f8fc,inset 0 -4px #f5f8fc;
+  border-inline:2px solid #dfe4ea;
+  border-left-color:var(--blue);
+}
+.crown-dock .sculpt-panel > .brush-field input::-webkit-slider-thumb {
+  appearance:none; width:15px; height:15px; border:2px solid #415373; border-radius:50%; background:white;
+}
+.crown-dock .sculpt-panel > .brush-field input::-moz-range-thumb {
+  width:11px; height:11px; border:2px solid #415373; border-radius:50%; background:white;
+}
+.crown-dock .fit-inputs .step-field { display:grid; grid-template-columns:7em minmax(0,1fr) }
+.crown-dock .fit-inputs .step-field>div {
+  max-width:none; min-width:0; border-color:#d9dfe8; border-radius:6px; padding:1px; gap:0;
+}
+.crown-dock .fit-inputs .step-field button { height:28px; width:28px; background:#f4f6f9; color:#545961; font-size:18px }
+.crown-dock .step-field input[type=number] { font-size:14px; color:#61789c; font-weight:400 }
+.crown-dock .fit-inputs .step-field small { font-size:11px; font-weight:400; margin-right:5px }
+.crown-dock .fit-inputs .fit-quick { width:30px; height:32px; border-radius:6px; border-color:#dce2ec }
+.crown-dock .contact-action {
+  display:flex; gap:6px; margin:5px 0 0; height:33px; color:#425778;
+  font-weight:500; font-size:14px; border-color:#dce2ec; border-radius:7px;
+}
+.crown-dock .contact-action:disabled { opacity:1; color:#8391a9; cursor:not-allowed }
+.studio .fit-popover {
+  position:absolute; right:calc(var(--right) + 34px); top:45%;
+  width:min(293px,calc(100% - 24px)); padding:4px 10px; z-index:4;
+  max-height:53%; overflow:auto;
+}
+.fit-popover .fit-close { position:absolute; right:16px; top:13px; width:24px; height:24px; color:#44557a }
+.fit-popover .fit-compare > small:first-child { padding-right:24px }
+
+.crown-scale { padding:5px 5px 1px 0; color:#425778; font-size:14px; font-variant-numeric:tabular-nums }
+.scale-controls { position:relative; display:flex; justify-content:flex-end; align-items:center; height:38px; margin-bottom:3px }
+.scale-controls span {
+  position:absolute; width:74px; text-align:center; border-radius:4px; background:#e9ebef;
+  border:1px solid #c8ccd5; font-weight:600; font-size:13px; box-shadow:0 1px 3px #2030451a;
+  white-space:nowrap;
+}
+.scale-ramp b {
+  position:absolute; transform:translateX(-50%); top:-8px;
+  border:5px solid transparent; border-top-color:#425778; border-bottom:0;
+}
+.scale-controls label { display:flex; align-items:center; cursor:pointer; gap:9px; margin-right:10px }
+.scale-controls input[type=checkbox] { width:17px; height:17px; cursor:pointer; accent-color:var(--blue); margin:0 }
+.scale-ramp { display:flex; height:17px; position:relative }
+.scale-ramp i:first-of-type { background:linear-gradient(to right,#2377ff,#04dfe9); border-right:2px solid white }
+.crown-scale[aria-busy=true] .scale-ramp { opacity:.5 }
+.scale-ramp i:last-child { flex:1; background:linear-gradient(to right,#f10 0%,#ff0 50%,#008000) }
+.scale-ends {
+  margin-top:5px; padding-top:4px; display:flex; justify-content:space-between;
+  border-top:1px solid #95a1b5; position:relative;
+}
+.scale-ends::before,.scale-ends::after { content:''; position:absolute; top:0; width:1px; height:5px; background:#95a1b5 }
+.scale-ends::after { right:0 }
+.gap-end { display:grid; grid-template-columns:21px auto; align-items:center; margin-left:-9px }
+.gap-end output { grid-column:2; grid-row:1/3 }
+.gap-end button { height:14px; width:21px; color:#829abd }
+.gap-end button:hover { color:var(--blue) }
+.gap-end button::before { content:''; border:5px solid transparent; border-bottom-color:currentColor; border-top:0 }
+.gap-end button+button::before { transform:rotate(180deg) }
+
+@media (max-height:930px) {
+  .app .studio .crown-dock { --row:39px; --field:37px }
+  .crown-dock .trim-heading { padding-block:0 3px }
+  .crown-dock .crown-sculpt-grid button { height:46px }
+}
+@media (max-height:820px) {
+  .app .studio .crown-dock { --row:33px; --field:34px; gap:7px }
+  .crown-dock .crown-sculpt-grid { padding:2px 0 }
+  .crown-dock .crown-sculpt-grid button { height:43px; gap:3px }
+  .crown-dock .contact-action { height:30px }
+  .crown-scale { padding-block:0 }
+}
+@media (max-height:785px) {
+  .app .studio .crown-dock { --row:31px; --field:34px; top:12px; max-height:calc(100% - 16px) }
+  .app .studio .crown-dock .tool-body { padding-block:5px }
+  .crown-dock .trim-heading { padding-block:0 }
+}
+@media (max-height:740px) {
+  .app .studio .crown-dock { --row:29px; --field:32px }
+  .crown-dock .scale-controls { height:30px }
+  .crown-dock .fit-inputs .step-field button { height:25px }
+  .crown-dock .fit-inputs .fit-quick { height:29px }
+  .crown-dock .crown-sculpt-grid button { height:40px }
+}
+@media (max-width:760px) {
+  .app .studio .crown-dock { top:51px; max-height:calc(100% - 58px) }
+  .studio .fit-popover { top:10px; max-height:45%; right:18px }
+}
+@media (max-width:355px) {
+  .crown-dock .fit-inputs .step-field { font-size:12px }
+  .crown-dock .fit-inputs .step-field button { width:20px }
+  .crown-dock .trim-content { padding-inline:5px }
+  .crown-dock .crown-sculpt-grid { gap:5px }
+}

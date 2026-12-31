@@ -45,3 +45,37 @@ export function occlusionMap(values: Float32Array, threshold: number, nearOnly: 
   }
   return {colors, limit, valid, near, min:valid ? min : null};
 }
+
+export type GapScale = {low: number; high: number; proximal: boolean};
+
+// Display only. Never write the combined minimum back to the measured fields
+// used for occlusal statistics, contact fitting, or export.
+export function crownGapMap(opposing: Float32Array, scale: GapScale, mesial?: Float32Array, distal?: Float32Array) {
+  const n = opposing.length;
+  const near = scale.proximal && mesial?.length === n ? mesial : undefined;
+  const far = scale.proximal && distal?.length === n ? distal : undefined;
+  const values = near || far ? opposing.slice() : opposing;
+  const colors = new Float32Array(n * 3);
+  const high = Math.fround(scale.high);
+  for (let i = 0; i < n; i++) {
+    let v = opposing[i];
+    if (near || far) {
+      if (near && Number.isFinite(near[i]) && near[i] < 99 && (!Number.isFinite(v) || near[i] < v)) v = near[i];
+      if (far && Number.isFinite(far[i]) && far[i] < 99 && (!Number.isFinite(v) || far[i] < v)) v = far[i];
+      values[i] = v;
+    }
+    let r = 1, g = 0.95, b = 0.8;
+    if (Number.isFinite(v) && v <= high) {
+      if (v < 0) {
+        r = 0.015; g = Math.max(0.12, 1 - v / scale.low); b = 1;
+      } else {
+        const t = 2 * v / high;
+        r = Math.min(1, 2 - t); g = t <= 1 ? t : 1 - (t - 1) * 0.75; b = 0.01;
+      }
+    }
+    colors[3*i] = r;
+    colors[3*i+1] = g;
+    colors[3*i+2] = b;
+  }
+  return {values, colors};
+}

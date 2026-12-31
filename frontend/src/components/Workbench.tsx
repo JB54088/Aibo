@@ -77,8 +77,42 @@ const refineGlyphs: Partial<Record<Tool, ReactNode>> = {
   </>,
 };
 
+const crownGlyphs: Partial<Record<Tool, ReactNode>> = {
+  thickness: <>
+    <path d="M2 10Q2 6 7 8Q12 6 12 10L10 16Q9 18 8 14Q7 12 6 14Q5 18 4 16Z M14 3h7v18h-7zM14 6h4m-4 3h2m-2 3h4m-4 3h2m-2 3h4" />
+  </>,
+  occlusion: <>
+    <path fill="currentColor" stroke="none" d="M6 2Q8 1 8 6Q10 1 11 2L13 9Q13 12 8 10Q3 12 3 9L5 2ZM3 15Q3 12 8 14Q13 12 13 15L11 22Q10 23 8 18Q6 23 5 22Z"/>
+    <path d="M18 3v7m-2.5-4.5L18 3l2.5 2.5M18 21v-7m-2.5 4.5L18 21l2.5-2.5"/>
+  </>,
+  slice: <>
+    <path d="M12 5C6 1 1 5 4 11S5 21 8 21C10 21 9 14 12 14Z" fill="currentColor"/>
+    <path strokeDasharray="1 2" d="M12 2v20M12 5C18 1 23 5 20 11S19 21 16 21C14 21 15 14 12 14"/>
+  </>,
+  sculpt: <>
+    <path fill="currentColor" stroke="none" d="M7 14 18 3C21 0 24 4 21 7L10 17ZM6 15 9 18 2 22Z"/>
+    <path d="M8 22h14"/>
+  </>,
+  deform: <>
+    <path d="M12 4C5 1 2 5 5 11L7 20Q9 23 10 17Q12 11 14 17Q15 23 17 20L19 11C22 5 19 1 12 4Z"/>
+    <path d="M3 10C-3 18 27 18 21 10M18 9l3 1-1 3" strokeWidth="1.8"/>
+  </>,
+  channel: <path fill="currentColor" stroke="none" d="M5 2H19V5H5ZM7 7H17L16 19 12 23 8 19ZM4 9l16-3v2L4 11zm1 4 14-3v2L5 15zm1 4 12-3v2L6 19z"/>,
+};
+
+export function ContactIcon({side}: {side?: 'proximal'|'occlusal'}) {
+  return <svg width="19" height="19" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
+    <g transform={side === 'occlusal' ? 'rotate(90 9 9)' : undefined}>
+      <path d="M2 5Q2 2 5 3Q8 2 8 5L6.5 13 5 9 3.5 13ZM10 5Q10 2 13 3Q16 2 16 5L14.5 13 13 9 11.5 13Z"/>
+      <circle cx="9" cy="6" r="1.8" stroke="white" strokeWidth=".8"/>
+    </g>
+    <circle cx="17" cy="17" r="5" /><path d="M14 17h6" stroke="white" strokeWidth="1.6"/>
+  </svg>
+}
+
 export function ToolPanel({
   group, tool, select, open, children, direct, hasCrown, actions, collapse,
+  advanced, checkOptions, toggleCheckOptions,
   overview, detection, detect, detectionBody, undercut, groove, pendingTransform, refineOptions,
 }: {
   group: number;
@@ -90,6 +124,9 @@ export function ToolPanel({
   hasCrown: boolean;
   pendingTransform: boolean;
   actions: ReactNode;
+  advanced: boolean;
+  checkOptions: boolean;
+  toggleCheckOptions: () => void;
   refineOptions?: ReactNode;
   collapse: () => void;
   overview: boolean;
@@ -112,6 +149,8 @@ export function ToolPanel({
   const trim = !overview && group === 0;
   const detail = tool === 'export' || tool === 'result';
   const refining = trim && !detail;
+  const crown = !overview && !trim && !detail;
+  const advancedTool = tool === 'anatomy' || tool === 'shape' || tool === 'transform';
   const heading = (name: string, buttons?: ReactNode) => (
     <div className="trim-heading">
       <strong>{name}{refining && name === groups[0].name && refineOptions}</strong>
@@ -130,7 +169,11 @@ export function ToolPanel({
     <div key={t} className={active ? 'trim-item expanded' : 'trim-item'} title={reason || undefined}>
       <button type="button" className="trim-row" aria-expanded={active} disabled={!!reason}
         aria-label={tools[t]} onClick={click}>
-        {refining && refineGlyphs[t] ?
+        {crown && crownGlyphs[t] ?
+          <svg width="26" height="26" viewBox="0 0 24 24" fill="none" stroke="currentColor"
+            strokeWidth="1.35" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+            {crownGlyphs[t]}
+          </svg> : refining && refineGlyphs[t] ?
           <svg width="26" height="26" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
             {refineGlyphs[t]}
           </svg> : <Icon name={icons[t]} size={20} />}
@@ -141,11 +184,13 @@ export function ToolPanel({
       {active && <div className="trim-content">{body}</div>}
     </div>
   );
-  const detectors: Detector[] = trim ? ['occlusion'] : direct ? ['thickness', 'occlusion', 'slice']
+  const detectors: Detector[] = trim ? ['occlusion'] : direct || (crown && !checkOptions && detection !== 'contacts') ? ['thickness', 'occlusion', 'slice']
     : ['thickness', 'contacts', 'occlusion', 'slice'];
   const checks = (
     <section ref={checksRef} className="float-card tool-body check-card" aria-label="检测工具">
-      {heading('检测工具')}
+      {heading('检测工具', crown && <button type="button" aria-expanded={checkOptions}
+        className="brush-settings-toggle" title="邻接检测、动态咬合与统计" aria-label="检测设置"
+        onClick={toggleCheckOptions}><Icon name="sliders" size={16}/></button>)}
       {folded !== '检测工具' && detectors.map(t => row(t, detection === t, () => {
         setGrooveOpen(false);
         detect(detection === t ? null : t);
@@ -156,7 +201,7 @@ export function ToolPanel({
   );
   const editRow = (t: Tool) => row(t, tool === t, () => open(tool === t ? null : t), children);
   return (
-    <aside className={'right-dock trim-dock' + (refining ? ' refine-dock' : '')}
+    <aside className={'right-dock trim-dock' + (refining ? ' refine-dock' : crown ? ' crown-dock' : '')}
       aria-label={overview ? '工作台工具' : groups[group].name + '工具'}>
       {detail ? (
         <div className="float-card tool-body">
@@ -187,11 +232,10 @@ export function ToolPanel({
           {heading(groups[group].name, actions)}
           {folded !== groups[group].name && <>
             {(trim ? groups[0].sections[0][1] : groups[1].sections[1][1].slice(0, 3)).map(editRow)}
-            {!trim && <details className="extra-edit" open={tool === 'anatomy' || tool === 'shape' || tool === 'transform' || undefined}>
-              <summary>高级调整</summary>
+            {crown && (advanced || advancedTool) && <div className="extra-edit">
               {!direct && editRow('anatomy')}
               {!direct && editRow('shape')}{editRow('transform')}
-            </details>}
+            </div>}
           </>}
         </section>
         {trim && (tool === 'model' || (tool === 'margin' && detection === 'occlusion')) && checks}
@@ -231,10 +275,14 @@ export function BrushControls({radius, strength, setRadius, setStrength, model =
 }) {
   const prefix = model ? 'recon-' : 'sculpt-';
   return <>
-    <label className="brush-field">半径<input type="range" min="0.3" max={model ? 8 : 6} step="0.1"
+    <label className="brush-field"><span>半径</span><input type="range" min="0.3" max={model ? 8 : 6} step="0.1"
+      title={radius.toFixed(1)+' mm'} aria-valuetext={radius.toFixed(1)+' 毫米'}
+      style={{backgroundSize:100*(radius-0.3)/(model?7.7:5.7)+'% 100%'}}
       aria-label="笔刷半径" data-testid={prefix+'radius'} disabled={disabled} value={radius} onChange={e=>setRadius(+e.target.value)}/>
       <output>{radius.toFixed(1)} mm</output></label>
-    {!radiusOnly && <label className="brush-field">强度<input type="range" min="0.05" max="1" step="0.05"
+    {!radiusOnly && <label className="brush-field"><span>强度</span><input type="range" min="0.05" max="1" step="0.05"
+      title={Math.round(strength*100)+'%'} aria-valuetext={Math.round(strength*100)+'%'}
+      style={{backgroundSize:100*(strength-0.05)/0.95+'% 100%'}}
       aria-label="笔刷强度" data-testid={prefix+'strength'} disabled={disabled} value={strength} onChange={e=>setStrength(+e.target.value)}/>
       <output>{Math.round(strength*100)}%</output></label>}
   </>;

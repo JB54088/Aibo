@@ -43,12 +43,13 @@ import JawSimulator from './components/JawSimulator';
 import Requirements from './components/Requirements';
 import { CaseDetails, CaseRail } from './components/CaseDetails';
 import { Icon } from './components/Icon';
-import { occlusionMap } from './lib/occlusion';
+import { crownGapMap, occlusionMap, type GapScale } from './lib/occlusion';
+import { CrownGapScale } from './components/CrownGapScale';
 import {liveOverlay, type LiveRequest, type LiveOverlay} from './lib/liveContacts';
 import { displayMap, Profile, type SectionPlane } from './components/Inspection';
 import { deformationAxis, gestureAmount, operations, type ArapCommand, type ArapKind } from './lib/arap';
 import { brushMode, initialBrushSettings, maskOperation, profileKey, protectedVertices, type BrushKind } from './lib/crownBrush';
-import { Layer, Views, ToolPanel, MarginHelp, Stepper, BrushControls, BrushIcon, type Detector, type Tool } from './components/Workbench';
+import { Layer, Views, ToolPanel, MarginHelp, Stepper, BrushControls, BrushIcon, ContactIcon, type Detector, type Tool } from './components/Workbench';
 import { defaults, type Plan, exportPlan, calculationKey, crownGeometryKey, modelReview } from './lib/prescription';
 import {initialGuidance,type Excursion} from './lib/jawMotion';
 import {volumeText} from './features/model-builder/format';
@@ -327,6 +328,8 @@ export default function App() {
   const [overview,setOverview] = useState(false);
   const [detailsOpen,setDetailsOpen] = useState(false);
   const [nearOnly,setNearOnly] = useState(false);
+  const [checkOptions,setCheckOptions] = useState(false);
+  const [gapScale,setGapScale] = useState<GapScale>({low:-0.10,high:0.23,proximal:true});
   const [detection,setDetection] = useState<Detector|null>(null);
   const [drawing,setDrawing] = useState(false);
   const [drawnPlane,setDrawnPlane] = useState<SectionPlane|null>(null);
@@ -616,6 +619,7 @@ export default function App() {
 
   const pointCount = marginPoints ? Math.floor(marginPoints.length / 3) : 0;
   useEffect(() => { setBrushOptions(false); }, [tool, selected, importMode]);
+  useEffect(() => { setCheckOptions(false); }, [group, selected, importMode, overview]);
   const handles = useMemo(() => marginHandles(pointCount), [pointCount]);
   const handleCount = handles.length;
   useEffect(() => {
@@ -1412,7 +1416,7 @@ export default function App() {
       const move=refit && crownBuffers ? outerMovement(crownBuffers,
         crownOverride?.outerOffset ?? design.innerVertexCount,res.crown,res.innerVertexCount) : undefined;
       setComparison(move===undefined?undefined:{positions:res.crown.positions,move,transferred:res.transferredSculpt});
-      setFitExpanded(refit);
+      setFitExpanded(refit && fitExpanded);
       setFitView(null);
       setDesign(res);
       setMarginEditMode(false);
@@ -4126,7 +4130,7 @@ export default function App() {
   const currentSide=detection==='contacts'?review?.[contactSide]:null;
   const currentFlank=detection==='contacts'?design?.flankFaces?.[contactSide==='mesial'?0:1]:undefined;
   const neighborColors=useMemo(()=>contactOverlay(currentSide??null,+plan.proximal),[currentSide,plan.proximal]);
-  const fitVisible=tool==='sculpt'&&!detection&&!direct&&!maskMode&&!inOverview;
+  const fitVisible=tool==='sculpt'&&!detection&&!direct&&!maskMode&&!inOverview && toolsOpen && !wide;
   const fitMap=useMemo(()=>{
     if(tool==='export'&&!detection&&motionView&&crownReview?.paths){
       const path=crownReview.paths.find(p=>p.motion===motionView);
@@ -4134,8 +4138,8 @@ export default function App() {
     }
     if(tool==='export'&&!detection&&shadowView&&crownReview?.shadowValues&&crownBuffers)
       return shadowOverlay(crownReview.shadowValues,crownBuffers.positions,crownReview.shadow?.point);
-    return fitVisible?fitOverlay(fitView,crownReview,contactDraft,currentComparison?.move):null;
-  },[tool,detection,shadowView,motionView,crownBuffers,fitVisible,fitView,crownReview,contactDraft,currentComparison]);
+    return fitVisible && fitExpanded ? fitOverlay(fitView,crownReview,contactDraft,currentComparison?.move):null;
+  },[tool,detection,shadowView,motionView,crownBuffers,fitVisible,fitExpanded,fitView,crownReview,contactDraft,currentComparison]);
   const features=design && crownBuffers?.indices.length===design.crown.indices.length?
     design.features??[]:[];
   const featureColors=useMemo(()=>{
@@ -4173,8 +4177,16 @@ export default function App() {
   const liveMap=live && live.request===liveRequest && live.positions===measured &&
     (detection==='contacts' ? !review&&!reviewError : !currentHeat&&!heatStatus) ? live : undefined;
   const previewGap=liveMap?.request.side==='occlusion' ? liveMap : undefined;
-  const gaps = useMemo(() => currentHeat?.mode === 'occlusion' ?
-    occlusionMap(currentHeat.values,currentHeat.threshold,nearOnly) : previewGap,[currentHeat,nearOnly,previewGap]);
+  const compactGaps = editing && group === 1 && toolsOpen && !wide;
+  const useScale = compactGaps && !checkOptions && detection==='occlusion' && !prepCheck &&
+    !occlusionIssue && !heatStatus && (previewGap ? previewGap.valid>0 : !currentHeat || currentHeat.count>0);
+  const measuredGaps = previewGap?.values ?? currentHeat?.values;
+  const mesial = crownReview?.mesial?.values, distal = crownReview?.distal?.values;
+  const hasNeighbor = !!measuredGaps && (mesial?.length===measuredGaps.length || distal?.length===measuredGaps.length);
+  const scaleMap = useMemo(()=>useScale && measuredGaps
+    ? crownGapMap(measuredGaps,gapScale,mesial,distal) : null,[useScale,measuredGaps,gapScale,mesial,distal]);
+  const gaps = useMemo(() => !useScale && currentHeat?.mode === 'occlusion' ?
+    occlusionMap(currentHeat.values,currentHeat.threshold,nearOnly) : previewGap,[useScale,currentHeat,nearOnly,previewGap]);
   const occlusalSamples = gaps ? gaps.colors.length/3 -
     (prepCheck ? 0 : editCrown?.outerOffset ?? crownOverride?.outerOffset ?? design?.innerVertexCount ?? 0) : 0;
   const heatColors = gaps?.colors ?? currentHeat?.colors;
@@ -4224,11 +4236,12 @@ export default function App() {
       setView({id:9});
     }
   };
-  const readings = useMemo(() => fitMap?{values:fitMap.values,prep:false,checkFront:false}:
+  const readings = useMemo(() => scaleMap?{values:scaleMap.values,prep:false,checkFront:false}:
+    fitMap?{values:fitMap.values,prep:false,checkFront:false}:
     liveMap?{values:liveMap.values,prep:false,checkFront:inOverview && multiTooth}:
     currentSide?{values:currentSide.values,prep:false,checkFront:inOverview && multiTooth}:currentHeat && currentHeat.positions === measured ?
     {values:currentHeat.values,prep:prepCheck,checkFront:inOverview && multiTooth} : null,
-    [fitMap,liveMap,currentSide,currentHeat,measured,prepCheck,inOverview,multiTooth]);
+    [scaleMap,fitMap,liveMap,currentSide,currentHeat,measured,prepCheck,inOverview,multiTooth]);
   const sinkLine = useMemo(() => tool !== 'sink' ? null :
     appliedSink && sinkLayers[2] ? {points:appliedSink.after,applied:true} :
     preview && sinkLayers[1] ? {points:preview.points,applied:false} : null,
@@ -4236,7 +4249,6 @@ export default function App() {
   const mapLimit=currentHeat?.limit ?? (detection === 'thickness' ? Math.max(1,threshold*2) : Math.max(0.4,threshold));
   const nearLabel = threshold.toFixed(2);
   const updatingGaps = !gaps || (!previewGap && (heatBusy || geometryBusy));
-  const compactGaps = editing && group === 1 && toolsOpen && !wide;
   const gapDetails = !updatingGaps && gaps && <>
     <div className="gap-count">≤ {nearLabel} mm · {gaps.near.toLocaleString()} / {gaps.valid.toLocaleString()} 个测点</div>
     {occlusalSamples > 0 && <div className="gap-count">对颌 Z 轴投影 · 覆盖 {(100*gaps.valid/occlusalSamples).toFixed(1)}% · 无读数 {(occlusalSamples-gaps.valid).toLocaleString()} 点</div>}
@@ -4263,7 +4275,9 @@ export default function App() {
     </div>
     {!compactGaps && gapDetails}
   </>;
-  const inspectionPanel=detection==='contacts' ? <ContactPanel report={review} error={reviewError}
+  const inspectionPanel=useScale ? <CrownGapScale scale={gapScale} change={setGapScale}
+      available={hasNeighbor} estimated={!!crownReview?.flanks?.length} updating={!scaleMap || heatBusy || geometryBusy}/>
+    :detection==='contacts' ? <ContactPanel report={review} error={reviewError}
       preview={liveMap}
       showFlank={showFlank} toggleFlank={currentFlank?.length?()=>setShowFlank(!showFlank):undefined}
       side={contactSide} change={setContactSide} recheck={repeatReview} disabled={locked||!!pendingEdit}
@@ -4359,10 +4373,16 @@ export default function App() {
     sculptQueueRef.current.push({kind:'mask', op});
     void drainSculptQueue();
   };
-  const brushSettingsButton = tool === 'sculpt' && (editCrown || design) &&
-    <button type="button" aria-label="笔刷设置与保护" title="笔刷设置与保护" data-testid="brush-settings"
+  const brushSettingsButton = (editCrown || design) && <>
+    {tool==='sculpt' && editCrown && !editCrown.outerOffset && <details className="lining-warning">
+      <summary aria-label="未识别内冠分区" title="未识别内冠分区，请避开内壁和颈缘，编辑后复核壁厚。">!</summary>
+      <span>未识别内冠分区，请避开内壁和颈缘，编辑后复核壁厚。</span>
+    </details>}
+    <button type="button" aria-label={tool==='sculpt'?'笔刷设置与保护':'高级调整'}
+      title={tool==='sculpt'?'笔刷设置、区域保护与高级调整':'高级调整'} data-testid="brush-settings"
       aria-expanded={brushOptions} className="brush-settings-toggle"
-      disabled={strokeActive} onClick={()=>setBrushOptions(v=>!v)}><Icon name="sliders" size={16}/></button>;
+      disabled={strokeActive} onClick={()=>setBrushOptions(v=>!v)}><Icon name="sliders" size={16}/></button>
+  </>;
   const historyTools = tool === 'margin' || tool === 'sink' ? marginActions :
     tool === 'model' ? <div className="margin-actions">
       <button aria-label="撤销模型编辑" disabled={!reconCanUndo || locked} onClick={()=>void reconOp('undo')}><Icon name="undo"/></button>
@@ -4394,8 +4414,9 @@ export default function App() {
   // fields. Open surfaces remain estimates and cannot enable local cutting.
   const showGap = (view:'mesial'|'distal'|'antagonist') => {
     activateCheck(null);
-    setFitExpanded(true);
-    setFitView(view===fitView && !detection ? null : view);
+    const close=fitExpanded && view===fitView && !detection;
+    setFitExpanded(!close);
+    setFitView(close ? null : view);
   };
   const nearSide = crownReview?.mesial?.values ? 'mesial' : 'distal';
   const brushTools = [
@@ -4451,6 +4472,8 @@ export default function App() {
     </>}
   </>;
   const canAdapt = !!(review?.mesial || review?.distal) && !review?.flanks?.length;
+  const editMessage = tool==='sculpt' && !inOverview &&
+    (sculptStatus || (!detection && crownEditStatus));
   const showMissing =
     tool !== 'export' && tool !== 'result' && (group === 0 ? needTarget : !crownBuffers);
   const status =
@@ -4764,7 +4787,7 @@ export default function App() {
               focus={focus}
               flankFaces={showFlank?currentFlank:undefined}
               focusColors={currentHeat?.prep ? heatColors ?? null : focusColors ?? focus?.scanColors}
-              crownColors={fitMap?.colors??liveMap?.colors??neighborColors??featureColors??(currentHeat && !currentHeat.prep ? heatColors ?? null : null)}
+              crownColors={scaleMap?.colors??fitMap?.colors??liveMap?.colors??neighborColors??featureColors??(currentHeat && !currentHeat.prep ? heatColors ?? null : null)}
               sectionPlane={detection==='slice' ? drawnPlane??sectionPlane : null}
               onSectionMove={detection==='slice'&&!drawing ? setDrawnPlane : undefined}
               sectionMarks={detection==='slice' && sliceSegments ? sectionMarks : undefined}
@@ -5017,6 +5040,14 @@ export default function App() {
               </>}
             </aside>
           )}
+          {fitVisible && fitExpanded && design && <section className="float-card fit-popover" data-testid="gap-details"
+            aria-label="三维测距" onKeyDown={e=>{if(e.key==='Escape'){setFitExpanded(false);setFitView(null)}}}>
+            <button type="button" className="fit-close" aria-label="关闭三维测距"
+              onClick={()=>{setFitExpanded(false);setFitView(null)}}><Icon name="close" size={15}/></button>
+            <FitComparison report={crownReview} targets={contactDraft} dirty={contactDirty}
+              view={fitView} select={setFitView} move={currentComparison?.move}
+              transferred={currentComparison?.transferred} error={reviewError}/>
+          </section>}
           {!wide && toolsOpen && !inspectBoth && (
             <ToolPanel
               key={inOverview ? 'overview' : group}
@@ -5025,6 +5056,9 @@ export default function App() {
               direct={direct}
               select={chooseGroup}
               actions={historyTools}
+              advanced={brushOptions}
+              checkOptions={checkOptions}
+              toggleCheckOptions={()=>setCheckOptions(v=>!v)}
               refineOptions={!showMissing && (tool === 'margin' ? (
                 <button type="button" className="refine-settings" title="自动吸附、咬合检测与边缘线详情"
                   aria-label="边缘线详情" aria-expanded={marginExtras}
@@ -5800,10 +5834,12 @@ export default function App() {
                     </>
                   )}
                   {tool === 'sculpt' && (editCrown || design) && (
-                    <div className="transform-box" data-testid="sculpt-panel">
+                    <div className="transform-box sculpt-panel" data-testid="sculpt-panel">
                       {brushRow}
                       {brushSize}
                       {brushOptions && <div className="brush-advanced" data-testid="brush-options">
+                        <button className="line-action" data-testid="sculpt-toggle" disabled={locked}
+                          onClick={toggleSculptMode}>{sculptMode ? '暂停笔刷' : '开启雕刻笔刷'}</button>
                         {brushProfileControls}
                         <div className="switch-row protection-mode" role="group" aria-label="修改保护">
                           <button data-testid="brush-paint" disabled={locked} aria-pressed={maskMode==='paint' && sculptMode}
@@ -5819,7 +5855,6 @@ export default function App() {
                       {!brushOptions && maskMode && <p className="hint">当前工具 · {maskMode==='paint'?'涂保护':'擦保护'}</p>}
                       {protectionInfo}
                       {refineMode && <p className="hint">单击外冠，优化平缓、未保护区域的细长三角面。</p>}
-                      {editCrown && !editCrown.outerOffset && <p className="hint">未识别内冠分区，请避开内壁和颈缘，编辑后复核壁厚。</p>}
                       {!direct && design && <>
                         <fieldset className="fit-inputs" disabled={locked || !!maskMode}>
                           <Stepper label="邻接距离" value={+contactDraft.proximal} min={-0.5} max={1}
@@ -5827,38 +5862,22 @@ export default function App() {
                           <button className="fit-quick" type="button" title="查看邻接距离，展开后可切换近中与远中"
                             aria-label="查看邻接距离" disabled={!crownReview?.[nearSide]?.values}
                             aria-pressed={fitVisible && (fitView==='mesial'||fitView==='distal')}
-                            onClick={()=>showGap(fitView==='distal'?'distal':nearSide)}><Icon name="inspect" size={15}/></button>
+                            onClick={()=>showGap(fitView==='distal'?'distal':nearSide)}><ContactIcon side="proximal"/></button>
                           <Stepper label="静态咬合距离" value={+contactDraft.occlusal} min={-0.5} max={2}
                             change={n=>setContactDraft(d=>({...d,occlusal:n.toFixed(2)}))}/>
                           <button className="fit-quick" type="button" title="查看静态咬合距离"
                             aria-label="查看静态咬合距离" disabled={!crownReview?.opposingValues}
                             aria-pressed={fitVisible && fitView==='antagonist'}
-                            onClick={()=>showGap('antagonist')}><Icon name="inspect" size={15}/></button>
+                            onClick={()=>showGap('antagonist')}><ContactIcon side="occlusal"/></button>
                         </fieldset>
-                        <button className="line-action" data-testid="apply-contact"
+                        <button className="line-action contact-action" data-testid="apply-contact"
+                          title={!contactDirty && !canAdapt ? '缺少可靠邻牙分区，已暂停自动调整。可修改目标间距重新拟合。'
+                            : contactDirty ? '按新间距重新拟合并保留雕刻' : '按当前目标间距调整邻接和咬合，保留壁厚和保护区域约束'}
                           disabled={locked || !!maskMode || (contactDirty ? !!designDisabled : !!pendingEdit || !canAdapt)}
                           onClick={contactDirty ? redoContact : ()=>void applyLocalEdit()}>
-                          {contactDirty?'应用间距并保留编辑':'按目标调整邻接与咬合'}
+                          <ContactIcon/>{contactDirty?'应用间距并保留编辑':'按目标调整接触点'}
                         </button>
-                        {!contactDirty && !canAdapt && <small>缺少可靠邻牙分区时暂停自动调整，可修改目标间距重新拟合。</small>}
-                        {crownEditStatus && <p role="status">{crownEditStatus}</p>}
-                        {fitVisible && <details className="brush-advanced" data-testid="gap-details"
-                          open={fitExpanded} onToggle={event=>{
-                            const open=event.currentTarget.open;
-                            setFitExpanded(open);
-                            if(!open)setFitView(null);
-                          }}>
-                          <summary>三维测距{contactDirty?' · 目标待应用':reviewError?' · 复测异常':
-                            currentComparison?.transferred?' · 已迁移雕刻':crownReview?.flanks?.length?' · 局部估计':''}</summary>
-                          <FitComparison report={crownReview} targets={contactDraft} dirty={contactDirty}
-                            view={fitView} select={setFitView} move={currentComparison?.move}
-                            transferred={currentComparison?.transferred} error={reviewError}/>
-                        </details>}
                       </>}
-                      <button className="brush-state" data-testid="sculpt-toggle" disabled={locked}
-                        onClick={toggleSculptMode}>{sculptMode ? '暂停笔刷' : '开启雕刻笔刷'} · <span data-testid="sculpt-state">
-                        已雕刻 {sculptSteps + (crownOverride?.brushSteps.length ?? 0)} 笔</span></button>
-                      {sculptStatus && <p className="warn-box" data-testid="sculpt-status">{sculptStatus}</p>}
                     </div>
                   )}
 
@@ -6012,6 +6031,10 @@ export default function App() {
           {!wide && !toolsOpen && detection==='occlusion' && <div className="occlusion-float float-card">
             <strong>咬合检测</strong>
             <div className="inspect-body">{occlusionSummary}</div>
+          </div>}
+          {!status && editMessage && <div role="status" className="notice" data-testid={sculptStatus?'sculpt-status':'crown-edit-status'}>
+            {editMessage}
+            <button type="button" onClick={()=>sculptStatus?setSculptStatus(null):setCrownEditStatus(null)}>关闭</button>
           </div>}
           {status && (
             <div role="status" className={'notice ' + (locked ? 'working' : '')}>

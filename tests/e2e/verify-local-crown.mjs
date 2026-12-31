@@ -163,6 +163,7 @@ try {
     await button('雕刻').click()
   }
   await checkSection(page)
+  await button('检测设置').click()
   if(process.env.AIBO_CHECK_PATHS){
     await button('邻接检测').click()
     await id('flank-map').click()

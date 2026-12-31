@@ -9,6 +9,7 @@ import './styles/inspection.css';
 import './styles/refineWorkspace.css';
 import './styles/scanLayers.css';
 import './styles/caseDetails.css';
+import './styles/crownDock.css';
 
 createRoot(document.getElementById('root')!).render(
   <StrictMode>
