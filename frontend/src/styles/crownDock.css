@@ -1,6 +1,10 @@
 /* Match the edit rail without resizing the scan, overview, or export panels. */
-.app .studio:has(.crown-dock) { --right:min(324px,calc(100vw - 34px)) }
+.app .studio:has(.crown-dock) {
+  /* Keep the same 325 / 1920 share at both 100% and 125% desktop scaling. */
+  --right:clamp(260px,calc(100vw * 325 / 1920),325px);
+}
 .app .studio .crown-dock {
+  container:crown-rail / inline-size;
   --blue:#5280ff;
   --row:44px;
   --field:43px;
@@ -148,13 +152,29 @@
   .crown-dock .fit-inputs .fit-quick { height:29px }
   .crown-dock .crown-sculpt-grid button { height:40px }
 }
+@media (min-width:1000px) {
+  .app .studio .crown-dock { right:clamp(16px,1.04vw,20px) }
+}
 @media (max-width:760px) {
+  .app .studio:has(.crown-dock) { --right:min(324px,calc(100vw - 34px)) }
   .app .studio .crown-dock { top:51px; max-height:calc(100% - 58px) }
   .studio .fit-popover { top:10px; max-height:45%; right:18px }
 }
-@media (max-width:355px) {
-  .crown-dock .fit-inputs .step-field { font-size:12px }
-  .crown-dock .fit-inputs .step-field button { width:20px }
-  .crown-dock .trim-content { padding-inline:5px }
-  .crown-dock .crown-sculpt-grid { gap:5px }
+@container crown-rail (max-width:305px) {
+  .studio .crown-dock .tool-body { padding-inline:6px }
+  .crown-dock .trim-heading { font-size:14px }
+  .crown-dock .trim-heading button { width:29px }
+  .app .studio .crown-dock .trim-row { font-size:12px; padding-inline:9px; gap:9px }
+  .crown-dock .trim-row svg:first-child { width:22px; height:22px }
+  .crown-dock .trim-content { padding-inline:8px }
+  .crown-dock .crown-sculpt-grid { gap:7px }
+  .crown-dock .crown-sculpt-grid button { font-size:12px; gap:3px }
+  .crown-dock .fit-inputs { grid-template-columns:minmax(0,1fr) 25px; column-gap:4px }
+  .crown-dock .fit-inputs .fit-quick { width:25px }
+  .crown-dock .fit-inputs .step-field, .crown-dock .sculpt-panel > .brush-field,
+  .crown-dock .step-field input[type=number], .crown-dock .contact-action, .crown-scale { font-size:12px }
+  .crown-dock .fit-inputs .step-field button { width:22px; font-size:16px }
+  .crown-dock .fit-inputs .step-field small { margin-right:3px; font-size:10px }
+  .crown-dock .scale-controls label { gap:5px; margin-right:3px }
+  .crown-dock .scale-controls span { font-size:12px }
 }
