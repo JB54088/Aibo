@@ -122,7 +122,11 @@
 .brush-grid button[aria-pressed=true] { color:#416ffd; border-color:#557fff }
 .crown-sculpt-grid button { align-items:center; min-width:0; white-space:nowrap; letter-spacing:-.3px }
 .crown-sculpt-grid button[aria-pressed=true],.line-action.refine-patch[aria-pressed=true] { background:#edf3ff; border-color:#557fff }
-.crown-sculpt-grid button:nth-last-child(-n+2)[aria-pressed=true] { background:#f4efff; border-color:#9269e5; color:#7541c7 }
+.brush-advanced .crown-sculpt-grid button:nth-last-child(-n+2)[aria-pressed=true] { background:#f4efff; border-color:#9269e5; color:#7541c7 }
+.brush-advanced { margin:4px 0 8px; border-bottom:1px solid #e4eaf5; padding-bottom:5px }
+.brush-advanced summary { cursor:pointer; padding:5px 0; font-size:12px; color:#607699 }
+.brush-advanced[open] summary { color:#315cde }
+.brush-advanced .line-action[aria-pressed=true] { background:#edf3ff; color:#315cde }
 .mask-controls { display:grid; grid-template-columns:1.35fr repeat(4,1fr); gap:4px; padding:4px 0 }
 .mask-controls button { display:flex; align-items:center; justify-content:center; gap:4px; font-size:12px; color:#526583; background:#fff; border:1px solid #dce2ed; border-radius:5px; padding:5px 0; white-space:nowrap }
 .mask-controls button i { width:7px; height:7px; border-radius:50%; background:#bec7d8 }

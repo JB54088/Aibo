@@ -43,7 +43,13 @@
 .crown-findings small { display:block; color:#526483; font-size:inherit }
 .crown-findings summary { cursor:pointer; margin-top:3px }
 .fit-compare { margin:6px 0; padding:8px; gap:4px; background:#f4f7fc; border-radius:8px }
-.fit-inputs { min-width:0; padding:0; border:0; margin:0 }
+.fit-inputs { min-width:0; padding:0; border:0; margin:0; display:grid; grid-template-columns:minmax(0,1fr) 26px; column-gap:4px; align-items:center }
+.fit-inputs .step-field { gap:2px }
+.fit-inputs .step-field>div { max-width:62%; flex:1 }
+.fit-inputs .step-field button { width:21px }
+.fit-inputs .step-field input[type=number] { min-width:0; width:100%; flex:1 }
+.fit-inputs .fit-quick { display:grid; place-items:center; width:26px; height:28px; border-radius:5px; border:1px solid #d7dfee; color:#52688a; background:white }
+.fit-inputs .fit-quick[aria-pressed=true] { color:#315cde; background:#edf3ff; border-color:#557fff }
 .fit-compare .fit-columns {
   display:grid; grid-template-columns: .8fr repeat(3,1fr); text-align:right; padding:4px;
   font:inherit; color:inherit; border:1px solid transparent; background:transparent; width:100%;

@@ -660,6 +660,9 @@ const SCULPT_HISTORY_LIMIT: usize = 100;
 
 /// 外冠局部雕刻的辅助数据（首次雕刻时惰性构建；牙冠重新装配后作废重建）。
 struct SculptData {
+    // The same sparse entry travels between undo and redo. Never replay
+    // mouse input against different ray hits or round a restored position.
+    redo: Vec<(Vec<(u32, DVec3)>, f64)>,
     closed: bool,
     surface: brush::Surface,
     /// 外冠顶点（局部索引）到内表面的最近距离（毫米）。
@@ -1729,6 +1732,7 @@ impl MarginTracerHandle {
         let base_positions = cache.built.mesh.positions[offset..].to_vec();
         let base_min_thickness = cache.built.report.min_thickness;
         cache.sculpt = Some(SculptData {
+            redo: Vec::new(),
             closed: cache.built.mesh.is_closed(),
             surface: brush::Surface::new(
                 &cache.built.mesh,
@@ -2307,8 +2311,12 @@ impl MarginTracerHandle {
         self.apply_brush_crown(
             hit_x, hit_y, hit_z, dx, dy, dz, radius, strength, mode, options,
         )?;
-        let cache = self.crown_cache.as_ref().unwrap();
-        let data = cache.sculpt.as_ref().unwrap();
+        self.brush_snapshot()
+    }
+
+    pub fn brush_snapshot(&self) -> Result<SculptUpdate, JsValue> {
+        let cache = self.crown_cache.as_ref().ok_or_else(|| JsValue::from_str("未生成牙冠"))?;
+        let data = cache.sculpt.as_ref().ok_or_else(|| JsValue::from_str("没有可提交的笔画"))?;
         let (positions, normals) = data.surface.buffers();
         Ok(SculptUpdate {
             positions,
@@ -2317,6 +2325,18 @@ impl MarginTracerHandle {
             crown_closed: data.closed,
             crown_triangle_count: cache.built.mesh.triangle_count() as u32,
         })
+    }
+
+    /// Send only the changed vertices during a stamp stroke. The full result
+    /// is still available at release, including authoritative thickness.
+    pub fn brush_delta(&mut self, mode:u8, sample:&[f64]) -> Result<Vec<u32>,JsValue> {
+        if !(1..=5).contains(&mode) || sample.len()<10
+            || !self.crown_cache.as_ref().is_some_and(|c| c.stroke_active) {
+            return Err(JsValue::from_str("雕刻笔画或参数无效"));
+        }
+        self.apply_brush_crown(sample[0],sample[1],sample[2],sample[3],sample[4],sample[5],
+            sample[6],sample[7],mode,&sample[8..])?;
+        Ok(self.crown_cache.as_ref().unwrap().sculpt.as_ref().unwrap().surface.patch())
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2393,33 +2413,37 @@ impl MarginTracerHandle {
             for (v, p, proposed) in proposals {
                 let i = v as usize - offset;
                 let normal = sculpt.surface.normal(&cache.built.mesh, v);
-                if point_polyline_distance(p, margin) < SCULPT_LOCK_DISTANCE_MM {
+                if sculpt.surface.margin_band.distance(p, SCULPT_LOCK_DISTANCE_MM) < SCULPT_LOCK_DISTANCE_MM {
                     continue;
                 }
                 // Clamp the step before testing thickness. Otherwise a single large
                 // drag could pass through the lining and land beyond the opposite wall.
                 let delta = (proposed - p).clamp_length_max(0.8 * sculpt.vertex_thickness[i]);
                 // 目标位置相对要求厚度的余量（>= 0 表示满足厚度要求）。
-                let slack = |q: DVec3| -> f64 {
+                let slack = |q: DVec3| -> Option<(f64, f64)> {
                     match bvh.closest_point(inner_mesh, q) {
                         Some(c) => {
-                            let required = params.required_thickness(c.point, normal, axis, margin);
-                            c.distance - required
+                            let required = sculpt.surface.margin_band.required(
+                                &params, c.point, normal, axis, margin,
+                            );
+                            Some((c.distance - required, c.distance))
                         }
-                        None => 0.0,
+                        None => None,
                     }
                 };
                 let mut target = p + delta;
-                if slack(target) < 0.0 {
-                    if slack(p) < 0.0 {
+                let Some((room, mut thickness)) = slack(target) else { continue; };
+                if room < 0.0 {
+                    if slack(p).is_none_or(|(s, _)| s < 0.) {
                         continue;
                     }
                     // 沿位移方向二分回退，找到仍满足厚度要求的最大比例。
                     let (mut lo, mut hi) = (0.0_f64, 1.0_f64);
                     for _ in 0..10 {
                         let mid = 0.5 * (lo + hi);
-                        if slack(p + delta * mid) >= 0.0 {
+                        if let Some((s, d)) = slack(p + delta * mid) && s >= 0.0 {
                             lo = mid;
+                            thickness = d;
                         } else {
                             hi = mid;
                         }
@@ -2432,7 +2456,7 @@ impl MarginTracerHandle {
                 if target.distance(p) < 1e-7 {
                     continue;
                 }
-                moved.push((i, p, target));
+                moved.push((i, p, target, thickness));
             }
             moved
         };
@@ -2453,7 +2477,7 @@ impl MarginTracerHandle {
         let offset = cache.outer_offset;
         let global_moves: Vec<_> = moved
             .iter()
-            .map(|&(i, old, target)| ((offset + i) as u32, old, target))
+            .map(|&(i, old, target, _)| ((offset + i) as u32, old, target))
             .collect();
         cache
             .sculpt
@@ -2463,19 +2487,16 @@ impl MarginTracerHandle {
             .apply_checked(&mut cache.built.mesh, &global_moves)
             .map_err(|why| JsValue::from_str(&why))?;
         let undo_entry: Vec<_> = global_moves.iter().map(|&(i, old, _)| (i, old)).collect();
-        let bvh = &cache.inner_bvh;
-        let inner_mesh = &cache.inner.mesh;
         let sculpt = cache.sculpt.as_mut().unwrap();
-        for &(i, _, target) in &moved {
-            if let Some(c) = bvh.closest_point(inner_mesh, target) {
-                sculpt.vertex_thickness[i] = c.distance;
-            }
+        sculpt.redo.clear();
+        // Commit the distance already measured at the accepted coordinate,
+        // only after fold / intersection checks have succeeded.
+        for &(i, _, _, distance) in &moved {
+            sculpt.vertex_thickness[i] = distance;
         }
-        let vertex_min = sculpt
-            .vertex_thickness
-            .iter()
-            .copied()
-            .fold(f64::INFINITY, f64::min);
+        // Include unchanged vertices, including the first dab after loading
+        // a crown whose original report only sampled part of the lining.
+        let vertex_min = sculpt.vertex_thickness.iter().copied().fold(f64::INFINITY, f64::min);
         cache.built.report.min_thickness = cache
             .built
             .report
@@ -2525,23 +2546,39 @@ impl MarginTracerHandle {
 
     /// 任务 6：撤销上一步局部雕刻（恢复该笔受影响的顶点位置与厚度）。
     pub fn undo_sculpt(&mut self) -> Result<DesignResult, JsValue> {
+        self.swap_sculpt_step(false)
+    }
+
+    pub fn can_redo_sculpt(&self) -> bool {
+        self.crown_cache.as_ref().and_then(|c| c.sculpt.as_ref())
+            .is_some_and(|data| !data.redo.is_empty())
+    }
+
+    pub fn redo_sculpt(&mut self) -> Result<DesignResult, JsValue> {
+        self.swap_sculpt_step(true)
+    }
+
+    fn swap_sculpt_step(&mut self, redo: bool) -> Result<DesignResult, JsValue> {
         if self.crown_cache.is_none() {
             return Err(JsValue::from_str("请先生成内表面与牙冠"));
         }
         Self::ensure_sculpt_data(self.crown_cache.as_mut().unwrap());
         let cache = self.crown_cache.as_mut().unwrap();
-        let Some(entry) = cache.undo.pop() else {
-            return Err(JsValue::from_str("没有可撤销的雕刻步骤"));
+        let sculpt = cache.sculpt.as_mut().unwrap();
+        let (mut entry, prior_min) = if redo {
+            sculpt.redo.pop().ok_or_else(|| JsValue::from_str("没有可重做的笔画"))?
+        } else {
+            let entry = cache.undo.pop().ok_or_else(|| JsValue::from_str("没有可撤销的雕刻步骤"))?;
+            (entry, cache.built.report.min_thickness)
         };
         cache.stroke_active = false;
         cache.stroke_entry_open = false;
         let offset = cache.outer_offset;
-        for (gi, old) in &entry {
-            cache.built.mesh.positions[*gi as usize] = *old;
+        for (gi, old) in &mut entry {
+            std::mem::swap(&mut cache.built.mesh.positions[*gi as usize], old);
         }
         let bvh = &cache.inner_bvh;
         let inner_mesh = &cache.inner.mesh;
-        let sculpt = cache.sculpt.as_mut().unwrap();
         sculpt.surface.end_deformation();
         for (gi, _) in &entry {
             let local = *gi as usize - offset;
@@ -2553,12 +2590,19 @@ impl MarginTracerHandle {
         sculpt
             .surface
             .refit(&cache.built.mesh, entry.iter().map(|x| x.0));
-        if cache.undo.is_empty()
+        if redo {
+            cache.undo.push(entry);
+        } else if cache.undo.is_empty()
             && cache.built.mesh.positions[offset..] == sculpt.base_positions
             && let Some((report, gap)) = sculpt.refit_summary.take()
         {
+            // Reverting a prescription transfer also changes the contact
+            // report. Position-only redo must not cross this boundary.
+            sculpt.redo.clear();
             self.prescription.report = report;
             self.prescription.shadow_gap = gap;
+        } else {
+            sculpt.redo.push((entry, prior_min));
         }
         let vertex_min = sculpt
             .vertex_thickness
@@ -2566,6 +2610,9 @@ impl MarginTracerHandle {
             .copied()
             .fold(f64::INFINITY, f64::min);
         cache.built.report.min_thickness = sculpt.base_min_thickness.min(vertex_min);
+        if redo {
+            cache.built.report.min_thickness = cache.built.report.min_thickness.min(prior_min);
+        }
         self.design_result_from_cache()
     }
 
@@ -2578,6 +2625,7 @@ impl MarginTracerHandle {
         let cache = self.crown_cache.as_mut().unwrap();
         let offset = cache.outer_offset;
         let sculpt = cache.sculpt.as_mut().unwrap();
+        sculpt.redo.clear();
         if cache.undo.is_empty() && cache.built.mesh.positions[offset..] == sculpt.base_positions {
             return self.design_result_from_cache();
         }
@@ -2747,6 +2795,7 @@ pub struct CrownEditor {
     original_mesh: Arc<TriMesh>,
     /// 撤销栈：顶点编辑记录坐标快照，拓扑编辑（螺丝通道）记录整网格快照。
     undo: Vec<tools::CrownUndo>,
+    redo: Vec<Vec<(u32, DVec3)>>,
     adjacency: Option<Vec<Vec<u32>>>,
     brush_surface: Option<brush::Surface>,
     paint: brush::Mask,
@@ -2767,6 +2816,7 @@ pub fn make_crown_editor(mesh: &ImportedMesh) -> Result<CrownEditor, JsValue> {
     let original_mesh = Arc::clone(&mesh.mesh);
     let closed = mesh.mesh.is_closed();
     Ok(CrownEditor {
+        redo: Vec::new(),
         original_guard: None,
         original_offset: mesh.partition.map_or(0, |p| p.offset),
         original_ids: true,
@@ -2835,10 +2885,7 @@ impl CrownEditor {
         if entry.is_empty() {
             return;
         }
-        self.undo.push(tools::CrownUndo::Verts(entry));
-        if self.undo.len() > SCULPT_HISTORY_LIMIT {
-            self.undo.remove(0);
-        }
+        self.record_undo(tools::CrownUndo::Verts(entry));
     }
 
     /// 开始一笔编辑（按下）——同一笔内的多次笔刷调用合并为一条撤销记录。
@@ -2935,6 +2982,38 @@ impl CrownEditor {
         options: &[f64],
         with_indices: bool,
     ) -> Result<EditMeshResult, JsValue> {
+        self.apply_brush_edit(mode, x, y, z, dx, dy, dz, radius, strength, options, with_indices)?;
+        Ok(self.edit_result(with_indices))
+    }
+
+    pub fn brush_delta(&mut self, mode:u8, sample:&[f64]) -> Result<Vec<u32>,JsValue> {
+        if !(1..=5).contains(&mode) || sample.len()<10 || !self.stroke_active {
+            return Err(JsValue::from_str("雕刻笔画或参数无效"));
+        }
+        self.apply_brush_edit(mode,sample[0],sample[1],sample[2],sample[3],sample[4],sample[5],
+            sample[6],sample[7],&sample[8..],false)?;
+        Ok(self.brush_surface.as_ref().unwrap().patch())
+    }
+
+    pub fn brush_snapshot(&self) -> EditMeshResult {
+        self.edit_result(false)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn apply_brush_edit(
+        &mut self,
+        mode: u8,
+        x: f64,
+        y: f64,
+        z: f64,
+        dx: f64,
+        dy: f64,
+        dz: f64,
+        radius: f64,
+        strength: f64,
+        options: &[f64],
+        with_indices: bool,
+    ) -> Result<(), JsValue> {
         let profile = brush::Profile::parse(options).map_err(JsValue::from_str)?;
         let hit = DVec3::new(x, y, z);
         let delta = DVec3::new(dx, dy, dz);
@@ -2951,7 +3030,7 @@ impl CrownEditor {
             return Err(JsValue::from_str("牙冠网格为空，无法编辑"));
         }
         if mode == 0 && !profile.is_arap() && delta.length() < 1e-9 {
-            return Ok(self.edit_result(with_indices));
+            return Ok(());
         }
         let mut moved = self.brush_moves(brush::Stamp {
             profile,
@@ -2968,12 +3047,12 @@ impl CrownEditor {
         }
         if moved.is_empty() {
             if profile.is_release(delta) && self.stroke_entry_open {
-                return Ok(self.edit_result(with_indices));
+                return Ok(());
             }
             if self.shell.is_some() || !with_indices {
                 return Err(JsValue::from_str("此处为受保护区域或没有有效位移"));
             }
-            return Ok(self.result());
+            return Ok(());
         }
         self.brush_surface
             .as_mut()
@@ -2981,7 +3060,7 @@ impl CrownEditor {
             .apply_checked(&mut self.mesh, &moved)
             .map_err(|why| JsValue::from_str(&why))?;
         self.commit_stroke(&moved);
-        Ok(self.edit_result(with_indices))
+        Ok(())
     }
 
     fn commit_stroke(&mut self, moved: &[(u32, DVec3, DVec3)]) {
@@ -3082,15 +3161,19 @@ impl CrownEditor {
         self.stroke_entry_open = false;
         self.brush_surface = None;
         self.imported_guard = None;
+        if !matches!(&entry, tools::CrownUndo::Verts(_)) {
+            self.redo.clear();
+        }
         match entry {
             tools::CrownUndo::Pose(list, guard) => {
                 self.shell = Some(*guard);
                 for (i,p) in list { self.mesh.positions[i as usize] = p; }
             }
-            tools::CrownUndo::Verts(list) => {
-                for (i, old) in list {
-                    self.mesh.positions[i as usize] = old;
+            tools::CrownUndo::Verts(mut list) => {
+                for (i, old) in &mut list {
+                    std::mem::swap(&mut self.mesh.positions[*i as usize], old);
                 }
+                self.redo.push(list);
             }
             tools::CrownUndo::Edges(faces) => {
                 for (i, face) in faces { self.mesh.triangles[i] = face; }
@@ -3106,6 +3189,23 @@ impl CrownEditor {
                 self.adjacency = None;
             }
         }
+        Ok(self.result())
+    }
+
+    pub fn can_redo(&self) -> bool {
+        !self.redo.is_empty()
+    }
+
+    pub fn redo(&mut self) -> Result<EditMeshResult, JsValue> {
+        let mut entry = self.redo.pop().ok_or_else(|| JsValue::from_str("没有可重做的笔画"))?;
+        self.stroke_active = false;
+        self.stroke_entry_open = false;
+        self.brush_surface = None;
+        self.imported_guard = None;
+        for (i, old) in &mut entry {
+            std::mem::swap(&mut self.mesh.positions[*i as usize], old);
+        }
+        self.undo.push(tools::CrownUndo::Verts(entry));
         Ok(self.result())
     }
 
@@ -3132,6 +3232,7 @@ impl CrownEditor {
         self.closed = self.mesh.is_closed();
         self.adjacency = None;
         self.undo.clear();
+        self.redo.clear();
         self.stroke_active = false;
         self.stroke_entry_open = false;
         self.result()

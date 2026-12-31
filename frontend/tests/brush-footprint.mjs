@@ -3,6 +3,35 @@ import test from 'node:test';
 import { BufferGeometry, Float32BufferAttribute, MeshStandardMaterial, ShaderLib, Vector3 } from 'three';
 import { BrushFootprint } from '../src/viewer/BrushFootprint.ts';
 import { BrushPreview } from '../src/viewer/BrushPreview.ts';
+import { applyBrushPatches, updateCrownBuffers } from '../src/viewer/CrownBuffers.ts';
+
+test('multiple streamed patches update local normals and never mutate a saved crown',()=>{
+  const g=mesh([0,0,0, 1,0,0, 0,1,0],[0,1,2]);
+  g.computeBoundingSphere();
+  const xyz=g.attributes.position.array, normals=g.attributes.normal.array;
+  const stamp=new Uint32Array(7);
+  stamp[0]=1;
+  const values=new Float32Array(stamp.buffer);
+  values.set([1,0,2,0,1,0],1);
+  applyBrushPatches(g,[stamp]);
+  const working=g.attributes.position.array;
+  assert.notEqual(working,xyz);
+  assert.equal(working[5],2);
+  assert.equal(xyz[5],0);
+  assert.equal(normals[4],0);
+  assert.equal(g.attributes.normal.getY(1),1);
+  assert(g.boundingSphere.containsPoint(new Vector3(1,0,2)));
+  values[3]=3;
+  applyBrushPatches(g,[stamp,stamp]);
+  assert.equal(g.attributes.position.array,working);
+  assert.equal(working[5],3);
+  const committed=working.slice();
+  updateCrownBuffers(g,committed,g.attributes.normal.array.slice(),false);
+  values[3]=4;
+  applyBrushPatches(g,[stamp]);
+  assert.equal(committed[5],3);
+  assert.equal(g.attributes.position.getZ(1),4);
+});
 
 test('surface brush preview, connected sheet, edit refresh and inner partition', () => {
   const geometry = new BufferGeometry();

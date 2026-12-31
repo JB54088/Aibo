@@ -8,8 +8,10 @@ mod rbf;
 mod relief;
 mod mask;
 pub(super) use mask::Mask;
+mod margin_band;
+pub(super) use margin_band::MarginBand;
 
-use super::{Bvh, DVec3, SCULPT_LOCK_DISTANCE_MM, TriMesh, point_polyline_distance};
+use super::{Bvh, DVec3, SCULPT_LOCK_DISTANCE_MM, TriMesh};
 use dentcraft_mesh::VertexAdjacency;
 use std::cmp::Reverse;
 use std::collections::{BinaryHeap, HashMap, HashSet};
@@ -199,9 +201,13 @@ fn falloff(t: f64) -> f64 {
 }
 
 pub(super) struct Surface {
+    pub(super) margin_band: MarginBand,
+    // All changed positions and the one-ring whose normals changed.
+    updated: Vec<u32>,
     // O(1) candidate deduplication for BVH traversals. Reuse these buffers
     // across dabs rather than allocating a table per edited vertex.
-    touched: Vec<bool>,
+    // One-based slot in the current patch. Zero denotes a stationary face.
+    touched: Vec<u32>,
     move_index: Vec<u32>,
     deformation: Option<deformation::Stroke>,
     pull: Option<rbf::Pull>,
@@ -222,6 +228,7 @@ pub(super) struct Surface {
 
 impl Surface {
     pub fn new(mesh: &TriMesh, offset: usize, margin: &[DVec3], anchors: &[usize]) -> Self {
+        let margin_band = MarginBand::new(margin);
         let adjacency = mesh.vertex_adjacency();
         let mut mask = vec![0.; mesh.vertex_count()];
         for (i, weight) in mask.iter_mut().enumerate().skip(offset) {
@@ -236,7 +243,7 @@ impl Surface {
             *weight = if margin.is_empty() {
                 1.
             } else {
-                let distance = point_polyline_distance(mesh.positions[i], margin);
+                let distance = margin_band.distance(mesh.positions[i], SCULPT_LOCK_DISTANCE_MM + 0.5);
                 smooth((distance - SCULPT_LOCK_DISTANCE_MM) / 0.5)
             };
         }
@@ -252,7 +259,9 @@ impl Surface {
             }
         }
         Self {
-            touched: vec![false; mesh.triangle_count()],
+            margin_band,
+            updated: Vec::new(),
+            touched: vec![0; mesh.triangle_count()],
             move_index: vec![u32::MAX; mesh.vertex_count()],
             deformation: None,
             pull: None,
@@ -281,6 +290,18 @@ impl Surface {
         (self.positions.clone(), self.normals.clone())
     }
 
+    pub(super) fn patch(&self) -> Vec<u32> {
+        // Keep indices lossless even on meshes with > 2^24 vertices.
+        let mut words = Vec::with_capacity(7 * self.updated.len());
+        for &v in &self.updated {
+            let k = 3 * v as usize;
+            words.push(v);
+            words.extend(self.positions[k..k+3].iter().map(|x| x.to_bits()));
+            words.extend(self.normals[k..k+3].iter().map(|x| x.to_bits()));
+        }
+        words
+    }
+
     fn incident(&self, moved: impl IntoIterator<Item = u32>) -> Vec<u32> {
         let mut faces: Vec<_> = moved
             .into_iter()
@@ -298,7 +319,7 @@ impl Surface {
             .collect();
         ring.sort_unstable();
         ring.dedup();
-        for v in ring {
+        for &v in &ring {
             let k = 3 * v as usize;
             let n = self.normal(mesh, v);
             let n = if n == DVec3::ZERO { DVec3::Z } else { n };
@@ -306,6 +327,7 @@ impl Surface {
                 .copy_from_slice(&mesh.positions[v as usize].as_vec3().to_array());
             self.normals[k..k + 3].copy_from_slice(&n.as_vec3().to_array());
         }
+        self.updated = ring;
     }
 
     pub fn refit(&mut self, mesh: &TriMesh, moved: impl IntoIterator<Item = u32>) {
@@ -341,20 +363,24 @@ impl Surface {
             return Err("雕刻会导致网格折叠，请减小力度或笔刷半径后重试".into());
         }
         self.bvh.refit(mesh, faces.iter().copied());
-        for &i in &faces {
-            self.touched[i as usize] = true;
-        }
+        // A moved face can be visited from many overlapping BVH leaves.
+        // Reuse its exact post-edit bounds; only load candidate XYZ after
+        // overlap, and never keep stale boxes across rollback / undo.
+        let regions: Vec<_> = faces.iter().enumerate().map(|(slot, &i)| {
+            self.touched[i as usize] = slot as u32 + 1;
+            bounds(mesh.triangle(i as usize))
+        }).collect();
         let mut crossing = None;
-        for &i in &faces {
+        for (&i, region) in faces.iter().zip(regions.iter().copied()) {
             let a = mesh.triangle(i as usize);
-            let region = bounds(a);
             let mut other = None;
             self.bvh.visit_aabb(&region, |j| {
-                if i == j || (j < i && self.touched[j as usize]) {
+                let slot = self.touched[j as usize];
+                if slot != 0 && (j <= i || !overlaps(region, regions[slot as usize - 1])) {
                     return false;
                 }
                 let b = mesh.triangle(j as usize);
-                if overlaps(region, bounds(b)) && collision(a, b) {
+                if (slot != 0 || overlaps(region, bounds(b))) && collision(a, b) {
                     other = Some(j);
                     return true;
                 }
@@ -366,7 +392,7 @@ impl Surface {
             }
         }
         for &i in &faces {
-            self.touched[i as usize] = false;
+            self.touched[i as usize] = 0;
         }
         if let Some((i, j)) = crossing {
             for &(v, p, _) in moves {

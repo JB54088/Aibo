@@ -4,7 +4,7 @@ import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
 import { createRequire } from 'node:module'
 const { chromium } = createRequire(import.meta.url)('playwright-core')
-const host = new URL(process.argv[2] || 'http://127.0.0.1:4174/')
+const host = new URL(process.argv.slice(2).find(arg=>arg!=='--latency') || 'http://127.0.0.1:4174/')
 assert(['127.0.0.1','localhost','[::1]'].includes(host.hostname))
 const browser = await chromium.launch({channel:process.env.AIBO_BROWSER || 'msedge',
   headless:true,args:['--disable-background-networking','--enable-unsafe-swiftshader']})
@@ -42,10 +42,34 @@ try {
   const start = (await state()).editCrown.checksum
   const [x,y] = await page.evaluate(()=>window.__aierViewport.crownExtremeScreenPoint([0,0,-1]))
   await id('brush-add').click()
-  await page.mouse.click(x,y)
+  assert(await id('sculpt-redo').isDisabled())
+  await page.mouse.move(x,y)
+  if(process.argv.includes('--latency'))await measureLatency(x,y)
+  else await verifyDraft(start,x,y)
+} catch(error) {
+  console.error(errors,(await page.locator('body').innerText()).slice(-650))
+  await shot('failure')
+  throw error
+} finally { await browser.close() }
+
+async function verifyDraft(start,x,y){
+  await shot('primary')
+  const version=await page.evaluate(()=>window.__aierViewport.sculptInfo().positionVersion)
+  await page.mouse.down()
+  await page.waitForFunction(v=>window.__aierViewport.sculptInfo().positionVersion>v,version)
+  assert.equal((await state()).editCrown.checksum,start,'immutable snapshot must survive the in-progress stroke')
+  await page.mouse.move(x+10,y+4,{steps:6})
+  await page.mouse.up()
   await page.waitForFunction(()=> !window.__aierState().sculptBusy && window.__aierState().sculptSteps===1)
   const edited = (await state()).editCrown.checksum
   assert.notEqual(start,edited)
+  await id('sculpt-undo').click()
+  await page.waitForFunction(s=>window.__aierState().editCrown.checksum===s,start)
+  await id('sculpt-redo').click()
+  await page.waitForFunction(s=>window.__aierState().editCrown.checksum===s,edited)
+  assert(await id('sculpt-redo').isDisabled())
+  console.log('PASS pointer held, on-mesh updates before release, undo and redo')
+  await id('brush-advanced').locator('summary').click()
   await id('brush-paint').click()
   await page.mouse.click(x,y)
   await page.waitForFunction(()=>!window.__aierState().sculptBusy && window.__aierViewport.sculptInfo().maskVisible)
@@ -76,8 +100,61 @@ try {
   await id('resume-crown').waitFor({state:'detached'})
   assert.deepEqual(errors,[])
   console.log('PASS deletion and no page errors')
-} catch(error) {
-  console.error(errors,(await page.locator('body').innerText()).slice(-650))
-  await shot('failure')
-  throw error
-} finally { await browser.close() }
+}
+
+// Instrument the disposable synthetic test tab only. The first indexed
+// draw following a changed position buffer measures submission, not display.
+async function measureLatency(x,y){
+  await page.evaluate(()=>{
+    const info=()=>window.__aierViewport.sculptInfo()
+    const bench=window.bench={strokes:[],times:[],draws:[]}
+    let version, pending, down=0, old=WebGL2RenderingContext.prototype.drawElements
+    window.addEventListener('pointerdown',event=>{
+      if(!(event.target instanceof HTMLCanvasElement))return
+      version=info().positionVersion
+      pending=true
+      down=performance.now()
+    },true)
+    WebGL2RenderingContext.prototype.drawElements=function(...args){
+      const r=old.apply(this,args)
+      if(pending && info().positionVersion>version){
+        bench.draws.push(performance.now()-down)
+        pending=false
+      }
+      return r
+    }
+    const send=Worker.prototype.postMessage
+    Worker.prototype.postMessage=function(data,...rest){
+      if(data?.method==='brush_stream'){
+        const t=performance.now()
+        const handle=e=>{
+          if(e.data.id!==data.id)return
+          this.removeEventListener('message',handle)
+          bench.times.push(performance.now()-t)
+          bench.strokes.push(e.data.result?.processed)
+        }
+        this.addEventListener('message',handle)
+      }
+      return send.call(this,data,...rest)
+    }
+  })
+  for(let j=0;j<10;j++){
+    if(j%2)await id('brush-remove').click()
+    else await id('brush-add').click()
+    await page.mouse.move(x-15,y+2)
+    await page.mouse.down()
+    await page.mouse.move(x+18,y-8,{steps:15})
+    await page.mouse.up()
+    await page.waitForFunction(count=>window.__aierState().sculptSteps===count&&!window.__aierState().sculptBusy,j+1,{timeout:5000})
+  }
+  const bench=await page.evaluate(()=>window.bench)
+  const stats=items=>{
+    const sorted=items.slice().sort((a,b)=>a-b)
+    assert(sorted.length>0)
+    return {n:sorted.length,meanMs:+(items.reduce((a,b)=>a+b)/items.length).toFixed(2),
+      p95Ms:+sorted[Math.ceil(.95*items.length)-1].toFixed(2)}
+  }
+  assert.equal(bench.draws.length,10)
+  assert.deepEqual(errors,[])
+  console.log({stamps:bench.strokes.reduce((a,b)=>a+b,0),worker:stats(bench.times),firstIndexedDraw:stats(bench.draws)})
+}

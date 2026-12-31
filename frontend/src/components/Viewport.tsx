@@ -82,6 +82,7 @@ interface ViewportProps {
   painting?: MaskOperation;
   crownMask?: Float32Array | null;
   updatingCrown?: boolean;
+  brushStream?: {current: ((patches:Uint32Array[])=>void)|null};
   deformBrush: boolean;
   arapCore?: number;
   sculptStrength: number;
@@ -242,6 +243,7 @@ export default function Viewport({
   painting,
   crownMask = null,
   updatingCrown = false,
+  brushStream,
   deformBrush = false,
   arapCore = 0,
   sculptStrength = 0.6,
@@ -322,6 +324,16 @@ export default function Viewport({
   const innerRef = useRef<THREE.Mesh | null>(null);
   const minimumRef = useRef<THREE.Mesh | null>(null);
   const crownRef = useRef<THREE.Mesh | null>(null);
+  useEffect(()=>{
+    if(!brushStream)return;
+    brushStream.current=patches=>{
+      const geometry=crownRef.current?.geometry;
+      if(!geometry)return;
+      liveRef.current.brush?.applyPatches(geometry,patches);
+      liveRef.current.invalidate?.();
+    };
+    return ()=>{brushStream.current=null};
+  },[brushStream]);
   const savedMarginView = useRef<{
     target: THREE.Vector3; orientation: THREE.Quaternion; distance: number;
   } | null>(null);
@@ -1132,6 +1144,7 @@ export default function Viewport({
         return {
           enabled: st.sculptMode,
           cursorVisible: b?.visible ?? false,
+          positionVersion: (st.crownObj?.geometry.attributes.position as THREE.BufferAttribute | undefined)?.version,
           maskVisible: b?.maskVisible ?? false,
           cursorPosition: b && b.visible ? [b.position.x, b.position.y, b.position.z] : null,
           radius: st.sculptRadius,

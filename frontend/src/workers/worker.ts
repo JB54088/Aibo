@@ -44,6 +44,9 @@ type BrushOptions = {
   pick?: [number, number, number, number];
 };
 
+type Stamp = BrushOptions & {mode:number; hit:number[]; delta:number[]; radius:number; strength:number};
+export type BrushStreamReply = {processed:number; patches:Uint32Array[]; error?:string};
+
 // The optional pick is the hit triangle and its barycentric weights. Keep
 // XYZ-only calls compatible with the original API and offline scripts.
 function brushProfile(args: BrushOptions & {mode?:number}) {
@@ -220,6 +223,7 @@ export interface CrownPlacementData {
 
 /// 局部雕刻 / 撤销 / 重置后返回的主线程数据：几何索引不变，只需更新顶点坐标与法线。
 export interface SculptResult {
+  canRedo?: boolean;
   live?: LiveSamples;
   crownPositions: Float32Array;
   crownNormals: Float32Array;
@@ -232,6 +236,7 @@ export interface SculptResult {
 
 /// 导入牙冠模型（直接编辑）的结果：打开 / 雕刻 / 变换 / 撤销 / 重置共用。
 export interface EditResult {
+  canRedo?: boolean;
   referenceChanged?:boolean;
   dynamicStatus?: string;
   live?: LiveSamples;
@@ -838,6 +843,7 @@ export type CoreRequest =
     }
   | { id: number; method: 'shell_brush'; args: BrushOptions & { live?:LiveRequest; mode:number; hit:number[]; delta:number[]; radius:number; strength:number } }
   | { id: number; method: 'undo_sculpt' }
+  | { id: number; method: 'redo_sculpt' }
   | { id: number; method: 'reset_sculpt' }
   | { id: number; method: 'sculpt_begin_stroke' }
   | { id: number; method: 'sculpt_end_stroke' }
@@ -856,6 +862,8 @@ export type CoreRequest =
       };
     }
   | { id: number; method: 'warm_sculpt_index' }
+  | { id: number; method: 'brush_stream'; args:{samples:Stamp[]} }
+  | { id: number; method: 'brush_snapshot' }
   | { id: number; method: 'save_crown_draft' }
   | { id: number; method: 'build_minimum_shell'; args: {data:Uint8Array} }
   | { id: number; method: 'restore_crown_draft'; args: {data: Uint8Array} }
@@ -866,6 +874,7 @@ export type CoreRequest =
   | { id: number; method: 'crown_sculpt_begin' }
   | { id: number; method: 'crown_sculpt_end' }
   | { id: number; method: 'crown_undo' }
+  | { id: number; method: 'crown_redo' }
   | { id: number; method: 'crown_reset' }
   | {
       id: number;
@@ -1556,6 +1565,49 @@ self.onmessage = async (event: MessageEvent<CoreRequest>) => {
         transfer = packed.transfer;
         break;
       }
+      case 'brush_stream': {
+        const editor=crownEditor??crownEdit9??marginTracer;
+        if(!editor)throw Error('未找到正在编辑的牙冠');
+        if(!crownEditor)ensureToothFresh();
+        const {samples}=req.args;
+        if(!samples.length||samples.length>8)throw Error('笔画采样数无效');
+        const start=performance.now();
+        const reply:BrushStreamReply={processed:0,patches:[]};
+        // Check each hit against the last accepted mesh. Yield to the viewport
+        // between short bursts even when more pointer samples are pending.
+        for(const a of samples){
+          try{
+            if(a.hit.length!==3||a.delta.length!==3||a.arap)throw Error('笔画采样无效');
+            const patch=editor.brush_delta(a.mode,new Float64Array([
+              ...a.hit,...a.delta,a.radius,a.strength,...brushProfile(a)]));
+            reply.patches.push(patch);
+            transfer.push(patch.buffer);
+          }catch(e){reply.error=e instanceof Error?e.message:String(e)}
+          reply.processed++;
+          if(performance.now()-start>=7)break;
+        }
+        if(reply.patches.length){
+          crownRevision+=reply.patches.length;
+          sectionMesh=undefined;
+        }
+        result=reply;
+        break;
+      }
+      case 'brush_snapshot': {
+        const edit=crownEditor??crownEdit9;
+        if(edit){
+          const packed=packEditResult(edit.brush_snapshot(),0,false);
+          packed.out.outerOffset=edit.outer_offset;
+          result=packed.out;
+          transfer=packed.transfer;
+        }else{
+          if(!marginTracer)throw Error('未找到正在编辑的牙冠');
+          const packed=packSculptResult(marginTracer.brush_snapshot(),0,marginTracer.can_undo_sculpt());
+          result=packed.out;
+          transfer=packed.transfer;
+        }
+        break;
+      }
       case 'shell_brush': {
         if (!crownEdit9) throw new Error('牙冠编辑已失效');
         const {mode, hit, delta, radius, strength} = req.args;
@@ -1606,12 +1658,14 @@ self.onmessage = async (event: MessageEvent<CoreRequest>) => {
         result = true;
         break;
       }
-      case 'undo_sculpt': {
+      case 'undo_sculpt':
+      case 'redo_sculpt': {
         if (!marginTracer) throw new Error('请先生成内表面与牙冠');
         const started = performance.now();
-        const res = marginTracer.undo_sculpt();
+        const res = req.method==='redo_sculpt' ? marginTracer.redo_sculpt() : marginTracer.undo_sculpt();
         const elapsedMs = performance.now() - started;
         const packed = packSculptResult(res, elapsedMs, marginTracer.can_undo_sculpt());
+        packed.out.canRedo=marginTracer.can_redo_sculpt();
         dropCrownEdit9();
         result = packed.out;
         transfer = packed.transfer;
@@ -1763,16 +1817,18 @@ self.onmessage = async (event: MessageEvent<CoreRequest>) => {
         result = true;
         break;
       }
+      case 'crown_redo':
       case 'crown_undo': {
         // 任务 9：选中牙冠的自由编辑（变形 / 螺丝通道）也可撤销；直接打开的牙冠模型优先
         const ed = crownEditor ?? crownEdit9;
         if (!ed) throw new Error('请先打开牙冠模型或先生成牙冠');
         const started = performance.now();
-        const res = ed.undo();
+        const res = req.method==='crown_redo' ? ed.redo() : ed.undo();
         const elapsedMs = performance.now() - started;
         // 撤销可能回退拓扑变化（螺丝通道），需要回传索引与原拓扑对齐
         const packed = packEditResult(res, elapsedMs, true);
         packed.out.outerOffset = ed.outer_offset;
+        packed.out.canRedo=ed.can_redo() && (ed===crownEditor || packed.out.canUndo);
         if (ed === crownEdit9 && !packed.out.canUndo) {
           marginTracer?.adopt_sculpt_mask(ed);
           dropCrownEdit9();
@@ -1840,9 +1896,9 @@ self.onmessage = async (event: MessageEvent<CoreRequest>) => {
     if (req.method==='sculpt_crown' || req.method==='shell_brush' || req.method==='crown_sculpt') {
       attachLive(result as SculptResult|EditResult,req.args.live,transfer);
     }
-    if(crownEditor && ['crown_editor_open','crown_reset','crown_undo','crown_transform','crown_sculpt','crown_screw_channel','crown_deform'].includes(req.method)){
+    if(crownEditor && ['crown_editor_open','crown_reset','crown_undo','crown_redo','crown_transform','crown_sculpt','crown_screw_channel','crown_deform'].includes(req.method)){
       (result as EditResult).outerOffset=crownEditor.outer_offset;
-      (result as EditResult).referenceChanged=['crown_reset','crown_undo','crown_transform','crown_screw_channel'].includes(req.method);
+      (result as EditResult).referenceChanged=['crown_reset','crown_undo','crown_redo','crown_transform','crown_screw_channel'].includes(req.method);
     }
     if (['design_crown','shape_crown','transform_crown','apply_rim_axis'].includes(req.method) && marginTracer) {
       if(toothMesh && selectedComponent===null){
@@ -1858,7 +1914,7 @@ self.onmessage = async (event: MessageEvent<CoreRequest>) => {
     if (['open_stl','open_mesh','append_mesh','select_tooth','select_shell','extract_component','design_crown',
       'apply_rim_axis','shape_crown','transform_crown','crown_editor_open','crown_transform','crown_deform',
       'crown_screw_channel','edit_feature','adapt_current','adapt_dynamic','shell_brush','crown_sculpt',
-      'sculpt_crown','undo_sculpt','reset_sculpt','crown_undo','crown_reset','refine_patch','restore_crown_draft'].includes(req.method)) {
+      'sculpt_crown','undo_sculpt','redo_sculpt','reset_sculpt','crown_undo','crown_redo','crown_reset','refine_patch','restore_crown_draft'].includes(req.method)) {
       crownRevision++;
       sectionMesh=undefined;
     }

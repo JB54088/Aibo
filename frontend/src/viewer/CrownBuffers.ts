@@ -5,6 +5,55 @@ import type { BrushFootprint } from './BrushFootprint.ts';
 // Worker snapshots are immutable. Compare scalar values before replacing the
 // array; Three merges all pending ranges before the next GPU render.
 const LOCAL_LIMIT = 16384;
+
+// Buffer attributes initially alias immutable React snapshots. Copy on the
+// first write only, and never mutate the saved version used for undo/replay.
+const streaming=new WeakSet<ArrayBufferLike>();
+export function applyBrushPatches(geometry:BufferGeometry, patches:Uint32Array[], brush?:BrushFootprint) {
+  if(!patches.length)return;
+  const pos=geometry.getAttribute('position') as BufferAttribute;
+  const normal=geometry.getAttribute('normal') as BufferAttribute;
+  if(!(pos.array instanceof Float32Array)||!(normal.array instanceof Float32Array))return;
+  for(const a of [pos,normal]) if(!streaming.has(a.array.buffer)){
+    a.array=a.array.slice();
+    streaming.add(a.array.buffer);
+  }
+  const surface=cachedSurface(geometry);
+  const moved:number[]=[];
+  let start=Infinity,end=-1;
+  const flush=()=>{
+    if(end<0)return;
+    for(const a of [pos,normal])a.addUpdateRange(3*start,3*(end-start+1));
+    start=Infinity;end=-1;
+  };
+  const sphere=geometry.boundingSphere;
+  let r2=sphere?sphere.radius**2:0;
+  const point=new Vector3();
+  for(const words of patches){
+    const f=new Float32Array(words.buffer,words.byteOffset,words.length);
+    for(let j=0;j<words.length;j+=7){
+      const i=words[j],k=3*i;
+      if(i>=pos.count||j+6>=words.length)throw Error('笔画与牙冠网格不匹配');
+      if(i>end+42&&pos.updateRanges.length<48)flush();
+      start=Math.min(start,i); end=Math.max(end,i);
+      if(pos.array[k]!==f[j+1]||pos.array[k+1]!==f[j+2]||pos.array[k+2]!==f[j+3]){
+        moved.push(i);
+        pos.setXYZ(i,f[j+1],f[j+2],f[j+3]);
+        if(sphere)r2=Math.max(r2,point.fromArray(f,j+1).distanceToSquared(sphere.center));
+      }
+      normal.setXYZ(i,f[j+4],f[j+5],f[j+6]);
+    }
+  }
+  flush();
+  for(const a of [pos,normal]){
+    if(a.updateRanges.length>64){a.clearUpdateRanges();a.addUpdateRange(0,a.array.length)}
+    a.needsUpdate=true;
+  }
+  geometry.boundingBox=null;
+  if(sphere&&r2>sphere.radius**2)sphere.radius=Math.sqrt(r2)+1e-8;
+  if(surface&&brush&&moved.length&&geometry.attributes.brushDistance===brush.attribute)
+    surface.refitCrown(geometry,moved,brush);
+}
 export function updateAttribute(attr: BufferAttribute, next: Float32Array, moved?: number[]) {
   const prev = attr.array;
   if (prev === next) return false;

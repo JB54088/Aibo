@@ -111,6 +111,29 @@ try {
   }
   await button('影像数据').click()
   await button('冠编辑').click()
+  if(process.env.AIBO_CHECK_BRUSH){
+    if(!await id('brush-add').isVisible())await button('雕刻').click()
+    await id('brush-add').click()
+    const [x,y]=await page.evaluate(side=>window.__aierViewport.crownExtremeScreenPoint([0,0,side]),
+      Number(tooth)<30?-1:1)
+    const version=await page.evaluate(()=>window.__aierViewport.sculptInfo().positionVersion)
+    await page.mouse.move(x,y)
+    await page.mouse.down()
+    await page.waitForFunction(v=>window.__aierViewport.sculptInfo().positionVersion>v||
+      document.querySelector('[data-testid=sculpt-status]'),version,{timeout:10000})
+    await page.mouse.move(x+7,y+4,{steps:5})
+    await page.mouse.up()
+    await page.waitForFunction(()=>!window.__aierState().sculptBusy)
+    assert.equal((await id('sculpt-status').allTextContents()).join(''),'')
+    assert.equal(await page.evaluate(()=>window.__aierState().sculptSteps),1)
+    await id('sculpt-undo').click()
+    await page.waitForFunction(()=>window.__aierState().sculptSteps===0)
+    await id('sculpt-redo').click()
+    await page.waitForFunction(()=>window.__aierState().sculptSteps===1)
+    await id('sculpt-undo').click()
+    await page.waitForFunction(()=>window.__aierState().sculptSteps===0)
+    console.log('PASS local brush delta before release, undo, redo and restore')
+  }
   await checkSection(page)
   if(process.env.AIBO_CHECK_PATHS){
     await button('邻接检测').click()

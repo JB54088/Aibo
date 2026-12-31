@@ -1,7 +1,7 @@
 import { BufferAttribute, DynamicDrawUsage, Matrix4, Object3D, Vector3, type MeshStandardMaterial, type BufferGeometry } from 'three';
 import type { MaskOperation } from '../lib/crownBrush';
 import { BrushFootprint } from './BrushFootprint.ts';
-import { updateAttribute, updateCrownBuffers } from './CrownBuffers.ts';
+import { applyBrushPatches, updateAttribute, updateCrownBuffers } from './CrownBuffers.ts';
 
 type Face = {a:number;b:number;c:number};
 
@@ -30,6 +30,10 @@ export class BrushPreview extends Object3D {
   };
 
   get maskVisible() { return this.uniforms.showProtection.value; }
+
+  applyPatches(geometry:BufferGeometry,patches:Uint32Array[]){
+    applyBrushPatches(geometry,patches,this.footprint);
+  }
 
   setMask(geometry: BufferGeometry, weights: Float32Array | null) {
     this.uniforms.showProtection.value = false;
@@ -159,9 +163,16 @@ export class BrushPreview extends Object3D {
             gl_FragColor.rgb = mix(gl_FragColor.rgb, tint, fade * (0.25 * brushFacing + 0.40 * weight));
             outline = max(outline, grid * fade * 0.67);
           } else {
-            gl_FragColor.rgb = mix(gl_FragColor.rgb, blue, weight * 0.14);
-            float inner = abs(radial - 0.5) / clamp(fwidth(radial), 0.0001, 0.15);
-            outline = max(outline, 1.0 - smoothstep(0.2, 1.1, inner));
+            if (maskTool == 0.0) {
+              blue = vec3(0.04,0.60,0.63);
+              float innerRadius = 0.12 + 0.20 * brushHardness;
+              outline = max(outline, 1.0 - smoothstep(0.25, 1.1, abs(d-innerRadius)/px));
+              gl_FragColor.rgb = mix(gl_FragColor.rgb, blue, weight * 0.035);
+            } else {
+              gl_FragColor.rgb = mix(gl_FragColor.rgb, blue, weight * 0.14);
+              float inner = abs(radial - 0.5) / clamp(fwidth(radial), 0.0001, 0.15);
+              outline = max(outline, 1.0 - smoothstep(0.2, 1.1, inner));
+            }
           }
           gl_FragColor.rgb = mix(gl_FragColor.rgb, blue, outline * brushFacing);
         }

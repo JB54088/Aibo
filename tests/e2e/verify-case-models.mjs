@@ -88,6 +88,9 @@ try {
   if (!await button('雕刻').isVisible()) await button('冠编辑').click()
   if (!await page.getByTestId('brush-add').isVisible()) await button('雕刻').click()
   await page.getByTestId('brush-add').waitFor()
+  assert.deepEqual(await page.getByRole('group',{name:'牙冠笔刷'}).getByRole('button').allTextContents(),['添加','去除','光滑','平滑'])
+  assert.equal(await page.getByTestId('brush-feature').isVisible(),false)
+  await page.getByTestId('brush-advanced').locator('summary').click()
   const before = await page.evaluate(()=>window.__aierState().editCrown.checksum)
   const [rimX,rimY] = await page.evaluate(()=>window.__aierViewport.crownExtremeScreenPoint([0,0,-1]))
   for (const kind of ['add','remove','smooth','flatten','drag','feature','rbf']) {
@@ -319,10 +322,15 @@ try {
   const [x,y] = await page.evaluate(() => window.__aierViewport.crownExtremeScreenPoint([0,0,-1]))
   const reuseBeforeStroke=(await stats()).reused
   await page.mouse.move(x,y)
+  if(process.env.AIBO_UI_SHOTS)await page.screenshot({path:'artifacts/screenshots/freeform-generated.png'})
   await page.mouse.down()
   await page.mouse.move(x+5,y+3,{steps:4})
   await page.mouse.up()
   await page.waitForFunction(() => document.querySelector('[data-testid=sculpt-toggle]').innerText.includes('已雕刻 1 笔'))
+  await page.getByTestId('sculpt-undo').click()
+  await page.waitForFunction(()=>window.__aierState().sculptSteps===0)
+  await page.getByTestId('sculpt-redo').click()
+  await page.waitForFunction(()=>window.__aierState().sculptSteps===1)
   // Check the brush-only edit before the separate full solve. The fit Worker
   // intentionally releases its BVHs after 60 seconds without measurements.
   await page.locator('.case-bar .primary-action').click()
@@ -333,8 +341,9 @@ try {
   await button('添加').click()
   const comparison=page.getByTestId('fit-comparison')
   const antagonist=button('对颌距离色图')
-  await page.waitForFunction(()=>document.querySelector('[aria-label="对颌距离色图"]')?.disabled===false)
-  await antagonist.click()
+  await button('查看静态咬合距离').click()
+  await antagonist.waitFor()
+  assert.equal(await antagonist.getAttribute('aria-pressed'),'true')
   const measured=(await antagonist.locator('span').allTextContents())[2]
   const solves=(await stats()).design
   const target=page.getByLabel('静态咬合距离',{exact:true})

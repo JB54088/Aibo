@@ -989,7 +989,7 @@ impl CrownEditor {
         if let Some(g) = self.shell.as_ref().or(self.imported_guard.as_ref()) {
             // Proposals already exclude the lining and seams. Re-evaluate the
             // thickness with current normals only where the brush will move.
-            Self::guard_wall(&mut moved, g, |i| surface.normal(&self.mesh, i));
+            Self::guard_wall(&mut moved, g, &surface.margin_band, |i| surface.normal(&self.mesh, i));
         }
         Ok(moved)
     }
@@ -1010,16 +1010,18 @@ impl CrownEditor {
         let locked = self.protected();
         let normals = self.mesh.vertex_normals();
         moved.retain(|(i, _, _)| !locked[*i as usize]);
-        Self::guard_wall(moved, g, |i| normals[i as usize]);
+        let band = super::brush::MarginBand::new(&g.margin);
+        Self::guard_wall(moved, g, &band, |i| normals[i as usize]);
     }
 
     fn guard_wall(
         moved: &mut Vec<(u32, DVec3, DVec3)>,
         g: &super::ShellGuard,
+        band: &super::brush::MarginBand,
         normal: impl Fn(u32) -> DVec3,
     ) {
         moved.retain_mut(|(i, p, q)| {
-            if super::point_polyline_distance(*p, &g.margin) < super::SCULPT_LOCK_DISTANCE_MM {
+            if band.distance(*p, super::SCULPT_LOCK_DISTANCE_MM) < super::SCULPT_LOCK_DISTANCE_MM {
                 return false;
             }
             let n = normal(*i);
@@ -1032,9 +1034,7 @@ impl CrownEditor {
             for _ in 0..10 {
                 *q = *p + delta * scale;
                 if let Some(h) = g.bvh.closest_point(&g.inner, *q) {
-                    let min = g
-                        .params
-                        .required_thickness(h.point, n, g.axis, &g.margin);
+                    let min = band.required(&g.params, h.point, n, g.axis, &g.margin);
                     if h.distance >= min.min(start.distance) {
                         return (*q - *p).length() > 1e-7;
                     }
@@ -1046,6 +1046,7 @@ impl CrownEditor {
     }
 
     pub(super) fn record_undo(&mut self, entry: CrownUndo) {
+        self.redo.clear();
         self.undo.push(entry);
         if self.undo.len() > SCULPT_HISTORY_LIMIT {
             self.undo.remove(0);
