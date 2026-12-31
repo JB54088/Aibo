@@ -1,0 +1,46 @@
+.exit-edit {
+  width: min(576px, calc(100vw - 32px));
+  max-width: none;
+  max-height: calc(100dvh - 32px);
+  margin: auto;
+  padding: 31px 31px 31px 33px;
+  border: 0;
+  border-radius: 10px;
+  background: #fff;
+  color: #293650;
+  box-shadow: 0 8px 30px #14223c1a;
+}
+.exit-edit::backdrop { background: rgb(24 36 59 / 44%) }
+.exit-edit header, .exit-edit-actions { display: flex; align-items: center; gap: 11px }
+.exit-edit h2 { margin: 0; font-size: 22px; line-height: 30px; font-weight: 650 }
+.exit-edit-close {
+  width: 30px;
+  height: 30px;
+  margin-left: auto;
+  border: 2px solid #dce2ed;
+  border-radius: 50%;
+  color: #435373;
+}
+.exit-edit p { margin: 15px 0 0 37px; font-size: 17px; line-height: 26px; color: #465a7d }
+.exit-edit [role=alert] { color: var(--danger) }
+.exit-edit-actions { justify-content: flex-end; margin-top: 44px; gap: 10px }
+.exit-edit-actions button {
+  min-width: 88px;
+  height: 45px;
+  padding-inline: 16px;
+  border: 2px solid #dfe5ee;
+  border-radius: 7px;
+  background: #f9fbfd;
+  color: #344869;
+  font-size: 17px;
+}
+.exit-edit button:hover:enabled { border-color: #96afff; color: #385fd0 }
+.exit-edit-actions .exit-edit-confirm { background: #5885ff; border-color: #5885ff; color: white; font-weight: 600 }
+.exit-edit .exit-edit-confirm:hover:enabled { background: #446ff0; border-color: #446ff0; color: white }
+@media (max-width: 600px) {
+  .exit-edit { padding: 22px 20px }
+  .exit-edit h2 { font-size: 19px }
+  .exit-edit p { margin-left: 0; font-size: 15px }
+  .exit-edit-actions { margin-top: 28px }
+  .exit-edit-actions button { font-size: 16px }
+}

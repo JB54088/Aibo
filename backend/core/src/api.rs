@@ -57,6 +57,7 @@ pub fn demo_jaw(tooth: u8, upper: bool) -> Result<Vec<u8>, JsValue> {
 }
 
 mod brush;
+mod edit_session;
 mod occlusal;
 mod draft;
 mod imported_case;
@@ -728,7 +729,7 @@ mod crown_quality;
 mod manufacturing;
 mod refit_edits;
 
-#[derive(Default)]
+#[derive(Default, Clone)]
 struct Prescription {
     process: manufacturing::Process,
     relief: manufacturing::Relief,
@@ -1053,7 +1054,7 @@ impl Prescription {
 /// 边缘线追踪器句柄（缓存在 Worker 中，网格不变时无需重复构建曲率缓存）。
 #[wasm_bindgen]
 pub struct MarginTracerHandle {
-    tracer: MarginTracer,
+    tracer: Arc<MarginTracer>,
     mesh: Arc<TriMesh>,
     bvh: Arc<Bvh>,
     /// 最近一次识别 / 跟随得到的边缘线（供任务 4 的内表面与牙冠生成复用）。
@@ -1076,7 +1077,7 @@ pub fn make_margin_tracer(mesh: &ImportedMesh) -> Result<MarginTracerHandle, JsV
     let tracer = MarginTracer::new(arc.clone())
         .map_err(|e| JsValue::from_str(&format!("边缘线追踪器初始化失败：{e}")))?;
     Ok(MarginTracerHandle {
-        tracer,
+        tracer: Arc::new(tracer),
         mesh: arc,
         bvh,
         margin: None,

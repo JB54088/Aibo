@@ -1,7 +1,9 @@
 import { patchColors, readReference, scanColors, type CaseReference } from './features/cases/scanCase';
 import { scanBundle, scanTexture, selectJawScans, selectPreparationScans } from './features/cases/scanSelection';
 import { clearPath, locatePreparation, marginSearchDegrees, preparationAxes, prepareInsertion } from './features/margin-editor/preparationAxis';
-import { lazy, Suspense, useEffect, useMemo, useRef, useState } from 'react';
+import { lazy, Suspense, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { ExitEditDialog } from './components/ExitEditDialog';
+import { keepMesh, sameMask, sameMesh, sameValues } from './features/cases/editChanges';
 import { MarginStroke, marginHandles, moveMarginAt, rememberMargin, restoreMargin, type MarginHistory } from './features/margin-editor/margin';
 import { finalizeRedraw, redrawMargin } from './features/margin-editor/marginRedraw';
 import { CoreClient } from './services/coreClient';
@@ -712,7 +714,11 @@ export default function App() {
     setMaskVisible(true);
     if (crownTopology) {
       void clientRef.current?.call<Float32Array>('crown_mask', {op:'get'}).then(weights => {
-        if (active) setCrownMask(weights);
+        if (active) {
+          setCrownMask(weights);
+          const start=editStart.current;
+          if (start && start.crown?.indices===crownTopology && !start.mask) start.mask=weights;
+        }
       }).catch(err => {
         if (active) setSculptStatus('无法读取区域保护，' + (err instanceof Error ? err.message : String(err)));
       });
@@ -3436,7 +3442,11 @@ export default function App() {
       }
     }
   }, [design, importMode]);
+  const [exitOpen,setExitOpen]=useState(false);
+  const [exitBusy,setExitBusy]=useState(false);
+  const [exitError,setExitError]=useState<string>();
   const locked =
+    exitBusy ||
     savingCrown ||
     projectingMargin ||
     grooveBusy ||
@@ -3766,10 +3776,6 @@ export default function App() {
   };
   const showOverview = () => {
     if (locked) return;
-    if (pendingEdit && !trimView) {
-      if (!window.confirm('退出会放弃尚未应用的参数，继续吗？')) return;
-      discardDraft();
-    }
     openTool(null);
     activateCheck(null);
     setOverview(true);
@@ -4083,7 +4089,7 @@ export default function App() {
     return { ...defaults, ...alpha };
   }, [alpha, assembly, models.layers, models.arch, plan.die]);
   const showModels = () => {
-    showOverview();
+    if (!requestExit()) return;
     setView({id:11, animate:true});
   };
   // The same shortcuts are used by the eye controls and the keyboard. File
@@ -4248,6 +4254,150 @@ export default function App() {
   const needTarget = !selected && group === 0;
   const caseName = sampleActive ? '双颌示例 · ' + tooth : fileInfo?.name || tooth+' 号牙';
   const editing = !showSetup && !inOverview && (!!selected || !!crownBuffers) && !inspectBoth;
+  const captureEdit = () => {
+    const imported=editCrown && keepMesh(editCrown);
+    const override=crownOverride && keepMesh(crownOverride);
+    const generated=design && !override ? {...design,crown:keepMesh(design.crown)} : design;
+    const crown=imported ?? override ?? generated?.crown ?? null;
+    const version=(v?:Float32Array|null)=>v===crownBuffers?.positions ? crown?.positions : v;
+    return {
+      crown,imported,override,generated,mask:crownMask,plan,shape,designTooth,appliedCount,
+      editCanUndo,sculptSteps,workingSide,editPivot,focus,reconSteps,reconCanUndo,seed,
+      marginPoints,marginMeta,marginHistory,axis,fixed:fixedInsertion.current,
+      generatedBefore:generatedForSelection.current,saved:version(savedVersion),redo:version(redoVersion),
+      rimHistory:rimHistory && {...rimHistory,positions:version(rimHistory.positions)!},
+      comparison:comparison && {...comparison,positions:version(comparison.positions)!},
+      sinkApplied,sinkLocal,sinkCenter,sinkDepth,sinkExpansion,channelRadius,channelHeight,
+    };
+  };
+  const editStart=useRef<ReturnType<typeof captureEdit>|null>(null);
+  // Wait for automatic segmentation, then take exactly one checkpoint, not
+  // one per tool change, camera move, mask read or brush sample.
+  const sessionKind=!overview && !showSetup && !pickBusy &&
+    (group===0 ? !!selected : !!crownBuffers) ? group : null;
+  useLayoutEffect(()=>{
+    const client=clientRef.current;
+    if (sessionKind===null || !client) return;
+    const start=editStart.current=captureEdit();
+    void client.beginEdit().catch(err=>{
+      if (editStart.current===start) setError('建立编辑恢复点失败，请先保存。'+String(err));
+    });
+    return ()=>{
+      editStart.current=null;
+      setExitOpen(false);
+      void client.finishEdit(false).catch(()=>{ /* The case worker may already be disposed. */ });
+    };
+  },[sessionKind,selected,fileInfo?.caseId,tooth]);
+
+  const hasChanges=()=>{
+    const start=editStart.current;
+    if (!start) return false;
+    if (pendingEdit || !sameShape(shape,start.shape) ||
+        plan.proximal!==start.plan.proximal || plan.occlusal!==start.plan.occlusal ||
+        !sameValues(axis,start.axis,1e-7) || !sameValues(marginPoints,start.marginPoints) ||
+        !sameMesh(focus,start.focus) || !sameMesh(crownBuffers,start.crown) ||
+        !sameMask(crownMask,start.mask)) return true;
+    if (trimView && axis && !sameValues(axisDraft,axis,1e-7)) return true;
+    if (tool==='sink') return sinkLocal!==start.sinkLocal || sinkCenter!==start.sinkCenter ||
+      sinkDepth!==start.sinkDepth || sinkExpansion!==start.sinkExpansion;
+    return tool==='channel' && (!!channelCenter || channelTilt.some(v=>v!==0) ||
+      channelRadius!==start.channelRadius || channelHeight!==start.channelHeight);
+  };
+  // Tab close/refresh can only use the browser's own confirmation. Compare
+  // geometry at navigation time, never during a stroke or render.
+  const hasChangesRef=useRef(hasChanges);
+  useLayoutEffect(()=>{hasChangesRef.current=hasChanges});
+  useEffect(()=>{
+    if (sessionKind===null) return;
+    const warn=(event:BeforeUnloadEvent)=>{
+      if (!hasChangesRef.current()) return;
+      event.preventDefault();
+      event.returnValue=true;
+    };
+    window.addEventListener('beforeunload',warn);
+    return ()=>window.removeEventListener('beforeunload',warn);
+  },[sessionKind]);
+  const requestExit=()=>{
+    if (locked) return false;
+    if (hasChanges()) {
+      setExitError(undefined);
+      setExitOpen(true);
+      return false;
+    }
+    showOverview();
+    return true;
+  };
+  const abandonEdit=async()=>{
+    const start=editStart.current, client=clientRef.current;
+    if (locked || !start || !client) return;
+    setExitBusy(true);
+    try {
+      await client.finishEdit(true);
+      if (editStart.current!==start) return;
+      invalidateSculpt();
+      marginVersionRef.current++;
+      designTokenRef.current++;
+      surveySeq.current++;
+      fixedInsertion.current=start.fixed;
+      generatedForSelection.current=start.generatedBefore;
+      marginPointsRef.current=start.marginPoints;
+      setMarginPoints(start.marginPoints);
+      setMarginMeta(start.marginMeta);
+      setMarginHistory(start.marginHistory);
+      setSinkApplied(start.sinkApplied);
+      setSinkLocal(start.sinkLocal);
+      setSinkCenter(start.sinkCenter);
+      setSinkDepth(start.sinkDepth);
+      setSinkExpansion(start.sinkExpansion);
+      setChannelRadius(start.channelRadius);
+      setChannelHeight(start.channelHeight);
+      setAxis(start.axis);
+      if (start.axis) setAxisDraft([start.axis[0],start.axis[1],start.axis[2]]);
+      setSeed(start.seed);
+      setFocus(start.focus);
+      setReconSteps(start.reconSteps);
+      setReconCanUndo(start.reconCanUndo);
+      setWorkingSide(start.workingSide);
+      setPlan(start.plan);
+      setContactDraft({proximal:start.plan.proximal,occlusal:start.plan.occlusal});
+      setShape(start.shape);
+      setShapeDraft(start.shape);
+      resetTransformState();
+      setAppliedCount(start.appliedCount);
+      setDesign(start.generated);
+      setDesignTooth(start.designTooth);
+      setCrownOverride(start.override);
+      setEditCrown(start.imported);
+      setEditPivot(start.editPivot);
+      setEditCanUndo(start.editCanUndo);
+      setSculptSteps(start.sculptSteps);
+      setCrownMask(start.mask);
+      setSavedVersion(start.saved??null);
+      setRedoVersion(start.redo??undefined);
+      setRimHistory(start.rimHistory);
+      setComparison(start.comparison);
+      setRimChoice(undefined);
+      setRimPreview(null);
+      setHeat(null);
+      setAxisInfo(null);
+      setFocusColors(null);
+      setSliceSegments(null);
+      setAxisStatus(null);
+      setShapeStatus(null);
+      setMarginStatus(null);
+      setSinkStatus(null);
+      setDesignStatus(null);
+      setReconStatus(null);
+      setError(null);
+      recheck(n=>n+1);
+      setExitOpen(false);
+      showOverview();
+    } catch (err) {
+      setExitError('恢复失败，已留在编辑页。'+String(err));
+    } finally { setExitBusy(false); }
+  };
+  const exitDialog=exitOpen && <ExitEditDialog cancel={()=>setExitOpen(false)}
+    confirm={()=>void abandonEdit()} busy={exitBusy} error={exitError}/>;
   const currentCase = fileInfo && {id:fileInfo.caseId, name:caseName, opened:fileInfo.opened, tooth,
     status:!crownBuffers ? '待设计' : blocked || needsContactReview ? '待复核' : '本地设计'};
   const details = detailsOpen && !showSetup && !wide && !!mesh && !!currentCase;
@@ -4584,13 +4734,13 @@ export default function App() {
 
   if (inspectBoth && canPair && mesh && crownBuffers && !showSetup) {
     const lowerIndex=zCenters[0]<zCenters[1] ? 0 : 1;
-    return <JawSimulator model={{scan:mesh, lowerIndex, split:sources[0].triangleCount*3,
+    return <><JawSimulator model={{scan:mesh, lowerIndex, split:sources[0].triangleCount*3,
       upper:isUpperFdi(tooth),sample:sampleActive,tooth,placement:design?.placement,
       crown:crownBuffers,focus,part:selected?.component,patch:patchFaces,
       outerOffset:editCrown?.outerOffset ?? crownOverride?.outerOffset ?? design?.innerVertexCount ?? 0,
       lowerBounds:sources[lowerIndex].bounds}}
       threshold={occlusionThreshold} guidance={guidance} onGuidance={setGuidance}
-      back={()=>chooseGroup(1)} overview={()=>showOverview()} download={()=>openTool('export')}/>;
+      back={()=>chooseGroup(1)} overview={requestExit} download={()=>openTool('export')}/>{exitDialog}</>;
   }
 
   return (
@@ -4605,7 +4755,7 @@ export default function App() {
       onDrop={(e) => {
         e.preventDefault();
         setDragging(false);
-        if (locked) return;
+        if (locked || exitOpen) return;
         if (!showSetup) settings();
         changeSource(Array.from(e.dataTransfer.files));
       }}
@@ -6177,7 +6327,7 @@ export default function App() {
           {inOverview ? <span role="status" className={'case-note' + (savedVersion && savedVersion === crownBuffers?.positions ? ' saved' : '')}>
             {tooth} 号牙 · {pendingEdit ? pendingEdit + '未应用' : savedVersion && savedVersion === crownBuffers?.positions ? (pairedCrown?'双颌病例已保存至此浏览器':'单冠草稿已保存至此浏览器') : '本地案例'}
           </span>
-            : editing ? <button className="exit-trim" disabled={locked} onClick={()=>showOverview()}>
+            : editing ? <button className="exit-trim" disabled={locked} onClick={requestExit}>
               <Icon name="undo" size={16}/>{trimView ? '退出模型修整':'退出冠编辑'}
             </button> : <strong>{tooth} 号牙</strong>}
           {!inOverview && !editing && <span>定位目标牙</span>}
@@ -6224,6 +6374,7 @@ export default function App() {
              disabled={locked} onClick={()=>openTool('export')}>{models.parts.length ? '下载牙冠与牙模' : '下载牙冠'} <Icon name="download" size={15}/></button>}
         </footer>
       )}
+      {exitDialog}
       {dragging && <div className="drop-mask">松开导入 STL / PLY / OBJ</div>}
     </div>
   );

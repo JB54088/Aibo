@@ -3,6 +3,7 @@
 use super::*;
 use crate::api::constraint_fit::crossing_faces;
 
+#[derive(Clone)]
 pub(in crate::api) struct LocalFlank {
     ids: Vec<u32>,
     mesh: TriMesh,

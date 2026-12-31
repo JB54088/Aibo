@@ -412,7 +412,7 @@ fn groove_check(
     )
 }
 
-#[derive(Default)]
+#[derive(Default, Clone)]
 pub(super) struct Relief {
     count: usize,
     axial: f64,
@@ -512,12 +512,13 @@ fn strip(y: f64) -> usize {
     (y / STEP + HALF as f64).floor() as usize
 }
 
-#[derive(Default)]
+#[derive(Default, Clone)]
 struct Column {
     ids: Vec<u32>,
     tops: Vec<f64>,
 }
 
+#[derive(Clone)]
 struct Facet {
     p: [DVec3; 3],
     nearest: f64,
@@ -560,7 +561,7 @@ impl Facet {
     }
 }
 
-#[derive(Default)]
+#[derive(Default, Clone)]
 struct Flank {
     faces: Vec<Facet>,
     columns: Vec<Column>,
@@ -625,6 +626,7 @@ impl Flank {
     }
 }
 
+#[derive(Clone)]
 pub(super) struct Shadow {
     origin: DVec3,
     x: DVec3,

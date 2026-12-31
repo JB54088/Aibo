@@ -15,6 +15,7 @@ const replayable = new Set<Method>([
 ]);
 export class CoreClient {
   private steps: Step[] = [];
+  private session?: {worker:Worker; steps:Step[]};
   private candidate?: CoreClient;
   private disposed = false;
   private worker: Worker;
@@ -82,7 +83,7 @@ export class CoreClient {
           // Fold a successful groove change into it, even when resetting a placement.
           if (groovePlan) {
             const design = this.steps.filter(s => s.method === 'design_crown').at(-1);
-            if (design?.args) design.args.plan = groovePlan;
+            if (design?.args) this.steps[this.steps.indexOf(design)]={...design,args:{...design.args,plan:groovePlan}};
           }
           if (step) {
             if (method === 'design_crown' && fittedTemplate && step.args) {
@@ -111,6 +112,37 @@ export class CoreClient {
       const req = { id, method, ...(args ? { args } : {}) } as CoreRequest;
       this.worker.postMessage(req, transfer ?? []);
     });
+  }
+
+  // Enqueue the checkpoint before any tools can mutate the active case. Replay
+  // inputs are immutable, so this never copies the original scan buffers.
+  beginEdit() {
+    this.session={worker:this.worker,steps:this.steps.slice()};
+    return this.call('begin_edit_session');
+  }
+
+  async finishEdit(discard:boolean) {
+    const session=this.session;
+    if (!session) return;
+    if (session.worker!==this.worker) {
+      // A placement calculation adopted a second worker. The original holds
+      // the precise freehand history which cannot be reproduced from steps.
+      if (!discard) {
+        session.worker.terminate();
+        this.session=undefined;
+        return;
+      }
+      this.shutdown();
+      this.worker=session.worker;
+      this.attach();
+    }
+    const done=this.call('end_edit_session',{discard});
+    if (!discard) this.session=undefined;
+    await done;
+    if (discard && this.session===session) {
+      this.steps=session.steps;
+      this.session=undefined;
+    }
   }
 
   // WASM calls are synchronous. Run placement in a disposable worker so Cancel
@@ -164,7 +196,7 @@ export class CoreClient {
         await candidate.call('crown_mask',{op:'set',weights:protection.weights});
         if (this.disposed || candidate.disposed || this.candidate !== candidate) throw new Error('计算已取消');
       }
-      this.shutdown();
+      this.shutdown(this.worker===this.session?.worker);
       this.worker = candidate.worker;
       this.steps = candidate.steps;
       this.attach();
@@ -178,14 +210,16 @@ export class CoreClient {
 
   cancelPlacement() { this.candidate?.dispose(); }
 
-  private shutdown() {
-    this.worker.terminate();
+  private shutdown(keepWorker=false) {
+    if (!keepWorker) this.worker.terminate();
     for (const p of this.pending.values()) p.reject(new Error('计算已取消'));
     this.pending.clear();
   }
 
   dispose() {
     this.disposed = true;
+    if (this.session && this.session.worker!==this.worker) this.session.worker.terminate();
+    this.session=undefined;
     this.cancelPlacement();
     this.shutdown();
   }

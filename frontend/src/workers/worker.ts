@@ -365,6 +365,52 @@ let toothStale = false;
 // 模型笔刷会改变包围盒。用原始分片编号验证邻牙归属，局部截取不猜测牙号。
 let selectedComponent: number | null = null;
 
+// This is a session checkpoint, independent of the per-stroke undo limit.
+// Source scans and paired contacts are immutable within an editing session.
+function captureEdit() {
+  const tracer=marginTracer?.edit_checkpoint() ?? null;
+  const fit=marginTracer && generated.get(marginTracer);
+  if (tracer && fit) generated.set(tracer,{...fit});
+  return {
+    tracer, tooth:toothMesh && clone_mesh(toothMesh), stale:toothStale, component:selectedComponent,
+    prep:reconEditor?.edit_checkpoint() ?? null,
+    imported:crownEditor?.edit_checkpoint() ?? null,
+    shell:crownEdit9?.edit_checkpoint() ?? null,
+  };
+}
+let checkpoint:ReturnType<typeof captureEdit>|undefined;
+function finishEdit(discard:boolean) {
+  const saved=checkpoint;
+  if (!saved) {
+    if (discard) throw Error('未找到本次编辑的原始状态，请保留当前编辑并保存。');
+    return;
+  }
+  checkpoint=undefined;
+  if (!discard) {
+    saved.tracer?.free();
+    saved.tooth?.free();
+    saved.prep?.free();
+    saved.imported?.free();
+    saved.shell?.free();
+    return;
+  }
+  clearLiveProbe();
+  marginTracer?.free();
+  toothMesh?.free();
+  reconEditor?.free();
+  crownEditor?.free();
+  dropCrownEdit9();
+  marginTracer=saved.tracer;
+  toothMesh=saved.tooth;
+  toothStale=saved.stale;
+  selectedComponent=saved.component;
+  reconEditor=saved.prep;
+  crownEditor=saved.imported;
+  crownEdit9=saved.shell;
+  sectionMesh=undefined;
+  crownRevision++;
+}
+
 /// 当前操作对象：已点选目标牙时为该牙分片，否则为整网格（单颗预备体）。
 function activeMesh(): ImportedMesh | null {
   return toothMesh ?? importedMesh;
@@ -734,6 +780,8 @@ function ensureReady(): Promise<unknown> {
 }
 
 export type CoreRequest =
+  | { id:number; method:'begin_edit_session' }
+  | { id:number; method:'end_edit_session'; args:{discard:boolean} }
   | { id: number; method: 'version' }
   | { id: number; method: 'ping'; args: { ms: number } }
   | { id: number; method: 'algorithm_stack' }
@@ -931,6 +979,15 @@ self.onmessage = async (event: MessageEvent<CoreRequest>) => {
       clearLiveProbe();
     }
     switch (req.method) {
+      case 'begin_edit_session':
+        finishEdit(false);
+        checkpoint=captureEdit();
+        result=true;
+        break;
+      case 'end_edit_session':
+        finishEdit(req.args.discard);
+        result=true;
+        break;
       case 'version':
         result = version();
         break;

@@ -20,6 +20,7 @@ use super::{
 };
 
 /// 编辑历史记录：顶点改动用坐标快照，拓扑改动用整网格快照。
+#[derive(Clone)]
 pub(super) enum CrownUndo {
     Pose(Vec<(u32,DVec3)>,Box<super::ShellGuard>),
     Verts(Vec<(u32, DVec3)>),
