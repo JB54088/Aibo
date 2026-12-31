@@ -3781,9 +3781,9 @@ export default function App() {
     setToolsOpen(window.innerWidth > 760);
     setLayerOpen(window.innerWidth > 760);
   };
-  const settings = () => {
-    setDetailsOpen(false);
-    showPrinting(false);
+  const editRequirements = (modelTab:boolean, returnToDetails:boolean) => {
+    setDetailsOpen(returnToDetails);
+    showPrinting(modelTab);
     leavePair();
     setFiles([]);
     setExample(false);
@@ -3794,6 +3794,7 @@ export default function App() {
     setWide(false);
     setPage('setup');
   };
+  const settings = () => editRequirements(false,false);
   const leaveSetup = () => {
     showPrinting(false);
     setView({ id: overview && models.layers.length ? 11 : overview && alignedJaws ? 10 : selected || crownBuffers ? 9 : 8 });
@@ -6169,6 +6170,7 @@ export default function App() {
       )}
       {details && <CaseDetails current={currentCase} models={models} plan={plan} direct={direct} paired={pairedCrown}
         fullArch={multiTooth} size={sizeText} triangles={mesh.triangleCount} locked={locked || !!pendingEdit}
+        adjust={direct ? modelTab=>editRequirements(modelTab,true) : undefined}
         results={()=>openCasePanel('result')} error={error}/>}
       {!showSetup && !wide && !details && (
         <footer className={'case-bar' + (trimView && editing ? ' refine-bar' : '')}>

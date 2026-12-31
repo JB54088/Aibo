@@ -298,7 +298,14 @@ export default function Requirements({
         </b>
         <p>{field.help}</p>
         <small>
-          {field.modelOnly
+          {direct && inactive(plan,key)
+            ? '仅记录，当前设置下不参与计算'
+            : direct && !field.modelOnly
+            ? ['proximal','occlusal'].includes(key) ? '间距复核目标，不自动调整已有冠'
+              : ['minimum','edge'].includes(key) ? '已绑定内壁时用于厚度复核及后续编辑保护'
+              : ['groove','width','gingival','top'].includes(key) ? '仅作用于带边缘线的独立代型'
+              : '仅记录，不改变已有冠'
+            : field.modelOnly
             ? field.key === 'printer' ? '记录输出设备 · 不缩放模型' : '配套牙模 · 参与生成'
             : inactive(plan, key)
               ? '当前设置下不参与计算'
@@ -355,11 +362,6 @@ export default function Requirements({
                   恢复默认
                 </button>
               )}
-              {direct && <button type="button" title="套用参考图的单冠和实心一体牙模设置，不改变导入牙冠"
-                onClick={()=>change({...defaults, die:'一体代型',base:'带底座模型',model:'实心',groove:'否',
-                  angle:'55',proximal:'-0.02',bur:'0.30',extra:'0.03',occlusal:'0.10',edge:'0.10',cement:'0.03'})}>
-                套用参考参数
-              </button>}
               <button type="button" onClick={() => setZoom(true)}>
                 <Icon name="eye" size={17} />
                 查看示意图

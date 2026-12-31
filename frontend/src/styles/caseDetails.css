@@ -51,7 +51,9 @@
 .case-source-note { margin-bottom:1em; font-size:.92em; color:var(--label) }
 .case-plan { padding:1.1em 1.18em; border-radius:7px; background:#f5f8fa }
 .case-plan + .case-plan { margin-top:1.1em }
-.case-plan h3 { font-size:1em; font-weight:550; margin:0 0 .9em -.54em }
+.case-plan-heading { display:flex; align-items:center; justify-content:space-between; gap:.5em; flex-wrap:wrap; margin-bottom:.9em }
+.case-plan h3 { font-size:1em; font-weight:550; margin:0 0 0 -.54em }
+.case-plan-heading button { display:inline-flex; align-items:center; gap:.3em; font-size:.93em }
 .case-plan dl { display:grid; grid-template-columns:repeat(5,minmax(0,1fr)); gap:1.12em 1.5em }
 .case-plan dd { margin-top:.35em; font-weight:500; color:#172b4b }
 .case-plan dd small { margin-left:6px; color:#69778e; font-weight:normal; font-size:.8em }

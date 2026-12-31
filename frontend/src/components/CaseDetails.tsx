@@ -139,9 +139,16 @@ function valueOf(plan:Plan, f:Field) {
   return (+raw===+Number(raw).toFixed(2) ? Number(raw).toFixed(2) : raw)+' mm';
 }
 
-function PlanCard({model,plan,tooth,direct}:{model:boolean;plan:Plan;tooth:number;direct?:boolean}) {
+function PlanCard({model,plan,tooth,direct,adjust,locked}:{
+  model:boolean; plan:Plan; tooth:number; direct:boolean; adjust?:(model:boolean)=>void; locked:boolean
+}) {
   return <section className="case-plan" data-testid={model?'case-model-plan':'case-crown-plan'}>
-    <h3>{model ? '【3D模型】 '+plan.range : '【单冠】 '+tooth}</h3>
+    <div className="case-plan-heading">
+      <h3>{model ? '【3D模型】 '+plan.range : '【单冠】 '+tooth}</h3>
+      {adjust && <button type="button" disabled={locked} onClick={()=>adjust(model)}>
+        <Icon name="edit" size={15}/>{model?'调整牙模参数':'调整单冠参数'}
+      </button>}
+    </div>
     <dl>
       {fields.filter(f=>!!f.modelOnly===model).map(f=>{
         const off=inactive(plan,f.key);
@@ -203,9 +210,10 @@ function ArchResults({models}:{models:CaseModels}) {
   </section>;
 }
 
-export function CaseDetails({current,models,plan,direct,paired,fullArch,size,triangles,locked,results,error}:{
+export function CaseDetails({current,models,plan,direct,paired,fullArch,size,triangles,locked,results,error,adjust}:{
   current:LocalCase; models:CaseModels; plan:Plan; direct:boolean; paired:boolean; fullArch:boolean;
   size:string; triangles:number; locked:boolean; results:()=>void; error:string|null;
+  adjust?:(model:boolean)=>void;
 }) {
   return <main className="case-details" data-testid="case-details" aria-label="案例详情" tabIndex={0}>
     <div className="case-summary">
@@ -225,9 +233,9 @@ export function CaseDetails({current,models,plan,direct,paired,fullArch,size,tri
     </div>
     {error && <p role="alert">{error}</p>}
     <div className="case-section-heading"><h2>设计需求</h2><Guide plan={plan}/></div>
-    {direct && <p className="case-source-note">以下为当前设计设置，导入牙冠的原始制作参数未经核实。</p>}
-    <PlanCard model direct={direct} plan={plan} tooth={current.tooth}/>
-    <PlanCard model={false} plan={plan} tooth={current.tooth}/>
+    {direct && <p className="case-source-note">可按病例调整以下设置。修改参数会保留已有牙冠及雕刻结果。</p>}
+    <PlanCard model direct={direct} plan={plan} tooth={current.tooth} adjust={adjust} locked={locked}/>
+    <PlanCard model={false} direct={direct} plan={plan} tooth={current.tooth} adjust={adjust} locked={locked}/>
     <ArchResults models={models}/>
   </main>;
 }
