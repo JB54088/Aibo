@@ -1,6 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import {readAiCase} from '../src/lib/aiCase.ts'
+import {readAiCase} from '../src/features/cases/aiCase.ts'
 
 const file = (name, data='mesh', dir='folder/') => {
   const entry = new File([data], name)

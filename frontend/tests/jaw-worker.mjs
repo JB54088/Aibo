@@ -1,6 +1,6 @@
 import {readdirSync} from 'node:fs';
 import {strict as assert} from 'node:assert';
-import {initialGuidance,steps} from '../src/lib/jawMotion.ts';
+import {initialGuidance,steps} from '../src/features/inspection/jawMotion.ts';
 
 const dist = new URL('../dist/assets/', import.meta.url);
 const file = readdirSync(dist).find(name=>/^jawWorker-.*\.js$/.test(name));

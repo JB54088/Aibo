@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import { colorMapper, readAppearance } from '../src/lib/scanAppearance.ts'
-import { scanBundle, scanTexture, selectPreparationScans } from '../src/lib/scanSelection.ts'
+import { colorMapper, readAppearance } from '../src/features/cases/scanAppearance.ts'
+import { scanBundle, scanTexture, selectPreparationScans } from '../src/features/cases/scanSelection.ts'
 import { suggestScans } from '../src/features/model-builder/scanAssignment.ts'
 
 function inFolder(path) {

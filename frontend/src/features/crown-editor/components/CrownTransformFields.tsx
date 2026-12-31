@@ -1,4 +1,4 @@
-import type { CrownTransform, TransformMode } from '../lib/transform'
+import type { CrownTransform, TransformMode } from '../transform'
 
 const modes = [['translate', '移动'], ['rotate', '旋转'], ['scale', '缩放']] as const
 const fields = [

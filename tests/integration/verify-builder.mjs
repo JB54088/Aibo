@@ -6,7 +6,7 @@ import { join, extname } from 'node:path'
 import { resolveBuild } from '../../frontend/src/features/model-builder/builderRecovery.ts'
 import { defaults } from '../../frontend/src/features/model-builder/types.ts'
 import { printOptions } from '../../frontend/src/features/model-builder/casePlan.ts'
-import { defaults as plan } from '../../frontend/src/lib/prescription.ts'
+import { defaults as plan } from '../../frontend/src/features/cases/prescription.ts'
 import { checkPattern, readPrint } from './print-topology.mjs'
 
 const dist = new URL('../../frontend/dist/assets/', import.meta.url)

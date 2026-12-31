@@ -6,17 +6,17 @@
 Aibo/
 ├── frontend/
 │   ├── src/
-│   │   ├── components/             工作台组件
-│   │   ├── features/model-builder/ 牙模和代型
-│   │   │   ├── components/         界面与三维预览
-│   │   │   ├── hooks/              病例状态、任务调度和就位演示
-│   │   │   ├── geometry/           布尔运算、轮廓、沟槽与装配检测
-│   │   │   ├── workers/            打印模型与装配检查入口
-│   │   │   └── styles/             牙模样式
+│   │   ├── App.tsx                 病例流程与模块协调
+│   │   ├── components/             跨模块共享的工作台组件
+│   │   ├── features/
+│   │   │   ├── cases/              病例导入、处方、草稿与详情
+│   │   │   ├── margin-editor/      预备体、就位道和边缘线
+│   │   │   ├── crown-editor/       雕刻、变形和螺丝通道
+│   │   │   ├── inspection/         邻接、咬合、剖面与质量复核
+│   │   │   └── model-builder/      牙模、代型、装配与打印任务
 │   │   ├── viewer/                 相机、三维场景和拾取
-│   │   ├── lib/                    处方、病例、边缘线及咬合逻辑
 │   │   ├── services/               牙冠 Worker 客户端
-│   │   ├── workers/                牙冠和动态咬合 Worker
+│   │   ├── workers/                牙冠、口扫着色和动态咬合 Worker
 │   │   ├── assets/                 界面资源
 │   │   └── styles/                 公共样式
 │   ├── public/                     静态资源
@@ -32,13 +32,14 @@ Aibo/
 │   └── vendor/dentcraft/          随仓库分发的上游代码和许可
 ├── tests/                         跨层集成、浏览器验收和历史脚本
 ├── fixtures/                      前后端共用的模拟模型
-├── scripts/                       构建辅助脚本
+├── scripts/                       跨层构建脚本与预览构建判断
 ├── docs/                          操作和验证记录
 └── artifacts/                     本地验证输出，不提交
 ```
 
 ## 调用关系
 
+- 设计参数由[病例模块](../frontend/src/features/cases/prescription.ts)提供。专用组件和样式随功能归档。供主线程与 Worker 共用的计算代码可直接按文件导入，避免 Worker 加载 React 组件或样式。
 - 单冠设计由 [App.tsx](../frontend/src/App.tsx) 通过 [CoreClient](../frontend/src/services/coreClient.ts) 请求[牙冠 Worker](../frontend/src/workers/worker.ts)。它调用 [Rust 接口](../backend/core/src/api.rs) 生成的浏览器绑定。动态咬合由 [jawWorker.ts](../frontend/src/workers/jawWorker.ts) 单独执行。
 - 牙模通过[功能入口](../frontend/src/features/model-builder/index.ts)与工作台连接。[useCaseModels](../frontend/src/features/model-builder/hooks/useCaseModels.ts) 根据病例和处方调度各颌任务。[builderWorker.ts](../frontend/src/features/model-builder/workers/builderWorker.ts) 调用 [Rust 打印核心](../backend/core/src/model_builder/mod.rs) 及浏览器端 Manifold 完成裁剪、实体生成和检查。
 - [fitWorker.ts](../frontend/src/features/model-builder/workers/fitWorker.ts) 对当前牙冠、牙模和代型分别进行终点重叠与连续就位检查。预览控件在主线程运行。参考[打印模型](打印模型.md)。

@@ -1,6 +1,6 @@
 import { lazy, Suspense, useState } from 'react'
-import type { Plan } from '../../../lib/prescription'
-import { scanRole } from '../../../lib/scanSelection'
+import type { Plan } from '../../cases/prescription'
+import { scanRole } from '../../cases/scanSelection'
 import { assignScan, suggestScans, type Assignment } from '../scanAssignment'
 import type { ScanResult } from '../scanPreflight'
 import { names } from '../casePlan'

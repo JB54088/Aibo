@@ -1,5 +1,5 @@
-import type { CoreClient } from '../services/coreClient';
-import type { AxisAnalyzeResult, MarginDetectResult, OptimizeAxisResult, SourceInfo } from '../workers/worker';
+import type { CoreClient } from '../../services/coreClient';
+import type { AxisAnalyzeResult, MarginDetectResult, OptimizeAxisResult, SourceInfo } from '../../workers/worker';
 
 type Source = Pick<SourceInfo, 'bounds'>;
 type Direction = { upper: boolean; plateau: boolean; sources: Source[] };

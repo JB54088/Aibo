@@ -1,15 +1,15 @@
-import { patchColors, readReference, scanColors, type CaseReference } from './lib/scanCase';
-import { scanBundle, scanTexture, selectJawScans, selectPreparationScans } from './lib/scanSelection';
-import { clearPath, locatePreparation, marginSearchDegrees, preparationAxes, prepareInsertion } from './lib/preparationAxis';
+import { patchColors, readReference, scanColors, type CaseReference } from './features/cases/scanCase';
+import { scanBundle, scanTexture, selectJawScans, selectPreparationScans } from './features/cases/scanSelection';
+import { clearPath, locatePreparation, marginSearchDegrees, preparationAxes, prepareInsertion } from './features/margin-editor/preparationAxis';
 import { lazy, Suspense, useEffect, useMemo, useRef, useState } from 'react';
-import { MarginStroke, marginHandles, moveMarginAt, rememberMargin, restoreMargin, type MarginHistory } from './lib/margin';
-import { finalizeRedraw, redrawMargin } from './lib/marginRedraw';
+import { MarginStroke, marginHandles, moveMarginAt, rememberMargin, restoreMargin, type MarginHistory } from './features/margin-editor/margin';
+import { finalizeRedraw, redrawMargin } from './features/margin-editor/marginRedraw';
 import { CoreClient } from './services/coreClient';
-import { useMinimumShell } from './services/useMinimumShell';
-import { sliceReference, type SectionMark } from './lib/sectionMeasure';
-import { storeCrown, listCrowns, forgetCrown, readCrown, snapshotPair, type CrownDraft, type DraftHeader } from './services/crownDrafts';
-import { readAiCase, type AiCase } from './lib/aiCase';
-import { makeChannel, throughPoint, type Tilt } from './lib/channel';
+import { useMinimumShell } from './features/inspection/useMinimumShell';
+import { sliceReference, type SectionMark } from './features/inspection/sectionMeasure';
+import { storeCrown, listCrowns, forgetCrown, readCrown, snapshotPair, type CrownDraft, type DraftHeader } from './features/cases/crownDrafts';
+import { readAiCase, type AiCase } from './features/cases/aiCase';
+import { makeChannel, throughPoint, type Tilt } from './features/crown-editor/channel';
 import type {
   AppendResult,
   BrushStreamReply,
@@ -33,31 +33,31 @@ import {
   transformQuaternion,
   type CrownTransform,
   type TransformMode,
-} from './lib/transform';
+} from './features/crown-editor/transform';
 import Viewport from './components/Viewport';
-import CrownTransformFields from './components/CrownTransformFields';
+import CrownTransformFields from './features/crown-editor/components/CrownTransformFields';
 import {
   ModelDownloads, ModelLayers, useCaseModels, centerOfMargin, dieKey, names, printKey,
   preparationSync, loadModelBuilder, type Arch,
 } from './features/model-builder';
-import JawSimulator from './components/JawSimulator';
-import Requirements from './components/Requirements';
-import { CaseDetails, CaseRail } from './components/CaseDetails';
+import JawSimulator from './features/inspection/components/JawSimulator';
+import Requirements from './features/cases/components/Requirements';
+import { CaseDetails, CaseRail } from './features/cases/components/CaseDetails';
 import { Icon } from './components/Icon';
-import { crownGapMap, occlusionMap, type GapScale } from './lib/occlusion';
-import { CrownGapScale } from './components/CrownGapScale';
-import {liveOverlay, type LiveRequest, type LiveOverlay} from './lib/liveContacts';
-import { displayMap, Profile, type SectionPlane } from './components/Inspection';
-import { deformationAxis, gestureAmount, operations, type ArapCommand, type ArapKind } from './lib/arap';
-import { brushMode, initialBrushSettings, maskOperation, profileKey, protectedVertices, type BrushKind } from './lib/crownBrush';
+import { crownGapMap, occlusionMap, type GapScale } from './features/inspection/occlusion';
+import { CrownGapScale } from './features/inspection/components/CrownGapScale';
+import {liveOverlay, type LiveRequest, type LiveOverlay} from './features/inspection/liveContacts';
+import { displayMap, Profile, type SectionPlane } from './features/inspection/components/Inspection';
+import { deformationAxis, gestureAmount, operations, type ArapCommand, type ArapKind } from './features/crown-editor/arap';
+import { brushMode, initialBrushSettings, maskOperation, profileKey, protectedVertices, type BrushKind } from './features/crown-editor/crownBrush';
 import { Layer, Views, ToolPanel, MarginHelp, Stepper, BrushControls, BrushIcon, ContactIcon, type Detector, type Tool } from './components/Workbench';
-import { defaults, type Plan, exportPlan, calculationKey, crownGeometryKey, modelReview } from './lib/prescription';
-import {initialGuidance,type Excursion} from './lib/jawMotion';
+import { defaults, type Plan, exportPlan, calculationKey, crownGeometryKey, modelReview } from './features/cases/prescription';
+import {initialGuidance,type Excursion} from './features/inspection/jawMotion';
 import {volumeText} from './features/model-builder/format';
-import {contactOverlay,reviewTicket,shadowOverlay,motionOverlay,type RimSuggestion} from './lib/crownReview';
-import {AnatomyPanel,ContactPanel,CrownFindings,FitComparison,ReviewPanel,RimPanel,mm,useCrownReview} from './components/CrownReview';
-import {flankDistance} from './lib/crownQuality';
-import {fitOverlay,outerMovement,type FitView,type Movement} from './lib/refitComparison';
+import {contactOverlay,reviewTicket,shadowOverlay,motionOverlay,type RimSuggestion} from './features/inspection/crownReview';
+import {AnatomyPanel,ContactPanel,CrownFindings,FitComparison,ReviewPanel,RimPanel,mm,useCrownReview} from './features/inspection/components/CrownReview';
+import {flankDistance} from './features/inspection/crownQuality';
+import {fitOverlay,outerMovement,type FitView,type Movement} from './features/inspection/refitComparison';
 
 /** 牙冠解剖形态参数（DentCraft anatomy 模板倍率）。 */
 interface CrownShape {

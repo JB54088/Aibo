@@ -11,6 +11,6 @@
 | [core/tests/](core/tests/) 与 [core/examples/](core/examples/) | 原生集成测试、模拟样本和算法验证 |
 | [vendor/dentcraft/](vendor/dentcraft/) | 通过 Cargo 相对路径引用的第三方代码 |
 
-从仓库根目录运行 `npm run test:core` 和 `npm run build:core`。详见[核心模块与命令](core/README.md)。上游代码更新请遵照[版本记录和更新步骤](vendor/dentcraft/README.md)。`npm run test:vendor` 可独立测试这六个库。
+从仓库根目录运行 `npm run test:backend` 和 `npm run build:backend`。原来的 `test:core` 和 `build:core` 命令仍可使用。详见[核心模块与命令](core/README.md)。上游代码更新请遵照[版本记录和更新步骤](vendor/dentcraft/README.md)。`npm run test:vendor` 可独立测试这六个库。
 
 工作台当前的牙冠通信入口是 [CoreClient](../frontend/src/services/coreClient.ts)。

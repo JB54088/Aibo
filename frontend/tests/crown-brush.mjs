@@ -1,10 +1,10 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { BufferGeometry, Float32BufferAttribute, MeshStandardMaterial, Ray, ShaderLib, Vector3 } from 'three';
-import { brushMode, initialBrushSettings, profileKey, maskOperation, protectedVertices } from '../src/lib/crownBrush.ts';
+import { brushMode, initialBrushSettings, profileKey, maskOperation, protectedVertices } from '../src/features/crown-editor/crownBrush.ts';
 import { BrushPreview } from '../src/viewer/BrushPreview.ts';
 import { updateAttribute } from '../src/viewer/CrownBuffers.ts';
-import { cachedSurface, getSurface } from '../src/lib/marginSection.ts';
+import { cachedSurface, getSurface } from '../src/features/margin-editor/marginSection.ts';
 
 test('crown brush operations keep WASM geometry mode IDs and independent brush settings', () => {
   assert.deepEqual(brushMode,{drag:0,add:1,remove:2,smooth:3,flatten:4,refine:7,paint:8,erase:9});

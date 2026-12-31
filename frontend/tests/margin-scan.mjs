@@ -2,8 +2,8 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { BufferAttribute, BufferGeometry, Ray, Vector3 } from 'three';
 import init, { demo_jaw, make_margin_tracer, open_mesh } from '../generated/wasm/aier_core.js';
-import { marginHandles } from '../src/lib/margin.ts';
-import { MarginSurface, sectionFrame } from '../src/lib/marginSection.ts';
+import { marginHandles } from '../src/features/margin-editor/margin.ts';
+import { MarginSurface, sectionFrame } from '../src/features/margin-editor/marginSection.ts';
 
 await init({module_or_path:readFileSync(new URL('../generated/wasm/aier_core_bg.wasm',import.meta.url))});
 function index(part) {

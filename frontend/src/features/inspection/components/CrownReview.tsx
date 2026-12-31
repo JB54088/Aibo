@@ -1,11 +1,11 @@
 import {useEffect, useMemo, useState} from 'react';
-import {excursions, type Excursion, type Guidance} from '../lib/jawMotion';
-import type {CoreClient} from '../services/coreClient';
-import type {CrownReview,Feature,RimSuggestion} from '../lib/crownReview';
-import {classifyReview,flankDistance} from '../lib/crownQuality';
-import type {LiveOverlay} from '../lib/liveContacts';
-import {targetRows, type FitView, type Movement, type Targets} from '../lib/refitComparison';
-import {Stepper} from './Workbench';
+import {excursions, type Excursion, type Guidance} from '../jawMotion';
+import type {CoreClient} from '../../../services/coreClient';
+import type {CrownReview,Feature,RimSuggestion} from '../crownReview';
+import {classifyReview,flankDistance} from '../crownQuality';
+import type {LiveOverlay} from '../liveContacts';
+import {targetRows, type FitView, type Movement, type Targets} from '../refitComparison';
+import {Stepper} from '../../../components/Workbench';
 import '../styles/review.css';
 
 type Input = {client:CoreClient|null; positions?:Float32Array; tooth:number; minimum:number;

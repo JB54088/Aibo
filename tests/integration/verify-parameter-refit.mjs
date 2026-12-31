@@ -1,8 +1,8 @@
 // Exercise the same production Worker, WASM and indexed crown that the browser uses.
 import assert from 'node:assert/strict';
 import {call} from './worker-harness.mjs';
-import {defaults} from '../../frontend/src/lib/prescription.ts';
-import {outerMovement} from '../../frontend/src/lib/refitComparison.ts';
+import {defaults} from '../../frontend/src/features/cases/prescription.ts';
+import {outerMovement} from '../../frontend/src/features/inspection/refitComparison.ts';
 
 const tooth=26,axis=[0,0,-1];const [upper,lower]=await call('demo_arch',{tooth})
 await call('open_mesh',{bytes:upper,format:'ply'}); await call('append_mesh',{bytes:lower,format:'ply'});

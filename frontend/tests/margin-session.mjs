@@ -7,8 +7,8 @@ import init, { demo_jaw, make_margin_tracer, open_mesh } from '../generated/wasm
 import { DentalCameraControls } from '../src/viewer/DentalCameraControls.ts';
 import { MarginProbe } from '../src/viewer/MarginProbe.ts';
 import { StrokeSampler, strokeMetric } from '../src/viewer/StrokeSampler.ts';
-import { redrawMargin, finalizeRedraw } from '../src/lib/marginRedraw.ts';
-import { marginHandles, MarginStroke, moveMarginAt, rememberMargin, restoreMargin } from '../src/lib/margin.ts';
+import { redrawMargin, finalizeRedraw } from '../src/features/margin-editor/marginRedraw.ts';
+import { marginHandles, MarginStroke, moveMarginAt, rememberMargin, restoreMargin } from '../src/features/margin-editor/margin.ts';
 
 await init({module_or_path:readFileSync(new URL('../generated/wasm/aier_core_bg.wasm',import.meta.url))});
 const width = 1910, height = 830;

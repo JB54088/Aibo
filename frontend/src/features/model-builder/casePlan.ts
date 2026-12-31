@@ -1,4 +1,4 @@
-import { grooveInputs, type GroovePlan, type Plan } from '../../lib/prescription.ts'
+import { grooveInputs, type GroovePlan, type Plan } from '../cases/prescription.ts'
 import { defaults, type Arch, type Options } from './types.ts'
 
 export type ModelPlan = Pick<Plan, 'range' | 'base' | 'model' | 'die' | 'wall'> & GroovePlan

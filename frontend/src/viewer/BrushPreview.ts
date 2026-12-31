@@ -1,5 +1,5 @@
 import { BufferAttribute, DynamicDrawUsage, Matrix4, Object3D, Vector3, type MeshStandardMaterial, type BufferGeometry } from 'three';
-import type { MaskOperation } from '../lib/crownBrush';
+import type { MaskOperation } from '../features/crown-editor/crownBrush';
 import { BrushFootprint } from './BrushFootprint.ts';
 import { applyBrushPatches, updateAttribute, updateCrownBuffers } from './CrownBuffers.ts';
 

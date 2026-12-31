@@ -1,7 +1,7 @@
 // Exercise the exact bundled worker, including vertex indexing after a topology edit.
 import assert from 'node:assert/strict'
 import { call } from './worker-harness.mjs'
-import { defaults } from '../../frontend/src/lib/prescription.ts'
+import { defaults } from '../../frontend/src/features/cases/prescription.ts'
 
 const save = () => call('save_crown_draft')
 const stl = () => call('export_crown',{format:'stl'})

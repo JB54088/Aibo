@@ -3,10 +3,41 @@ import { createServer } from 'node:http'
 import { once } from 'node:events'
 import { spawn, execFile } from 'node:child_process'
 import { promisify } from 'node:util'
-import { readdirSync, readFileSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, utimesSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { dirname, join } from 'node:path'
 import { setTimeout as sleep } from 'node:timers/promises'
 import assert from 'node:assert/strict'
 import { openWindowsPreview } from '../../frontend/scripts/open-windows-preview.mjs'
+import { requiredBuild } from '../../scripts/preview-build.mjs'
+
+// Use a disposable project so testing stale assets never touches open cases or the real build.
+const root = mkdtempSync(join(tmpdir(),'aibo-preview-'))
+function touch(name, time) {
+  const file = join(root,name)
+  mkdirSync(dirname(file),{recursive:true})
+  writeFileSync(file,'')
+  utimesSync(file,time,time)
+}
+try {
+  assert.equal(requiredBuild(root),'build:all')
+  for (const input of ['backend/core/src/lib.rs','backend/core/Cargo.toml','backend/core/Cargo.lock',
+    'backend/vendor/dentcraft/src/lib.rs','frontend/src/features/cases/aiCase.ts','frontend/public/test.txt',
+    'frontend/index.html','frontend/vite.config.ts','frontend/package.json','frontend/package-lock.json',
+    'frontend/tsconfig.json','fixtures/crown-16.obj','fixtures/prepared-tooth.stl']) touch(input,100)
+  for (const ext of ['.js','.d.ts','_bg.wasm']) touch('frontend/generated/wasm/aier_core'+ext,200)
+  assert.equal(requiredBuild(root),'build:frontend')
+  touch('frontend/dist/assets/app.js',300)
+  touch('frontend/dist/index.html',300)
+  touch('backend/vendor/dentcraft/target/debug/test',400)
+  assert.equal(requiredBuild(root),undefined)
+  touch('frontend/src/features/crown-editor/crownBrush.ts',400)
+  assert.equal(requiredBuild(root),'build:frontend')
+  touch('backend/core/src/api/brush.rs',400)
+  assert.equal(requiredBuild(root),'build:all')
+} finally {
+  rmSync(root,{recursive:true,force:true})
+}
 
 // Exercise the Windows handoff without opening a GUI on CI.
 const local = 'http://127.0.0.1:4174/'

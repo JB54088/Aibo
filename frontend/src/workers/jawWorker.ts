@@ -1,4 +1,4 @@
-import {indexOpposition, jawPose, steps, type Surface, type Query} from '../lib/jawMotion';
+import {indexOpposition, jawPose, steps, type Surface, type Query} from '../features/inspection/jawMotion';
 
 let measure:ReturnType<typeof indexOpposition> | null = null;
 let generation=0;

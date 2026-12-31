@@ -11,15 +11,15 @@ import { standardDirections, standardDistance, visibleBounds } from '../viewer/s
 import { ChannelHandle } from '../viewer/ChannelHandle';
 import { BrushPreview } from '../viewer/BrushPreview';
 import { SectionContours, projectSection, moveSection, paintSection } from '../viewer/SectionGuide';
-import type { MaskOperation } from '../lib/crownBrush';
+import type { MaskOperation } from '../features/crown-editor/crownBrush';
 import { brushPick, StrokeSampler, strokeMetric, strokeSpacing, type BrushPick } from '../viewer/StrokeSampler';
-import type { ChannelPreview, Point3, Tilt } from '../lib/channel';
-import { cachedSurface, prepareSurface } from '../lib/marginSection';
+import type { ChannelPreview, Point3, Tilt } from '../features/crown-editor/channel';
+import { cachedSurface, prepareSurface } from '../features/margin-editor/marginSection';
 import { TransformControls } from 'three/examples/jsm/controls/TransformControls.js';
 import type { AxisAnalyzeResult, CrownPlacementData, MeshBuffers, OpenStlResult } from '../workers/worker';
-import type { CrownTransform, TransformMode } from '../lib/transform';
+import type { CrownTransform, TransformMode } from '../features/crown-editor/transform';
 
-import type { SectionMark, SectionPlane } from '../lib/sectionMeasure';
+import type { SectionMark, SectionPlane } from '../features/inspection/sectionMeasure';
 
 export type { PrintLayer };
 

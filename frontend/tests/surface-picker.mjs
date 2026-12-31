@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import * as T from 'three';
 import init, { open_mesh } from '../generated/wasm/aier_core.js';
-import { cachedSurface, getSurface, prepareSurface } from '../src/lib/marginSection.ts';
+import { cachedSurface, getSurface, prepareSurface } from '../src/features/margin-editor/marginSection.ts';
 import { SurfacePicker } from '../src/viewer/SurfacePicker.ts';
 
 const picker = new SurfacePicker();

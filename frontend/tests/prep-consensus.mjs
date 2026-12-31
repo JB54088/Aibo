@@ -1,6 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { plateauSeeds, consensusSeed } from '../src/lib/prepConsensus.ts'
+import { plateauSeeds, consensusSeed } from '../src/features/margin-editor/prepConsensus.ts'
 
 function ring(id,offset,reverse=false) {
   const curve = new Float32Array(3*120)

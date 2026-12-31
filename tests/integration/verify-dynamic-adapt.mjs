@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import {call} from './worker-harness.mjs'
-import {defaults} from '../../frontend/src/lib/prescription.ts'
+import {defaults} from '../../frontend/src/features/cases/prescription.ts'
 const tooth=16, axis=[0,0,-1]
 const [upper,lower]=await call('demo_arch',{tooth})
 await call('open_mesh',{format:'ply',bytes:upper})

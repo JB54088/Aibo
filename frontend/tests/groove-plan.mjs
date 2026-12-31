@@ -1,6 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { calculationKey, crownGeometryKey, defaults, fields } from '../src/lib/prescription.ts'
+import { calculationKey, crownGeometryKey, defaults, fields } from '../src/features/cases/prescription.ts'
 import { CoreClient } from '../src/services/coreClient.ts'
 
 test('only groove and model options leave the effective crown geometry key unchanged', () => {

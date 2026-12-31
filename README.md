@@ -28,11 +28,13 @@ Aibo 是一个在浏览器中运行的单冠设计与牙科打印模型工作台
 
 | 目录 | 职责 | 主要入口 |
 | --- | --- | --- |
-| [frontend/](frontend/) | React、TypeScript、Three.js 界面和 Web Worker | [App.tsx](frontend/src/App.tsx) · [算法客户端](frontend/src/services/coreClient.ts) |
+| [frontend/](frontend/) | React、TypeScript、Three.js 界面和 Web Worker | [App.tsx](frontend/src/App.tsx) · [功能模块](frontend/src/features/) · [算法客户端](frontend/src/services/coreClient.ts) |
 | [backend/](backend/) · [core/](backend/core/) | Rust 几何算法、WASM 接口、原生测试和示例生成器 | [lib.rs](backend/core/src/lib.rs) · [api.rs](backend/core/src/api.rs) |
 | [backend/vendor/dentcraft/](backend/vendor/dentcraft/) | 随仓库提供的六个 DentCraft 算法库 | [上游版本与许可](backend/vendor/dentcraft/README.md) |
-| [牙模功能](frontend/src/features/model-builder/) | 牙模与代型的组件、任务调度、几何运算和 Worker | [index.ts](frontend/src/features/model-builder/index.ts) |
+| [scripts/](scripts/) | 前后端构建与预览检查 | [预览构建判断](scripts/preview-build.mjs) |
 | [tests/](tests/) | 跨层集成、浏览器验收和历史脚本 | [测试说明](tests/README.md) |
+
+按功能查看前端源码可直接进入[病例与设计需求](frontend/src/features/cases/)、[数据修整与边缘线](frontend/src/features/margin-editor/)、[冠编辑](frontend/src/features/crown-editor/)、[检测与咬合](frontend/src/features/inspection/)或[牙模与代型](frontend/src/features/model-builder/)。各模块对应的后端算法见[源码索引](docs/算法源码索引.md)。
 
 当前版本在浏览器的 Web Worker 内运行 Rust 编译生成的 WASM，无需单独启动 API 服务。开发服务器默认使用 5174 端口。生产构建可以静态部署。
 
@@ -58,12 +60,12 @@ npm run dev
 | 命令 | 用途 |
 | --- | --- |
 | `npm run setup` | 首次安装前端依赖并生成 WASM |
-| `npm run build:core` | 修改 Rust 后或从旧目录结构更新时，生成 `frontend/generated/wasm/` |
+| `npm run build:backend` 或 `npm run build:core` | 修改 Rust 后生成 `frontend/generated/wasm/` |
 | `npm run dev` | 启动前端开发服务 |
-| `npm run build` | 检查 TypeScript 并生成 `frontend/dist/` |
+| `npm run build:frontend` 或 `npm run build` | 检查 TypeScript 并生成 `frontend/dist/` |
 | `npm run build:all` | 顺序构建 Rust WASM 与前端 |
 | `npm run preview -- --host 127.0.0.1` | 在本机预览生产构建，默认端口为 4174 |
-| `npm run test:core` | 运行 Aibo 计算核心的 Rust 原生测试 |
+| `npm run test:backend` 或 `npm run test:core` | 运行 Aibo 计算核心的 Rust 原生测试 |
 | `npm run test:refit` | 验证[调整间距与保留雕刻](docs/设计需求与工作台.md)及导出重载 |
 | `npm run test:builder` | 使用已构建的打印模型 Worker 验证实心、空心、蜂窝、范围、代型和 STL |
 | `npm run test:vendor` | 单独运行六个 DentCraft 算法库的测试 |

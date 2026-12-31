@@ -2,8 +2,8 @@ import test from 'node:test'
 import assert from 'node:assert/strict'
 import {readFileSync} from 'node:fs'
 import init, {make_crown_editor, open_mesh} from '../generated/wasm/aier_core.js'
-import {loadAiContacts,neighborFdi} from '../src/lib/aiContacts.ts'
-import {reviewCrown,reviewTicket} from '../src/lib/crownReview.ts'
+import {loadAiContacts,neighborFdi} from '../src/features/inspection/aiContacts.ts'
+import {reviewCrown,reviewTicket} from '../src/features/inspection/crownReview.ts'
 
 await init({module_or_path:readFileSync(new URL('../generated/wasm/aier_core_bg.wasm',import.meta.url))})
 

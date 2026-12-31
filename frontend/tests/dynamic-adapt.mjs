@@ -1,8 +1,8 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import {motionEnvelope,indexEnvelope,reliefDemand,improvedMotion,shadowPreserved,crossingsPreserved,antagonistPreserved,adaptDynamic} from '../src/lib/dynamicAdapt.ts'
-import {initialGuidance,indexOpposition,jawPose,steps} from '../src/lib/jawMotion.ts'
-import {simulateReview} from '../src/lib/crownReview.ts'
+import {motionEnvelope,indexEnvelope,reliefDemand,improvedMotion,shadowPreserved,crossingsPreserved,antagonistPreserved,adaptDynamic} from '../src/features/inspection/dynamicAdapt.ts'
+import {initialGuidance,indexOpposition,jawPose,steps} from '../src/features/inspection/jawMotion.ts'
+import {simulateReview} from '../src/features/inspection/crownReview.ts'
 
 const plane={
  xyz:new Float32Array([-20,-20,0,20,-20,0,20,20,0,-20,20,0]),

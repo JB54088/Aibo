@@ -2,9 +2,9 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {readFileSync} from 'node:fs';
 import init,{open_mesh,make_crown_editor} from '../generated/wasm/aier_core.js';
-import {liveOverlay} from '../src/lib/liveContacts.ts';
-import {contactOverlay,reviewCrown,reviewTicket} from '../src/lib/crownReview.ts';
-import {occlusionMap} from '../src/lib/occlusion.ts';
+import {liveOverlay} from '../src/features/inspection/liveContacts.ts';
+import {contactOverlay,reviewCrown,reviewTicket} from '../src/features/inspection/crownReview.ts';
+import {occlusionMap} from '../src/features/inspection/occlusion.ts';
 
 const request={side:'mesial',tooth:16,target:-0.04,nearOnly:false};
 const input=(...values)=>({values:Float32Array.from(values),sampled:values.length});

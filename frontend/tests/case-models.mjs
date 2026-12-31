@@ -1,7 +1,7 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { Matrix4, Vector3 } from 'three'
-import { defaults, calculationKey, validate } from '../src/lib/prescription.ts'
+import { defaults, calculationKey, validate } from '../src/features/cases/prescription.ts'
 import { centerOfMargin, matchArches, printOptions } from '../src/features/model-builder/casePlan.ts'
 import { registeredFinish } from '../src/features/model-builder/geometry/range.ts'
 

@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import {crownGapMap} from '../src/lib/occlusion.ts'
+import {crownGapMap} from '../src/features/inspection/occlusion.ts'
 
 const scale={low:-0.10,high:0.23,proximal:true}
 

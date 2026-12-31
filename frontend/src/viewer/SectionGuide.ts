@@ -2,7 +2,7 @@ import {
   BufferAttribute, BufferGeometry, Group, LineBasicMaterial, LineSegments, Vector2, Vector3,
   type OrthographicCamera,
 } from 'three';
-import type { SectionMark, SectionPlane } from '../lib/sectionMeasure';
+import type { SectionMark, SectionPlane } from '../features/inspection/sectionMeasure';
 
 const colors = { crown:0x13a176, inner:0x13a176, prep:0x315ed8, minimum:0x4b5159, uncertain:0xed7c18, opposing:0x758599 };
 type Layer = keyof typeof colors;

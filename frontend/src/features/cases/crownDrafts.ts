@@ -1,6 +1,6 @@
-import type { Plan } from '../lib/prescription';
-import type { AiCase } from '../lib/aiCase';
-import { scanTexture } from '../lib/scanSelection';
+import type { Plan } from './prescription';
+import type { AiCase } from './aiCase';
+import { scanTexture } from './scanSelection';
 
 // Only an explicit Save persists geometry. Keep the lightweight index separate
 // so opening setup does not load every mesh into memory. No file/patient names.

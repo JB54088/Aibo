@@ -2,7 +2,7 @@
 // the slower signed contact solve on both complete synthetic arches.
 import assert from 'node:assert/strict';
 import { call } from './worker-harness.mjs';
-import { defaults } from '../../frontend/src/lib/prescription.ts';
+import { defaults } from '../../frontend/src/features/cases/prescription.ts';
 
 const tooth = 26;
 const axis = [0, 0, -1];

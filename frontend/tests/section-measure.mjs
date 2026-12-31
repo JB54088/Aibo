@@ -3,7 +3,7 @@ import assert from 'node:assert/strict'
 import {
   sectionBasis, sectionCamera, sectionDistances, sectionEdges, sectionFit, sectionMark, sectionSnap,
   referenceGroups, sliceLayers, sliceReference, sliceSurface
-} from '../src/lib/sectionMeasure.ts'
+} from '../src/features/inspection/sectionMeasure.ts'
 
 const close=(actual,expected,tol=1e-7)=>assert(Math.abs(actual-expected)<tol,actual+' vs '+expected)
 const zPlane={normal:[0,0,4],origin:[0,0,0]}

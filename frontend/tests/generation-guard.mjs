@@ -1,6 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import {prepareInsertion,clearPath} from '../src/lib/preparationAxis.ts'
+import {prepareInsertion,clearPath} from '../src/features/margin-editor/preparationAxis.ts'
 import {CoreClient} from '../src/services/coreClient.ts'
 
 const axis=[0,0,-1],points=new Float32Array([0,0,0,1,0,0,0,1,0])

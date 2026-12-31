@@ -1,11 +1,12 @@
 // Both Windows launchers and npm preview use this local entry point.
 import { createHash } from 'node:crypto'
-import { spawn, spawnSync } from 'node:child_process'
-import { existsSync, readFileSync, readdirSync, realpathSync, statSync } from 'node:fs'
+import { spawn } from 'node:child_process'
+import { existsSync, readFileSync, realpathSync } from 'node:fs'
 import { fileURLToPath } from 'node:url'
 import { parseArgs } from 'node:util'
 import { openWindowsPreview } from './open-windows-preview.mjs'
 import { previewAssets } from './preview-assets.mjs'
+import { ensurePreviewBuild } from '../../scripts/preview-build.mjs'
 
 const root = realpathSync(fileURLToPath(new URL('../..',import.meta.url)))
 process.chdir(root)
@@ -20,27 +21,6 @@ const local = ['127.0.0.1','localhost','::1'].includes(host)
 const url = 'http://' + (host.includes(':') ? '['+host+']' : host) + ':' + port + '/'
 const identity = createHash('sha256').update(root).digest('hex')
 const entry = 'frontend/dist/index.html'
-const wasm = 'frontend/generated/wasm/aier_core_bg.wasm'
-
-function newer(file, time) {
-  const stat = statSync(file)
-  if (stat.isFile()) return stat.mtimeMs > time
-  return readdirSync(file,{withFileTypes:true}).some(item =>
-    item.name !== 'target' && !item.isSymbolicLink() && newer(file+'/'+item.name,time))
-}
-
-function requiredBuild() {
-  const core = 'frontend/generated/wasm/aier_core'
-  if (![wasm,core+'.js',core+'.d.ts'].every(f => existsSync(f))) return 'build:all'
-  const compiled = statSync(wasm).mtimeMs
-  if (['backend/core/src','backend/core/Cargo.toml','backend/core/Cargo.lock','backend/vendor/dentcraft']
-    .some(f => newer(f,compiled))) return 'build:all'
-  if (!existsSync(entry) || !existsSync('frontend/dist/assets')) return 'build'
-  const bundled = statSync(entry).mtimeMs
-  if (['frontend/src','frontend/generated/wasm','frontend/public','frontend/index.html',
-    'frontend/vite.config.ts','frontend/package.json','frontend/package-lock.json','frontend/tsconfig.json',
-    'fixtures/crown-16.obj','fixtures/prepared-tooth.stl'].some(f => newer(f,bundled))) return 'build'
-}
 
 async function probe() {
   if (!local) return false
@@ -75,13 +55,7 @@ async function main() {
   if (!existsSync('frontend/node_modules/vite/package.json'))
     throw Error('Run npm run setup from the project root first.')
   const existing = await probe()
-  const script = requiredBuild()
-  if (script) {
-    const run = spawnSync(process.execPath,[process.env.npm_execpath,'run',script],{
-      cwd:root,stdio:'inherit',windowsHide:true,
-    })
-    if (run.error || run.status !== 0) throw Error('Unable to build Aibo. Check npm run '+script)
-  }
+  ensurePreviewBuild(root)
   if (existing) return reuse()
   const { preview } = await import('vite')
   const windowsOpen = values.open && local && process.platform === 'win32' && !process.env.BROWSER

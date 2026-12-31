@@ -1,13 +1,13 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
-import { Icon } from './Icon';
+import { Icon } from '../../../components/Icon';
 import { sectionBasis, sectionCamera, sectionDistances, sectionEdges, sectionFit, sectionMark, sectionSnap,
   type Layer, type SectionMark, type SectionPlane, type SectionPoint, type SectionView, type XY,
-} from '../lib/sectionMeasure';
+} from '../sectionMeasure';
 import '../styles/sectionMeasure.css';
-import type { HeatmapPack } from '../workers/worker';
+import type { HeatmapPack } from '../../../workers/worker';
 
-export type {SectionPlane,SectionMark} from '../lib/sectionMeasure';
+export type {SectionPlane,SectionMark} from '../sectionMeasure';
 
 // Keep invalid samples out of both interpolation and display. The native solver
 // uses NaN for unmeasured occlusion vertices and 99 for rays missing the other jaw.

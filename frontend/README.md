@@ -5,12 +5,15 @@ React、TypeScript 和 Three.js 负责界面、交互和三维显示。计算任
 | 位置 | 职责 |
 | --- | --- |
 | [src/App.tsx](src/App.tsx) | 病例、设计步骤和工作台状态 |
-| [src/components/](src/components/) | 牙位图、参数面板、视口和工具栏 |
+| [src/components/](src/components/) | 共享图标、视口、工作台控件和更新提示 |
+| [src/features/cases/](src/features/cases/) | 导入口扫与 AI 病例、设计需求、牙位图、案例详情和本机草稿 |
+| [src/features/margin-editor/](src/features/margin-editor/) | 预备体定位、就位方向、边缘线绘制与剖面 |
+| [src/features/crown-editor/](src/features/crown-editor/) | 笔刷、螺丝通道、局部变形与整体变换 |
+| [src/features/inspection/](src/features/inspection/) | 薄壁参考面、剖面测量、牙冠复核、邻接与动态咬合 |
 | [src/features/model-builder/](src/features/model-builder/) | 配套牙模与代型，入口为 [index.ts](src/features/model-builder/index.ts) |
 | [src/viewer/](src/viewer/) | 相机、场景、牙模图层和三维拾取 |
-| [src/lib/](src/lib/) | 设计参数、病例解析、边缘线与咬合计算 |
 | [src/services/](src/services/) | 主线程和牙冠算法 Worker 的通信接口 |
-| [src/workers/](src/workers/) | 牙冠核心和动态咬合 Worker |
+| [src/workers/](src/workers/) | 牙冠核心、扫描颜色和动态咬合 Worker |
 | [src/assets/](src/assets/)、[src/styles/](src/styles/) | 界面图片和公共样式 |
 | [public/](public/) | 随应用发布的静态资源和许可 |
 | [tests/](tests/) | 前端及生产 Worker 测试 |

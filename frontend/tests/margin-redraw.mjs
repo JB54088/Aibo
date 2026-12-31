@@ -1,8 +1,8 @@
 import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
 import test from 'node:test'
-import { marginHandles, moveMarginAt } from '../src/lib/margin.ts'
-import { finalizeRedraw, redrawMargin, validateRedraw } from '../src/lib/marginRedraw.ts'
+import { marginHandles, moveMarginAt } from '../src/features/margin-editor/margin.ts'
+import { finalizeRedraw, redrawMargin, validateRedraw } from '../src/features/margin-editor/marginRedraw.ts'
 import init, { demo_jaw, make_margin_tracer, open_mesh } from '../generated/wasm/aier_core.js'
 
 const z=[0,0,1]

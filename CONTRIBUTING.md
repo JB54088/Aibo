@@ -10,7 +10,7 @@
 | 跨层与浏览器测试 | `tests/integration/`、`tests/e2e/` | `test: verify combined model exports` |
 | 使用说明和测试记录 | `docs/` | `docs: explain the sample workflow` |
 
-前端牙模功能集中在 `frontend/src/features/model-builder/`，从模块的 `index.ts` 引入。Rust 单冠和编辑工具按 `backend/core/src/api/` 子模块组织，打印模型核心位于 `backend/core/src/model_builder/`。各层的独立测试留在 `frontend/tests/` 和 `backend/core/tests/`。详见[架构说明](docs/architecture.md)。
+前端按[功能模块](frontend/README.md)组织。专用组件、样式和逻辑放在 `frontend/src/features/` 的对应模块中，共用控件放在 `frontend/src/components/`。牙模功能从 `model-builder/index.ts` 引入。Rust 单冠和编辑工具按 `backend/core/src/api/` 子模块组织，打印模型核心位于 `backend/core/src/model_builder/`。各层的独立测试留在 `frontend/tests/` 和 `backend/core/tests/`。详见[架构说明](docs/architecture.md)。
 
 首次开发按 [README](README.md) 安装依赖并生成 WASM。修改 Rust 后先运行 `npm run test:core` 和 `npm run build:core`。修改前端或跨层接口后运行 `npm test`。只修改文档时检查相关链接和命令即可。
 

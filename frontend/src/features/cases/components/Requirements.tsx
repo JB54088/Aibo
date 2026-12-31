@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from 'react';
-import { checkScans, scanWarnings, type ScanResult } from '../features/model-builder/scanPreflight';
-import ScanPrintEntry from '../features/model-builder/components/ScanPrintEntry';
+import { checkScans, scanWarnings, type ScanResult } from '../../model-builder/scanPreflight';
+import ScanPrintEntry from '../../model-builder/components/ScanPrintEntry';
 import {
   defaults,
   fields,
@@ -9,12 +9,12 @@ import {
   type Field,
   type Key,
   type Plan,
-} from '../lib/prescription';
+} from '../prescription';
 import ToothChart, { toothName, TOOTH_NAMES } from './ToothChart';
-import type { DraftHeader } from '../services/crownDrafts';
-import { Icon } from './Icon';
+import type { DraftHeader } from '../crownDrafts';
+import { Icon } from '../../../components/Icon';
 
-const diagram = new URL('../assets/parameters.jpg', import.meta.url).href;
+const diagram = new URL('../../../assets/parameters.jpg', import.meta.url).href;
 function Detail({ item }: { item: Field }) {
   const model = fields.indexOf(item) < 6 || item.key === 'process';
   const point: Partial<Record<Key, number[]>> = {

@@ -4,8 +4,8 @@
 import assert from 'node:assert/strict'
 import {readFileSync,readdirSync} from 'node:fs'
 import {join} from 'node:path'
-import {defaults} from '../../frontend/src/lib/prescription.ts'
-import {reviewTicket} from '../../frontend/src/lib/crownReview.ts'
+import {defaults} from '../../frontend/src/features/cases/prescription.ts'
+import {reviewTicket} from '../../frontend/src/features/inspection/crownReview.ts'
 import {call} from './worker-harness.mjs'
 
 const dir=process.env.AIBO_PAIR

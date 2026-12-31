@@ -2,7 +2,7 @@
 // patient identifiers, local paths, point coordinates or mesh output.
 import assert from 'node:assert/strict'
 import {localMolar} from './local-molar.mjs'
-import {defaults} from '../../frontend/src/lib/prescription.ts'
+import {defaults} from '../../frontend/src/features/cases/prescription.ts'
 import {call} from './worker-harness.mjs'
 
 const {args,tooth,upper,start}=await localMolar()

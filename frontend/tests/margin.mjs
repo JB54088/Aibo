@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { MarginStroke, marginHandles, moveMargin, rememberMargin, restoreMargin } from '../src/lib/margin.ts';
+import { MarginStroke, marginHandles, moveMargin, rememberMargin, restoreMargin } from '../src/features/margin-editor/margin.ts';
 
 for (const n of [12, 72, 215, 222, 401]) {
   const handles = marginHandles(n);

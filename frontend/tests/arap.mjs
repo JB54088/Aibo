@@ -1,6 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { deformationAxis, gestureAmount, encodeArap } from '../src/lib/arap.ts'
+import { deformationAxis, gestureAmount, encodeArap } from '../src/features/crown-editor/arap.ts'
 
 test('ARAP uses the actual occlusal placement and manual model axes', () => {
   assert.deepEqual(deformationAxis('auto',true,[0,3,-4]),[0,.6,-.8])

@@ -3,7 +3,7 @@ import { bindTeeth } from '../teeth'
 import { registeredFinish } from '../geometry/range'
 import { preparePrintPreview } from '../geometry/printPreview'
 import type { Request, Reply, Geometry, Report, Scan } from '../types'
-import { colorMapper, readAppearance } from '../../../lib/scanAppearance'
+import { colorMapper, readAppearance } from '../../cases/scanAppearance'
 
 let builder: ModelBuilder | undefined
 let mapColors: ReturnType<typeof colorMapper> | undefined

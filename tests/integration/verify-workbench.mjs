@@ -2,11 +2,11 @@
 // Run after npm run build in frontend. Requires Node 22.18 or later.
 import assert from 'node:assert/strict';
 import { call } from './worker-harness.mjs';
-import { makeChannel } from '../../frontend/src/lib/channel.ts';
-import { marginHandles, moveMargin } from '../../frontend/src/lib/margin.ts';
-import { defaults, fields, validate, calculationKey, inactive } from '../../frontend/src/lib/prescription.ts';
-import { occlusionMap } from '../../frontend/src/lib/occlusion.ts';
-import { indexOpposition, excursions, initialGuidance, jawPose, steps } from '../../frontend/src/lib/jawMotion.ts';
+import { makeChannel } from '../../frontend/src/features/crown-editor/channel.ts';
+import { marginHandles, moveMargin } from '../../frontend/src/features/margin-editor/margin.ts';
+import { defaults, fields, validate, calculationKey, inactive } from '../../frontend/src/features/cases/prescription.ts';
+import { occlusionMap } from '../../frontend/src/features/inspection/occlusion.ts';
+import { indexOpposition, excursions, initialGuidance, jawPose, steps } from '../../frontend/src/features/inspection/jawMotion.ts';
 
 const measured = fields.filter(f => !f.modelOnly);
 assert.equal(fields.length, 22);

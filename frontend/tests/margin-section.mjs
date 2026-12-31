@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { BufferGeometry, Float32BufferAttribute, Ray, Vector3 } from 'three';
-import { MarginSurface, sectionFrame, snapShoulder } from '../src/lib/marginSection.ts';
-import { marginHandles, moveMarginAt } from '../src/lib/margin.ts';
+import { MarginSurface, sectionFrame, snapShoulder } from '../src/features/margin-editor/marginSection.ts';
+import { marginHandles, moveMarginAt } from '../src/features/margin-editor/margin.ts';
 
 // Two faces meet at a 90 degree shoulder. A second disconnected sheet
 // crosses the same cutting plane close to the cursor.

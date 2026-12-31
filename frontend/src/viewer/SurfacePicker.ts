@@ -1,5 +1,5 @@
 import * as THREE from 'three';
-import { cachedSurface } from '../lib/marginSection.ts';
+import { cachedSurface } from '../features/margin-editor/marginSection.ts';
 
 /** Use the margin index when ready. Never rebuild a changing sculpt mesh in a pointer event. */
 export class SurfacePicker {

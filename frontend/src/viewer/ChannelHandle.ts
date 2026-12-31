@@ -1,6 +1,6 @@
 import { CylinderGeometry, Group, Mesh, MeshBasicMaterial, MeshStandardMaterial, Plane,
   SphereGeometry, Vector3, type Camera, type Raycaster } from 'three';
-import type { ChannelPreview, Tilt } from '../lib/channel.ts';
+import type { ChannelPreview, Tilt } from '../features/crown-editor/channel.ts';
 
 const up = new Vector3(0, 1, 0);
 

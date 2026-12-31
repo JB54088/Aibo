@@ -2,7 +2,7 @@ import test from 'node:test'
 import assert from 'node:assert/strict'
 import {readFileSync} from 'node:fs'
 import init,{make_crown_editor,open_mesh,restore_crown_draft} from '../generated/wasm/aier_core.js'
-import {importedLining} from '../src/lib/importedLining.ts'
+import {importedLining} from '../src/features/cases/importedLining.ts'
 
 await init({module_or_path:readFileSync(new URL('../generated/wasm/aier_core_bg.wasm',import.meta.url))})
 

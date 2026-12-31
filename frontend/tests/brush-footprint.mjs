@@ -5,7 +5,7 @@ import { BrushFootprint } from '../src/viewer/BrushFootprint.ts';
 import { BrushPreview } from '../src/viewer/BrushPreview.ts';
 import { applyBrushPatches, updateCrownBuffers } from '../src/viewer/CrownBuffers.ts';
 import { Ray } from 'three';
-import { cachedSurface, getSurface } from '../src/lib/marginSection.ts';
+import { cachedSurface, getSurface } from '../src/features/margin-editor/marginSection.ts';
 
 test('multiple streamed patches update local normals and never mutate a saved crown',()=>{
   const g=mesh([0,0,0, 1,0,0, 0,1,0],[0,1,2]);

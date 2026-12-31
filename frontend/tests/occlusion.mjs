@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { occlusionMap } from '../src/lib/occlusion.ts';
+import { occlusionMap } from '../src/features/inspection/occlusion.ts';
 
 const color = (map, i) => map.colors.slice(3*i, 3*i+3);
 const missing = occlusionMap(Float32Array.of(NaN,99,Infinity),0.34,false);

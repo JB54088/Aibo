@@ -1,4 +1,4 @@
-import type { GapScale } from '../lib/occlusion';
+import type { GapScale } from '../occlusion';
 
 export function CrownGapScale({scale, change, available, estimated, updating}: {
   scale: GapScale; change: (next: GapScale) => void;

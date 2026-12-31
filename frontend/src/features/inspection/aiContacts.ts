@@ -1,4 +1,4 @@
-import type { CrownEditor, ImportedContactMap, ImportedMesh } from '../../generated/wasm/aier_core.js'
+import type { CrownEditor, ImportedContactMap, ImportedMesh } from '../../../generated/wasm/aier_core.js'
 import type { FlankEvidence } from './crownReview.ts'
 
 type Side = 'mesial' | 'distal'

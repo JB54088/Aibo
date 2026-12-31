@@ -1,5 +1,5 @@
 import { Vector3, type BufferAttribute, type BufferGeometry } from 'three';
-import { cachedSurface } from '../lib/marginSection.ts';
+import { cachedSurface } from '../features/margin-editor/marginSection.ts';
 import type { BrushFootprint } from './BrushFootprint.ts';
 
 // Worker snapshots are immutable. Compare scalar values before replacing the

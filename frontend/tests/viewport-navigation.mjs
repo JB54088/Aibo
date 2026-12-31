@@ -7,7 +7,7 @@ import { compileFunction } from 'node:vm';
 import ts from 'typescript';
 import * as THREE from 'three';
 import { MarginProbe } from '../src/viewer/MarginProbe.ts';
-import { makeChannel, throughPoint } from '../src/lib/channel.ts';
+import { makeChannel, throughPoint } from '../src/features/crown-editor/channel.ts';
 import { ChannelHandle } from '../src/viewer/ChannelHandle.ts';
 import { visibleBounds } from '../src/viewer/standardView.ts';
 import { PrintAssembly } from '../src/viewer/PrintAssembly.ts';

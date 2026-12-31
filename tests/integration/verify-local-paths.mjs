@@ -1,7 +1,7 @@
 // Opt-in local paired scans. Never persist patient identifiers or geometry.
 import assert from 'node:assert/strict'
-import {defaults as plan} from '../../frontend/src/lib/prescription.ts'
-import {reviewTicket} from '../../frontend/src/lib/crownReview.ts'
+import {defaults as plan} from '../../frontend/src/features/cases/prescription.ts'
+import {reviewTicket} from '../../frontend/src/features/inspection/crownReview.ts'
 import {call} from './worker-harness.mjs'
 import {localMolar} from './local-molar.mjs'
 

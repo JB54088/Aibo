@@ -1,6 +1,6 @@
 import type { Plan } from './prescription';
 import { scanTexture } from './scanSelection';
-import type { OpenStlResult } from '../workers/worker';
+import type { OpenStlResult } from '../../workers/worker';
 
 type Point = [number, number, number];
 export interface CaseReference {
@@ -76,7 +76,7 @@ export async function scanColors(files: File[], images: File[], scan: OpenStlRes
   let worker: Worker | undefined
   try {
     if (files.length!==parts.length) throw Error()
-    const w = worker = new Worker(new URL('../workers/scanColorWorker.ts',import.meta.url), {type:'module'})
+    const w = worker = new Worker(new URL('../../workers/scanColorWorker.ts',import.meta.url), {type:'module'})
     return await new Promise<ScanColorReply>((resolve,reject)=>{
       w.onmessage = ({ data }: MessageEvent<ScanColorReply>)=>resolve(data)
       w.onerror = w.onmessageerror = ()=>reject()

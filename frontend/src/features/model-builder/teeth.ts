@@ -1,5 +1,5 @@
 import type { ModelBuilder, open_mesh } from '../../../generated/wasm/aier_core.js'
-import type { AiCase } from '../../lib/aiCase'
+import type { AiCase } from '../cases/aiCase'
 import type { Arch } from './types'
 
 // undefined = an ordinary scan. An AI case with missing or ambiguous labels

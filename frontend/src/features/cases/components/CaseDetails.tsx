@@ -1,13 +1,13 @@
 import { useEffect, useRef, useState } from 'react';
-import { fields, inactive, type Field, type Plan } from '../lib/prescription';
-import type { DraftHeader } from '../services/crownDrafts';
-import type { OpenStlResult } from '../workers/worker';
-import type { CaseModels } from '../features/model-builder/hooks/useCaseModels';
-import { names } from '../features/model-builder/casePlan';
-import { printStructure } from '../features/model-builder/format';
+import { fields, inactive, type Field, type Plan } from '../prescription';
+import type { DraftHeader } from '../crownDrafts';
+import type { OpenStlResult } from '../../../workers/worker';
+import type { CaseModels } from '../../model-builder/hooks/useCaseModels';
+import { names } from '../../model-builder/casePlan';
+import { printStructure } from '../../model-builder/format';
 import { Illustration } from './Requirements';
 import { LOWER_ORDER, UPPER_ORDER, toothName } from './ToothChart';
-import { Icon } from './Icon';
+import { Icon } from '../../../components/Icon';
 
 export type LocalCase = { id:string; name:string; tooth:number; opened:number; status:string };
 

@@ -1,6 +1,6 @@
 import * as THREE from 'three';
-import { getSurface, sectionFrame, snapShoulder } from '../lib/marginSection.ts';
-import { MAX_MARGIN_JOIN_MM } from '../lib/marginRedraw.ts';
+import { getSurface, sectionFrame, snapShoulder } from '../features/margin-editor/marginSection.ts';
+import { MAX_MARGIN_JOIN_MM } from '../features/margin-editor/marginRedraw.ts';
 
 export type MarginScene = {
   focusObj: THREE.Mesh | null;

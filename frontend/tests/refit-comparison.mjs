@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import {fitOverlay,outerMovement,targetRows} from '../src/lib/refitComparison.ts';
-import {reviewCrown,reviewTicket,shadowOverlay} from '../src/lib/crownReview.ts';
+import {fitOverlay,outerMovement,targetRows} from '../src/features/inspection/refitComparison.ts';
+import {reviewCrown,reviewTicket,shadowOverlay} from '../src/features/inspection/crownReview.ts';
 
 const triangle = [0,0,0,1,0,0,0,1,0];
 const before = {indices:Uint32Array.of(0,1,2,1,2,3),positions:Float32Array.of(3,4,5,...triangle)};

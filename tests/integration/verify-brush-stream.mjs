@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import {call} from './worker-harness.mjs'
-import {defaults as plan} from '../../frontend/src/lib/prescription.ts'
+import {defaults as plan} from '../../frontend/src/features/cases/prescription.ts'
 import {readFileSync} from 'node:fs'
 
 const tooth=16,axis=[0,0,-1]

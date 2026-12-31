@@ -1,6 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { defaults } from '../src/lib/prescription.ts'
+import { defaults } from '../src/features/cases/prescription.ts'
 import { printOptions } from '../src/features/model-builder/casePlan.ts'
 import { reconcileJob } from '../src/features/model-builder/archJob.ts'
 

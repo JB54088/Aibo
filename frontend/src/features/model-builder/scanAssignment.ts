@@ -1,4 +1,4 @@
-import { scanDirectory, scanRole } from '../../lib/scanSelection.ts'
+import { scanDirectory, scanRole } from '../cases/scanSelection.ts'
 import { matchArches } from './casePlan.ts'
 import type { ScanResult } from './scanPreflight'
 import type { Arch } from './types'

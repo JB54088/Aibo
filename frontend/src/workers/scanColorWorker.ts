@@ -1,5 +1,5 @@
-import type { ScanColorRequest, ScanColorReply } from '../lib/scanCase'
-import { colorMapper, readAppearance } from '../lib/scanAppearance'
+import type { ScanColorRequest, ScanColorReply } from '../features/cases/scanCase'
+import { colorMapper, readAppearance } from '../features/cases/scanAppearance'
 
 self.onmessage = async ({ data:{ files, positions } }: MessageEvent<ScanColorRequest>) => {
   const warnings: string[] = []

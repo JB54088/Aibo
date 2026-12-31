@@ -4,8 +4,8 @@ import { pathToFileURL } from 'node:url';
 import { resolve } from 'node:path';
 import assert from 'node:assert/strict';
 import { call } from './worker-harness.mjs';
-import { defaults as plan } from '../../frontend/src/lib/prescription.ts';
-import { locatePreparation, preparationAxes } from '../../frontend/src/lib/preparationAxis.ts';
+import { defaults as plan } from '../../frontend/src/features/cases/prescription.ts';
+import { locatePreparation, preparationAxes } from '../../frontend/src/features/margin-editor/preparationAxis.ts';
 
 async function verifyFileLocation(tooth) {
   const upper = tooth < 30;

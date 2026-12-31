@@ -1,6 +1,6 @@
 import {useEffect,useState,type RefObject} from 'react';
-import {CoreClient} from './coreClient';
-import type {MinimumReference} from '../workers/worker';
+import {CoreClient} from '../../services/coreClient';
+import type {MinimumReference} from '../../workers/worker';
 
 type ReferenceState={key:object;mesh?:MinimumReference;error?:string};
 

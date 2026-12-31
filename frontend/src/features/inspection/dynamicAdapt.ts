@@ -1,4 +1,4 @@
-import { restore_crown_draft, type CrownEditor, type ImportedMesh, type MarginTracerHandle } from '../../generated/wasm/aier_core.js';
+import { restore_crown_draft, type CrownEditor, type ImportedMesh, type MarginTracerHandle } from '../../../generated/wasm/aier_core.js';
 import { excursions, indexOpposition, reviewFrames, type Excursion, type Frame, type Guidance, type Surface } from './jawMotion.ts';
 
 export type DynamicRequest = { tooth:number; opposing:number; guidance:Guidance; occlusal:number; passes?:1|3 };

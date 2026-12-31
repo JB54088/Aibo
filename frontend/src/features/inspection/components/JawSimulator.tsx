@@ -1,9 +1,9 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
-import { Icon } from './Icon';
-import { Stepper } from './Workbench';
-import { occlusionMap } from '../lib/occlusion';
-import { excursions, initialGuidance, mergeMinimum, steps, type Excursion, type Frame } from '../lib/jawMotion';
-import { jawIndices, jawScene, type JawCase, type ViewAngle } from '../viewer/jawScene';
+import { Icon } from '../../../components/Icon';
+import { Stepper } from '../../../components/Workbench';
+import { occlusionMap } from '../occlusion';
+import { excursions, initialGuidance, mergeMinimum, steps, type Excursion, type Frame } from '../jawMotion';
+import { jawIndices, jawScene, type JawCase, type ViewAngle } from '../../../viewer/jawScene';
 import '../styles/motion.css';
 
 const modes=Object.keys(excursions) as Excursion[];
@@ -41,7 +41,7 @@ export default function JawSimulator(props:Props) {
   useEffect(()=>{
     try {
       scene.current=jawScene(main.current!,detail.current!,marker.current!,data);
-      const w=new Worker(new URL('../workers/jawWorker.ts',import.meta.url),{type:'module'});
+      const w=new Worker(new URL('../../../workers/jawWorker.ts',import.meta.url),{type:'module'});
       worker.current=w;
       w.onerror=()=>setError('运动计算失败，请返回检查模型后重试。');
       w.onmessage=({data:reply}:{data:{id:number;frame:Frame;error?:string}})=>{

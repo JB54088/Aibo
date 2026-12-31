@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import { selectJawScans, selectPreparationScans, scanBundle, scanRole } from '../src/lib/scanSelection.ts'
+import { selectJawScans, selectPreparationScans, scanBundle, scanRole } from '../src/features/cases/scanSelection.ts'
 import { assignScan, suggestScans } from '../src/features/model-builder/scanAssignment.ts'
 
 const file = name => new File([],name+'.ply')

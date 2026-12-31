@@ -2,8 +2,8 @@
 import assert from 'node:assert/strict'
 import {call} from './worker-harness.mjs'
 import {localMolar} from './local-molar.mjs'
-import {defaults} from '../../frontend/src/lib/prescription.ts'
-import {sliceReference,sliceSurface} from '../../frontend/src/lib/sectionMeasure.ts'
+import {defaults} from '../../frontend/src/features/cases/prescription.ts'
+import {sliceReference,sliceSurface} from '../../frontend/src/features/inspection/sectionMeasure.ts'
 
 async function demo(){
   const tooth=16,axis=[0,0,-1]

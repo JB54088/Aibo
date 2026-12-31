@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { defaults, calculationKey, crownInputs, fields, inactive, modelReview, validate }
-  from '../src/lib/prescription.ts';
+  from '../src/features/cases/prescription.ts';
 
 test('26 号牙仅将牙冠厚度传给内核，保留负邻间距与双层间隙', () => {
   const c = crownInputs(defaults);

@@ -1,8 +1,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {reviewCrown,reviewTicket} from '../src/lib/crownReview.ts';
-import {classifyReview,flankDistance} from '../src/lib/crownQuality.ts';
-import {targetRows} from '../src/lib/refitComparison.ts';
+import {reviewCrown,reviewTicket} from '../src/features/inspection/crownReview.ts';
+import {classifyReview,flankDistance} from '../src/features/inspection/crownQuality.ts';
+import {targetRows} from '../src/features/inspection/refitComparison.ts';
 
 const target={occlusal:.32,proximal:-.08,minimum:.5};
 const clean={complete:true,closed:true,mesial:{minimum:-.08},distal:null,antagonist:.32,target,issues:[]};

@@ -1,14 +1,14 @@
 // WASM 算法核心的 Web Worker 封装。
 // 所有对 aier-core（wasm-bindgen 产物）的调用都在 Worker 内进行，避免阻塞 UI。
 
-import {reviewCrown, type ReviewRequest, type Feature} from '../lib/crownReview';
+import {reviewCrown, type ReviewRequest, type Feature} from '../features/inspection/crownReview';
 import {openPaired, type LiningReport, type PairInput} from './pairedCrown';
-import type {AiContacts} from '../lib/aiContacts';
-import {adaptDynamic, type DynamicRequest} from '../lib/dynamicAdapt';
-import {referenceGroups, sliceLayers, sliceSurface, type SectionPlane} from '../lib/sectionMeasure';
-import type {LiveRequest, LiveSamples} from '../lib/liveContacts';
-import { crownGeometryKey, crownInputs, grooveInputs, validate, type Plan } from '../lib/prescription';
-import type { RimSuggestion } from '../lib/crownReview';
+import type {AiContacts} from '../features/inspection/aiContacts';
+import {adaptDynamic, type DynamicRequest} from '../features/inspection/dynamicAdapt';
+import {referenceGroups, sliceLayers, sliceSurface, type SectionPlane} from '../features/inspection/sectionMeasure';
+import type {LiveRequest, LiveSamples} from '../features/inspection/liveContacts';
+import { crownGeometryKey, crownInputs, grooveInputs, validate, type Plan } from '../features/cases/prescription';
+import type { RimSuggestion } from '../features/inspection/crownReview';
 import init, {
   version,
   ping,
@@ -36,8 +36,8 @@ import init, {
   type HeatmapResult,
 } from '../../generated/wasm/aier_core.js';
 
-import { encodeArap, type ArapCommand } from '../lib/arap';
-import { plateauSeeds, consensusSeed, type Point3, type TracedSeed } from '../lib/prepConsensus';
+import { encodeArap, type ArapCommand } from '../features/crown-editor/arap';
+import { plateauSeeds, consensusSeed, type Point3, type TracedSeed } from '../features/margin-editor/prepConsensus';
 
 type BrushOptions = {
   arap?: ArapCommand;

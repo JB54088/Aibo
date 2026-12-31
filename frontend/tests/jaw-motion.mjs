@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
-import {initialGuidance,steps,excursions,jawPose,relativePose,indexOpposition,mergeMinimum,reviewSteps} from '../src/lib/jawMotion.ts';
-import {occlusionMap} from '../src/lib/occlusion.ts';
-import {simulateReview,motionOverlay,reviewTicket} from '../src/lib/crownReview.ts';
+import {initialGuidance,steps,excursions,jawPose,relativePose,indexOpposition,mergeMinimum,reviewSteps} from '../src/features/inspection/jawMotion.ts';
+import {occlusionMap} from '../src/features/inspection/occlusion.ts';
+import {simulateReview,motionOverlay,reviewTicket} from '../src/features/inspection/crownReview.ts';
 
 const lowerBounds=[-36,-40,-13,36,19,0];
 const close=(a,b,tol=1e-6)=>assert(Math.abs(a-b)<tol,`${a} vs ${b}`);

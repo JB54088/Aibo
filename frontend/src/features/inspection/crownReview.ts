@@ -1,5 +1,5 @@
 import {excursions, indexOpposition, relativePose, reviewFrames, reviewSteps, steps, type Excursion, type Guidance, type Surface} from './jawMotion.ts';
-import type {CrownEditor, ImportedMesh, MarginTracerHandle} from '../../generated/wasm/aier_core.js';
+import type {CrownEditor, ImportedMesh, MarginTracerHandle} from '../../../generated/wasm/aier_core.js';
 import {classifyReview,lowerBound} from './crownQuality.ts';
 import type {AiContacts} from './aiContacts.ts';
 

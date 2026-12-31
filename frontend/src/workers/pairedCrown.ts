@@ -1,7 +1,7 @@
 import {make_crown_editor, open_mesh, restore_crown_draft, type CrownEditor} from '../../generated/wasm/aier_core.js';
-import type { AiCase } from '../lib/aiCase';
-import { importedLining } from '../lib/importedLining';
-import { loadAiContacts } from '../lib/aiContacts';
+import type { AiCase } from '../features/cases/aiCase';
+import { importedLining } from '../features/cases/importedLining';
+import { loadAiContacts } from '../features/inspection/aiContacts';
 
 export type PairInput = {
   bytes: ArrayBuffer;
