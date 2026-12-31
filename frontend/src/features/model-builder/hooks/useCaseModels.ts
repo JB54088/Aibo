@@ -1,6 +1,8 @@
 import { useMemo } from 'react'
 import type { PrintLayer } from '../../../viewer/PrintAssembly'
 import type { Plan } from '../../../lib/prescription'
+import type { AiCase } from '../../../lib/aiCase'
+import { archTeeth } from '../teeth'
 import { scanTexture } from '../../../lib/scanSelection'
 import type { Arch } from '../types'
 import type { PreparationDelta } from '../preparationSync'
@@ -13,7 +15,7 @@ import { useBuilder } from './useBuilder'
 export function useCaseModels(files: File[], sources: { bounds: number[] }[], tooth: number,
   plan: Plan, sample: boolean, target: number[] | undefined, margin: Float32Array | null,
   prep: PreparationDelta | string | undefined, crown: Surface | null, inspectFit: boolean, axis: number[] | null,
-  prebuilding = false, archOnly = false, images?: File[]) {
+  prebuilding = false, archOnly = false, images?: File[], segments?: AiCase['segments']) {
   const arch: Arch = tooth < 30 ? 'upper' : 'lower'
   const { range, base, die, model, wall, groove, width, gingival, top } = plan
   const [x,y,z] = target ?? []
@@ -37,10 +39,11 @@ export function useCaseModels(files: File[], sources: { bounds: number[] }[], to
       if (initial.finish.extra && initial.finish.groove && initial.finish.target?.margin && az != null)
         initial.finish.removalAxis = [ax,ay,az]
       jobs[side] = { file: files[index], texture: scanTexture(files[index], images ?? []),
+        teeth: sample ? undefined : archTeeth(side,tooth,segments),
         sample, tooth, preparation:side === arch ? prep : undefined, initial }
     }
     return { inputs, jobs }
-  }, [files, images, sources, arch, tooth, sample, range, base, die, model, wall, x, y, z,
+  }, [files, images, segments, sources, arch, tooth, sample, range, base, die, model, wall, x, y, z,
     margin, groove, width, gingival, top, prep, archOnly, ax,ay,az])
   const upper = useBuilder('upper', files, jobs.upper)
   const lower = useBuilder('lower', files, jobs.lower)
@@ -68,6 +71,9 @@ export function useCaseModels(files: File[], sources: { bounds: number[] }[], to
   }))
   const warnings = fitWarnings(fit)
   for (const {arch: side,job} of parts) {
+    if (job.source?.info.teethWarning) warnings.push(names[side]+job.source.info.teethWarning)
+    if (job.valid?.report.trimmedHighPoints)
+      warnings.push(names[side]+'裁剪了 '+job.valid.report.trimmedHighPoints+' 个未标注高位点，请对照口扫复核远中轮廓')
     if (job.error) warnings.push(names[side] + '牙模未通过检查')
     else if (job.valid?.report.baseNotice) warnings.push(names[side] + '仅有备用实心牙模，请复核结构与范围')
     else if (job.valid?.report.dieError) warnings.push(names[side] + '仅生成一体牙模，' + plan.die + '未生成')

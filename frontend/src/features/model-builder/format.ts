@@ -21,6 +21,21 @@ export function printStructure(report: Report) {
   return labels.join(' · ')
 }
 
+export function teethSummary(report?: Report) {
+  if (!report?.labeledTeeth) return
+  const { labeledTeeth, labeledPoints, unmatchedPoints, gingivalBand, retained } = report
+  // This is the pre-boolean full-arch crop, not the finished die or a
+  // guarantee that an intentional half-arch cut contains every label.
+  const details = ['整颌裁剪 · '+labeledTeeth+' 颗分牙']
+  if (labeledPoints != null && unmatchedPoints != null)
+    details.push('保留 '+(labeledPoints-unmatchedPoints).toLocaleString()+'/'+labeledPoints.toLocaleString()+' 个标注点')
+  if (gingivalBand != null) details.push('牙龈带上限 '+gingivalBand.toFixed(2)+' mm')
+  if (retained != null) details.push('保留约 '+(retained*100).toFixed(1)+'% 扫描面积')
+  if (report.trimmedHighPoints)
+    details.push('已裁剪 '+report.trimmedHighPoints.toLocaleString()+' 个未标注的高位扫描点，请重点核对两侧远中轮廓')
+  return details.join(' · ')+'。请对照原始口扫复核牙面和牙龈边界。'
+}
+
 export const volumeText = (n: number) => n === 0 ? '0' : n < 0.001 ? '< 0.001' : n.toFixed(3)
 
 export function pathText(path: SeatingPath) {

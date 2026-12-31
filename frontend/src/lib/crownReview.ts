@@ -1,6 +1,7 @@
 import {excursions, indexOpposition, relativePose, reviewFrames, reviewSteps, steps, type Excursion, type Guidance, type Surface} from './jawMotion.ts';
 import type {CrownEditor, ImportedMesh, MarginTracerHandle} from '../../generated/wasm/aier_core.js';
 import {classifyReview,lowerBound} from './crownQuality.ts';
+import type {AiContacts} from './aiContacts.ts';
 
 export type Feature = {name:string; vertex:number; axial:boolean};
 export type ReviewRequest = {
@@ -13,6 +14,7 @@ type MissingProjection = {
   samples:number; measured:number; nearest:number|null; nearestAt?:number; scanPoint?:number[];
 };
 export type FlankEvidence = {side:'mesial'|'distal'; faces:number; vertices:number; area:number;
+  source?:'local_scan'|'segment'; tooth?:number; valid?:number; total?:number;
   confidence:'supported'|'limited'|'unavailable'; reason:string;
   status?:string; overRange?:boolean; limit?:number; crossings?:number|null;
   selectedCrossings?:number|null; unclassifiedCrossings?:number|null;
@@ -29,6 +31,7 @@ export type CrownReview = {
   mesial:Neighbor|null; distal:Neighbor|null; antagonist:number|null;
   flanks?:FlankEvidence[];
   antagonistCrossings?:number;
+  opposingEstimate?:{valid:number; total:number; limit:number; overRange:boolean};
   opposingValues?:Float32Array;
   shadow?:{minimum:number|null;sides:number;interrupted:boolean;local:boolean;
     point?:number[];rim:number|null};
@@ -149,23 +152,25 @@ export function simulateReview(surface:Surface,lowerBounds:number[],guidance:Gui
 }
 
 export function reviewCrown(editor:CrownEditor,tracer:MarginTracerHandle|null,
-  sources:ImportedMesh[],revision:number,request:ReviewRequest):CrownReview {
+  sources:ImportedMesh[],revision:number,request:ReviewRequest,imported?:AiContacts|null):CrownReview {
   const {tooth,proximal,occlusal,minimum,full,opposing,guidance}=request;
   const result=editor.result();
   const positions=result.positions(),indices=result.indices(),closed=result.closed;
   result.free();
   const offset=editor.outer_offset,total=positions.length/3-offset;
-  const samples=(slot:number)=>tracer?editor.contact_samples(tracer,slot):new Float32Array();
+  const ai=!tracer && imported?.tooth===tooth && sources.length===2 && (opposing===0 || opposing===1)
+    ? imported.measure(editor,positions,indices,revision,sources[1-opposing],sources[opposing]) : undefined;
+  const samples=(slot:number)=>tracer?editor.contact_samples(tracer,slot):ai?.samples[slot]??new Float32Array();
   const mesial=neighbor(samples(0),offset),distal=neighbor(samples(1),offset);
   const issues:string[]=[];
   const report:CrownReview={revision,tooth,closed,faces:indices.length/3,vertices:positions.length/3,
     mesial,distal,antagonist:null,target:{proximal,occlusal,minimum},issues,complete:false};
-  if(tracer){
-    const flanks:FlankEvidence[]=JSON.parse(editor.local_flank_review?.(tracer,
-      mesial?.minimum??NaN,distal?.minimum??NaN)??tracer.local_flanks());
+  if(tracer || ai){
+    const flanks:FlankEvidence[]=tracer?JSON.parse(editor.local_flank_review?.(tracer,
+      mesial?.minimum??NaN,distal?.minimum??NaN)??tracer.local_flanks()):ai!.flanks.map(f=>({...f}));
     if(flanks.length){
       report.flanks=flanks;
-      if(mesial||distal)issues.push('连续牙弓邻面为局部分割估计，请复核分界与接触');
+      if(mesial||distal)issues.push(ai?'导入分牙为局部法向估计，请复核邻面覆盖与接触':'连续牙弓邻面为局部分割估计，请复核分界与接触');
       for(const f of flanks){
         const name=f.side==='mesial'?'近中':'远中';
         if(f.overRange)issues.push(name+'超过测距范围，深度仅有下界');
@@ -189,12 +194,20 @@ export function reviewCrown(editor:CrownEditor,tracer:MarginTracerHandle|null,
   // Never infer a gap from a missing antagonist or an unregistered second scan.
   const opposite=opposing===undefined?undefined:sources[opposing];
   if(opposite && sources.length===2) {
-    if(tracer){
-      report.antagonistCrossings=editor.antagonist_crossings?.(tracer);
+    if(tracer || ai?.opposing){
+      report.antagonistCrossings=tracer?editor.antagonist_crossings?.(tracer):ai?.opposing?.crossings;
       if(report.antagonistCrossings)issues.push('对颌相交 '+report.antagonistCrossings+' 面');
+      if(ai?.opposing){
+        const {valid,total,limit,overRange}=ai.opposing;
+        report.opposingEstimate={valid,total,limit,overRange};
+        if(overRange)issues.push('对颌三维负间隙超出局部量程，仅有下界');
+        else if(valid)issues.push('对颌三维距离按开放扫描面局部法向估计，请复核');
+      }
     }
     const side=neighbor(samples(2),offset);
-    if(side){
+    if(side && report.opposingEstimate?.overRange){
+      report.opposingValues=side.values;
+    }else if(side){
       report.antagonist=side.minimum;
       report.opposingValues=side.values;
       if(side.minimum<occlusal-0.0005)issues.push('对颌三维距离不足');

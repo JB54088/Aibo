@@ -59,6 +59,8 @@ pub fn demo_jaw(tooth: u8, upper: bool) -> Result<Vec<u8>, JsValue> {
 mod brush;
 mod occlusal;
 mod draft;
+mod imported_case;
+mod imported_contacts;
 mod refine;
 mod tools;
 mod partition;
@@ -3259,7 +3261,10 @@ impl CrownEditor {
         crown_quality::check_surface(&self.mesh)?;
         let mut bytes=encode_mesh(&self.mesh, format)?;
         if self.original_ids {
-            if let Some(g)=&self.shell && g.inner.vertex_count()==self.outer_offset {
+            // Third-party AI crowns preserve their original facet order. Only
+            // write the partition header when the lining really is a prefix.
+            if let Some(g)=&self.shell && g.inner.vertex_count()==self.outer_offset
+                && self.mesh.triangles.starts_with(&g.inner.triangles) {
                 WallPartition::from_inner(&g.inner,g.params).write(&mut bytes,format);
             } else if let Some(p)=self.partition {
                 p.write(&mut bytes,format);

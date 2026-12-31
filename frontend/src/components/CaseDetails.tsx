@@ -139,7 +139,7 @@ function valueOf(plan:Plan, f:Field) {
   return (+raw===+Number(raw).toFixed(2) ? Number(raw).toFixed(2) : raw)+' mm';
 }
 
-function PlanCard({model,plan,tooth}:{model:boolean;plan:Plan;tooth:number}) {
+function PlanCard({model,plan,tooth,direct}:{model:boolean;plan:Plan;tooth:number;direct?:boolean}) {
   return <section className="case-plan" data-testid={model?'case-model-plan':'case-crown-plan'}>
     <h3>{model ? '【3D模型】 '+plan.range : '【单冠】 '+tooth}</h3>
     <dl>
@@ -147,7 +147,8 @@ function PlanCard({model,plan,tooth}:{model:boolean;plan:Plan;tooth:number}) {
         const off=inactive(plan,f.key);
         return <div key={f.key} data-field={f.key} title={f.help}>
           <dt>{f.label}</dt>
-          <dd>{off && f.key!=='bur' ? '不适用' : valueOf(plan,f)}
+          <dd>{off && f.key!=='bur' && !(direct&&f.key==='wall') ? '不适用' : valueOf(plan,f)}
+            {off && direct && f.key==='wall' && <small>仅记录</small>}
             {off && f.key==='bur' && <small>未启用</small>}
           </dd>
         </div>;
@@ -225,7 +226,7 @@ export function CaseDetails({current,models,plan,direct,paired,fullArch,size,tri
     {error && <p role="alert">{error}</p>}
     <div className="case-section-heading"><h2>设计需求</h2><Guide plan={plan}/></div>
     {direct && <p className="case-source-note">以下为当前设计设置，导入牙冠的原始制作参数未经核实。</p>}
-    <PlanCard model plan={plan} tooth={current.tooth}/>
+    <PlanCard model direct={direct} plan={plan} tooth={current.tooth}/>
     <PlanCard model={false} plan={plan} tooth={current.tooth}/>
     <ArchResults models={models}/>
   </main>;

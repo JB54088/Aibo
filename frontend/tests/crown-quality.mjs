@@ -15,6 +15,7 @@ test('Differentiate structural export block, serious geometry, planned contact, 
   assert.equal(grade({wall:{failed:1}}),'critical');
   assert.equal(grade({paths:[{negatives:1}]}),'critical');
   assert.equal(grade({antagonistCrossings:1}),'critical');
+  assert.equal(grade({antagonist:null,opposingEstimate:{overRange:true,limit:1.5}}),'critical');
   assert.equal(grade({mesial:{minimum:-.081}}),'critical');
   assert.equal(grade({flanks:[{side:'mesial',unclassifiedCrossings:1}]}),'critical');
   assert.equal(grade({issues:['牙冠与牙模有重叠']}),'critical');

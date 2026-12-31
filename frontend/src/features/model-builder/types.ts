@@ -1,4 +1,5 @@
 import type { PreparationDelta } from './preparationSync'
+import type { ArchTeeth } from './teeth'
 
 export type Arch = 'upper' | 'lower'
 export type XY = [number, number]
@@ -54,6 +55,7 @@ export type Scan = {
   removed: number; patched: number; repaired: number; votes: number; closed: boolean; original: number
   peripheralOpening?: boolean; peripheralCount?: number
   sourceToScan?: number[]; colorSource?: string; colorWarning?: string
+  teethWarning?: string
 }
 export type Report = {
   toScan: number[]
@@ -64,7 +66,10 @@ export type Report = {
   baseProfile?: 'arch' | 'smooth' | 'direct' | 'flange' | 'plate'
   dieError?: string
   baseNotice?: string
-  sidewall?: 'standard' | 'short' | 'vertical'
+  sidewall?: 'standard' | 'short' | 'vertical' | 'guided'
+  teethWarning?: string
+  labeledTeeth?: number; labeledPoints?: number; unmatchedPoints?: number; gingivalBand?: number
+  trimmedHighPoints?: number
   excludedOverhangs?: number
   dieMethod?: 'margin' | 'manual'
   dieOffset?: number
@@ -102,7 +107,7 @@ export type Geometry = {
   floorSources?: Uint32Array
 }
 export type Request = { id: number } & (
-  | { action: 'open'; bytes: ArrayBuffer; kind: string; texture?: File; sample?: Arch; sampleFocus?: number[]; preparation?: PreparationDelta }
+  | { action: 'open'; bytes: ArrayBuffer; kind: string; texture?: File; sample?: Arch; sampleFocus?: number[]; preparation?: PreparationDelta; teeth?: ArchTeeth }
   | { action: 'build'; settings: Options }
   | { action: 'export'; die?: boolean }
 )

@@ -121,6 +121,8 @@ interface Props {
   scanFiles?: File[];
   scanImages?: File[];
   referenceIssue?: string;
+  fixedTooth?: number;
+  aiSummary?: string;
   upload: () => void;
   importFolder: (files:File[]) => void;
   modelTab: boolean;
@@ -146,6 +148,8 @@ export default function Requirements({
   scanFiles,
   scanImages,
   referenceIssue,
+  fixedTooth,
+  aiSummary,
   upload,
   importFolder,
   modelTab,
@@ -183,11 +187,8 @@ export default function Requirements({
   const field = fields.find((f) => f.key === key)!;
   const box = useRef<HTMLDivElement>(null);
   const folder = useRef<HTMLInputElement>(null);
-  const issue = validate(mode === 'prep' ? plan : {
-    ...defaults, range:plan.range, printer:plan.printer, base:plan.base,
-    die:plan.die, wall:plan.wall, model:plan.model,
-  });
   const direct = mode === 'crown';
+  const issue = validate(plan, direct);
   const toothHint = !direct && scanFiles?.length
     ? '可直接生成一体牙模。联合设计请先选择牙号。'
     : !direct && modelTab ? '请导入口扫，单独制作牙模无需选择牙号。' : '请在牙位图中选择要设计的牙号。';
@@ -202,7 +203,8 @@ export default function Requirements({
     }
   };
   const control = (f: Field) => {
-    const disabled = inactive(plan, f.key);
+    const recordOnly = direct && inactive(plan,f.key) && (f.key==='bur'||f.key==='wall');
+    const disabled = !recordOnly && inactive(plan, f.key);
     const step = (sign: number) => {
       if (!f.range || disabled) return;
       const [min, max] = f.range;
@@ -226,7 +228,7 @@ export default function Requirements({
         className={'req-field ' + (key === f.key ? 'current ' : '') + (disabled ? 'off' : '')}
         onClick={() => setKey(f.key)}
       >
-        <label htmlFor={props.id}>{f.label}</label>
+        <label htmlFor={props.id}>{f.label}{recordOnly && '（仅记录）'}</label>
         <div>
           {f.options ? (
             <select {...props}>
@@ -353,12 +355,15 @@ export default function Requirements({
                   恢复默认
                 </button>
               )}
-              {!direct && (
-                <button type="button" onClick={() => setZoom(true)}>
-                  <Icon name="eye" size={17} />
-                  查看示意图
-                </button>
-              )}
+              {direct && <button type="button" title="套用参考图的单冠和实心一体牙模设置，不改变导入牙冠"
+                onClick={()=>change({...defaults, die:'一体代型',base:'带底座模型',model:'实心',groove:'否',
+                  angle:'55',proximal:'-0.02',bur:'0.30',extra:'0.03',occlusal:'0.10',edge:'0.10',cement:'0.03'})}>
+                套用参考参数
+              </button>}
+              <button type="button" onClick={() => setZoom(true)}>
+                <Icon name="eye" size={17} />
+                查看示意图
+              </button>
             </div>
           </div>
           {referenceIssue && (
@@ -421,7 +426,7 @@ export default function Requirements({
                 </div>
                 <label>
                   目标牙位
-                  <select aria-label="目标牙位" value={tooth} onChange={(e) => choose(+e.target.value)}>
+                  <select aria-label="目标牙位" value={tooth} disabled={!!fixedTooth} onChange={(e) => choose(+e.target.value)}>
                     <option value={0} disabled>
                       请选择牙号
                     </option>
@@ -441,8 +446,7 @@ export default function Requirements({
                   <Icon name={file ? 'file' : 'upload'} />
                   <span>{file || (direct ? '选择牙冠文件' : '导入扫描模型')}</span>
                 </button>
-                {!direct && <>
-                  <input type="file" hidden multiple ref={el => {
+                  <input type="file" hidden multiple data-testid="case-folder" ref={el => {
                     if (el) el.setAttribute('webkitdirectory','');
                     folder.current = el;
                   }} onChange={e => {
@@ -450,12 +454,13 @@ export default function Requirements({
                     e.target.value = '';
                   }} />
                   <button type="button" className="link" disabled={pending} onClick={() => folder.current?.click()}
-                    title="一次选择一个病例。自动匹配上下颌，读取 PLY 顶点色或同目录的 .ply.png 纹理。">
-                    选择口扫文件夹
+                    title="一次选择一个病例。自动匹配上下颌、最终牙冠及相关附件。">
+                    {direct?'选择 AI 病例文件夹':'选择口扫文件夹'}
                   </button>
-                </>}
-                <button type="button" className="link" disabled={pending} onClick={() => demo()}>
-                  单牙示例
+                  {!direct && <button type="button" className="link" disabled={pending}
+                    onClick={() => folder.current?.click()} title="选择包含最终冠及上下颌的文件夹，自动进入已有牙冠编辑">导入 AI 病例</button>}
+                  <button type="button" className="link" disabled={pending} onClick={() => demo()}>
+                    单牙示例
                 </button>
                 {!direct && (
                   <button
@@ -477,19 +482,22 @@ export default function Requirements({
                   <Icon name="inspect" size={16}/>咬合检测示例
                 </a>
               </div>
+              {direct && <div className="scan-preflight" data-testid="import-policy">
+                <strong>{aiSummary || '已有牙冠'}</strong>　单冠设置用于记录和复核，修改参数不会重新生成牙冠。牙模单独计算。
+              </div>}
               {currentDraft && <div className="saved-crowns">
-                <strong>本机单冠草稿</strong>
+                <strong>本机草稿</strong>
                 <select aria-label="本机单冠草稿" value={currentDraft.id} onChange={e=>selectDraft(e.target.value)}>
-                  {drafts.map(row=><option key={row.id} value={row.id}>{row.tooth} 号牙 · {new Date(row.saved).toLocaleString('zh-CN')}</option>)}
+                  {drafts.map(row=><option key={row.id} value={row.id}>{row.tooth} 号牙 · {row.paired?'双颌病例':'单冠'} · {new Date(row.saved).toLocaleString('zh-CN')}</option>)}
                 </select>
                 <button type="button" className="link" data-testid="resume-crown" disabled={!ready||pending} onClick={()=>manageDraft(currentDraft.id)}>继续编辑</button>
                 <button type="button" className="link" disabled={!ready||pending} onClick={()=>manageDraft(currentDraft.id,true)}>删除草稿</button>
-                <small>仅含牙冠和保护区，不含上下颌、牙模及撤销历史。清除浏览器数据会移除草稿。</small>
+                <small>{currentDraft.paired?'含原始双颌、牙冠、附件、参数与编辑记录。牙模重新计算。':'仅含牙冠、参数和保护区。'}清除浏览器数据会移除草稿。</small>
               </div>}
               {!direct && !!scanFiles?.length && <ScanPrintEntry files={scanFiles} images={scanImages}
                 checks={checked?.files === scanFiles ? checked.result : undefined}
                 tooth={tooth} plan={plan} pending={pending || inspecting} />}
-              <div className={'design-grid' + (direct && !modelTab ? ' direct-grid' : '')}>
+              <div className="design-grid">
                 <aside className="case-chart">
                   <div className="guide-title">
                     <strong>选择牙位</strong>
@@ -501,11 +509,9 @@ export default function Requirements({
                       choose(n);
                       if (!modelTab) setKey('minimum');
                     }}
-                    disabled={pending}
+                    disabled={pending || !!fixedTooth}
                   />
                 </aside>
-                {!direct || modelTab ? (
-                  <>
                     <section className="plan-list">
                       <div className="plan-tabs">
                         <button
@@ -516,7 +522,7 @@ export default function Requirements({
                             setKey('minimum');
                           }}
                         >
-                          {direct ? '导入牙冠' : tooth ? tooth + ' 号牙' : '单冠参数'}
+                          {direct ? '单冠参数' : tooth ? tooth + ' 号牙' : '单冠参数'}
                         </button>
                         <button
                           type="button"
@@ -544,8 +550,8 @@ export default function Requirements({
                         {modelTab && (
                           <div className="plan-builder">
                             <Icon name="cube" size={20} />
-                            <span>牙冠与牙模一起生成<small>{direct
-                              ? '请同时选择单冠 STL 和已配准的上下颌 PLY。'
+                            <span>{direct?'独立生成配套牙模':'牙冠与牙模一起生成'}<small>{direct
+                              ? '一体代型不分件。实心模型不使用外壳壁厚。'
                               : '导入后可直接生成一体牙模。分割代型请选牙号，点击「下一步」。'}</small></span>
                           </div>
                         )}
@@ -570,19 +576,11 @@ export default function Requirements({
                               'bur',
                             ].map((k) => fields.find((f) => f.key === k)!)
                         )
-                          .filter((f) => f.key === 'bur' || !inactive(plan, f.key))
+                          .filter((f) => f.key === 'bur' || (direct && f.key==='wall') || !inactive(plan, f.key))
                           .map(control)}
                       </div>
                     </section>
                     <aside className="guide">{guide}</aside>
-                  </>
-                ) : (
-                  <button className="direct-drop" type="button" onClick={upload}>
-                    <Icon name="upload" size={34} />
-                    <strong>{file || '选择要编辑的牙冠模型'}</strong>
-                    <span>支持 STL、PLY、OBJ · 可直接变换、雕刻和导出</span>
-                  </button>
-                )}
               </div>
             </>
           )}
@@ -598,11 +596,11 @@ export default function Requirements({
               (checkingGroove ? '正在复核当前牙冠的开沟净距…' : !ready
                 ? '正在加载设计核心…'
                 : pending
-                  ? '正在加载示例…'
+                  ? '正在读取数据…'
                   : !file
                     ? '请选择 STL、PLY 或 OBJ 文件。可同时选择双颌 PLY、同名纹理和 scanInfo。'
                     : direct
-                      ? '可单独导入牙冠，或同时导入单冠 STL 和已配准的上下颌 PLY。'
+                      ? '只有主动编辑才会改变牙冠。原始文件保留在本机。'
                       : review
                         ? hasMesh ? '只调整开沟或配套牙模会保留牙冠编辑。修改牙冠几何参数会重新生成。' :
                           '确认后定位 ' + tooth + ' 号预备体，检查边缘线后生成单冠和配套牙模。'
@@ -620,7 +618,7 @@ export default function Requirements({
           )}
           <button type="submit" className="primary-action" disabled={!ready || pending || !tooth || !!referenceIssue || ((review || direct) && inspecting)}>
             {direct
-              ? '进入编辑'
+              ? hasMesh ? '应用设置并保留牙冠' : '进入编辑'
               : !review
                 ? '下一步'
                 : hasMesh

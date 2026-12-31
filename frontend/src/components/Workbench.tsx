@@ -111,7 +111,7 @@ export function ContactIcon({side}: {side?: 'proximal'|'occlusal'}) {
 }
 
 export function ToolPanel({
-  group, tool, select, open, children, direct, hasCrown, actions, collapse,
+  group, tool, select, open, children, direct, segmented, lining, hasCrown, actions, collapse,
   advanced, checkOptions, toggleCheckOptions,
   overview, detection, detect, detectionBody, undercut, groove, pendingTransform, refineOptions,
 }: {
@@ -121,6 +121,8 @@ export function ToolPanel({
   open: (t: Tool | null) => void;
   children: ReactNode;
   direct: boolean;
+  segmented?: boolean;
+  lining?: boolean;
   hasCrown: boolean;
   pendingTransform: boolean;
   actions: ReactNode;
@@ -184,7 +186,7 @@ export function ToolPanel({
       {active && <div className="trim-content">{body}</div>}
     </div>
   );
-  const detectors: Detector[] = trim ? ['occlusion'] : direct || (crown && !checkOptions && detection !== 'contacts') ? ['thickness', 'occlusion', 'slice']
+  const detectors: Detector[] = trim ? ['occlusion'] : (direct && !segmented) || (crown && !checkOptions && detection !== 'contacts') ? ['thickness', 'occlusion', 'slice']
     : ['thickness', 'contacts', 'occlusion', 'slice'];
   const checks = (
     <section ref={checksRef} className="float-card tool-body check-card" aria-label="检测工具">
@@ -199,7 +201,8 @@ export function ToolPanel({
         : tool === 'channel' && t !== 'slice' ? '请先退出螺丝通道预览' : ''))}
     </section>
   );
-  const editRow = (t: Tool) => row(t, tool === t, () => open(tool === t ? null : t), children);
+  const editRow = (t: Tool) => row(t, tool === t, () => open(tool === t ? null : t), children,
+    lining && (t==='channel'||t==='transform')?'已绑定原始内壁和颈缘，不能整体移位或开孔':'');
   return (
     <aside className={'right-dock trim-dock' + (refining ? ' refine-dock' : crown ? ' crown-dock' : '')}
       aria-label={overview ? '工作台工具' : groups[group].name + '工具'}>

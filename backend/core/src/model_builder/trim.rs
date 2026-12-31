@@ -9,7 +9,7 @@ use std::collections::{BinaryHeap, HashMap};
 pub(super) const BAND_DEPTH: f64 = 8.5;
 
 pub(super) struct Field {
-    distance: Vec<f64>,
+    pub(super) distance: Vec<f64>,
     station: Vec<f64>,
     pub gingiva: Vec<f64>,
     pub handles: Vec<u32>,
@@ -142,42 +142,47 @@ impl Field {
         if band.is_some() {
             preserve_high_rim(m, &self.gingiva, &mut f);
         }
-        let mut out = Vec::with_capacity(m.triangles.len());
-        let mut crossings = HashMap::new();
-        for &face in &m.triangles {
-            if face.iter().all(|&i| f[i as usize] >= 0.) {
-                out.push(face);
-                continue;
-            }
-            let mut poly = [0; 4];
-            let mut len = 0;
-            for k in 0..3 {
-                let (a, b) = (face[k], face[(k + 1) % 3]);
-                let (x, y) = (f[a as usize], f[b as usize]);
-                if x >= 0. {
-                    poly[len] = a;
-                    len += 1
-                }
-                if x * y < 0. {
-                    poly[len] = *crossings.entry((a.min(b), a.max(b))).or_insert_with(|| {
-                        let p = m.positions[a as usize].lerp(m.positions[b as usize], x / (x - y));
-                        m.positions.push(p);
-                        (m.positions.len() - 1) as u32
-                    });
-                    len += 1;
-                }
-            }
-            for j in 2..len {
-                out.push([poly[0], poly[j - 1], poly[j]])
-            }
-        }
-        if out.len() < 4 {
-            return Err("裁剪后没有足够的扫描表面，请减小裁剪量".into());
-        }
-        m.triangles = out;
-        m.remove_unreferenced_vertices();
-        Ok(())
+        clip(m, &f)
     }
+}
+
+/// Clip a scalar field with a single shared vertex for each crossing edge.
+pub(super) fn clip(m: &mut TriMesh, f: &[f64]) -> Result<(), String> {
+    let mut out = Vec::with_capacity(m.triangles.len());
+    let mut crossings = HashMap::new();
+    for &face in &m.triangles {
+        if face.iter().all(|&i| f[i as usize] >= 0.) {
+            out.push(face);
+            continue;
+        }
+        let mut poly = [0; 4];
+        let mut len = 0;
+        for k in 0..3 {
+            let (a, b) = (face[k], face[(k + 1) % 3]);
+            let (x, y) = (f[a as usize], f[b as usize]);
+            if x >= 0. {
+                poly[len] = a;
+                len += 1
+            }
+            if x * y < 0. {
+                poly[len] = *crossings.entry((a.min(b), a.max(b))).or_insert_with(|| {
+                    let p = m.positions[a as usize].lerp(m.positions[b as usize], x / (x - y));
+                    m.positions.push(p);
+                    (m.positions.len() - 1) as u32
+                });
+                len += 1;
+            }
+        }
+        for j in 2..len {
+            out.push([poly[0], poly[j - 1], poly[j]])
+        }
+    }
+    if out.len() < 4 {
+        return Err("裁剪后没有足够的扫描表面，请减小裁剪量".into());
+    }
+    m.triangles = out;
+    m.remove_unreferenced_vertices();
+    Ok(())
 }
 
 // A protected vertex exactly on the cut can still be lost when every

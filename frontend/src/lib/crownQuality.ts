@@ -31,6 +31,7 @@ export function classifyReview(r:CrownReview):Quality {
   if(r.wall?.failed)severe.push('低于局部厚度要求 '+r.wall.failed+' 点');
   if((r.shadow?.rim??0)<-.0005)severe.push('固定颈缘存在干涉');
   if(r.antagonistCrossings)severe.push('对颌相交 '+r.antagonistCrossings+' 面');
+  else if(r.opposingEstimate?.overRange)severe.push('对颌负间隙超过测距范围');
   else if((r.antagonist??0)<0||(r.staticGap?.min??0)<0)severe.push('对颌出现负间隙，检查配准和咬合面');
   if(r.paths?.some(p=>p.negatives>0))severe.push('运动路径存在负间隙');
   for(const f of r.flanks??[]){

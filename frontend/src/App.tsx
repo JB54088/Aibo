@@ -7,7 +7,8 @@ import { finalizeRedraw, redrawMargin } from './lib/marginRedraw';
 import { CoreClient } from './services/coreClient';
 import { useMinimumShell } from './services/useMinimumShell';
 import { sliceReference, type SectionMark } from './lib/sectionMeasure';
-import { storeCrown, listCrowns, forgetCrown, readCrown, type DraftHeader } from './services/crownDrafts';
+import { storeCrown, listCrowns, forgetCrown, readCrown, snapshotPair, type CrownDraft, type DraftHeader } from './services/crownDrafts';
+import { readAiCase, type AiCase } from './lib/aiCase';
 import { makeChannel, throughPoint, type Tilt } from './lib/channel';
 import type {
   AppendResult,
@@ -304,8 +305,12 @@ export default function App() {
   const [caseImages, setCaseImages] = useState<File[]>([]);
   const [adjustArch, setAdjustArch] = useState<Arch>();
   const [pendingCase, setPendingCase] = useState<{
-    reference?:CaseReference; referenceIssue?:string; images:File[]; crown?:File; bites?:number; skipped?:number; cadResults?:number
+    reference?:CaseReference; referenceIssue?:string; images:File[]; crown?:File; bites?:number; skipped?:number; cadResults?:number; ai?:AiCase
   }>({images:[]});
+  const [registered,setRegistered]=useState<AiCase>();
+  const [lining,setLining]=useState<EditOpenResult['lining']>();
+  const registeredMargin=lining ? registered?.margin : undefined;
+  const registeredAxis=lining ? registered?.axis : undefined;
   const [caseRef,setCaseRef] = useState<CaseReference>();
   const [textureWarning,setTextureWarning] = useState('');
   const [colorLabel,setColorLabel] = useState('');
@@ -667,7 +672,7 @@ export default function App() {
   useEffect(()=>{setDynamicPasses(1);setRimChoice(undefined)},[tooth,focus]);
   const [comparison,setComparison]=useState<{positions:Float32Array;move:Movement|null;transferred?:boolean}>();
   const contactDirty = +contactDraft.proximal !== +plan.proximal || +contactDraft.occlusal !== +plan.occlusal;
-  const pendingEdit = transformPending ? '位置调整' : !!design && shapeDirty ? '牙冠形态' : !!design && contactDirty ? '间距' : '';
+  const pendingEdit = transformPending ? '位置调整' : !!design && shapeDirty ? '牙冠形态' : (!!design || pairedCrown) && contactDirty ? '间距' : '';
   const discardDraft = () => {
     setShapeDraft(shape);
     setContactDraft({proximal:plan.proximal,occlusal:plan.occlusal});
@@ -1204,6 +1209,8 @@ export default function App() {
 
   /** 任务 9：清空叠加建模 / 牙位选择 / 数据修整 / 冠编辑相关状态。 */
   const resetTask9State = () => {
+    setRegistered(undefined);
+    setLining(undefined);
     setLayerOptions(false);
     setReviewOpen(false);
     draftId.current = null;
@@ -2395,7 +2402,7 @@ export default function App() {
   liveRequestRef.current=liveRequest;
   const {review:crownReview,error:reviewError,recheck:repeatReview}=useCrownReview({
     client:clientRef.current,positions:crownBuffers?.positions,tooth,sources,guidance,
-    minimum:design?+plan.minimum:heatThreshold,proximal:+plan.proximal,occlusal:+plan.occlusal,
+    minimum:design||pairedCrown?+plan.minimum:heatThreshold,proximal:+plan.proximal,occlusal:+plan.occlusal,
     opposing:occlusionIssue?undefined:oppositeIndex,full:tool==='export',
     busy:geometryBusy||!!(pendingEdit && pendingEdit!=='间距')||busy||page==='setup',
   });
@@ -2509,7 +2516,7 @@ export default function App() {
     }
   };
 
-  const handleFile = async (file: File, extra: File[] = [], example = false) => {
+  const handleFile = async (file: File, extra: File[] = [], example = false, restored?: CrownDraft) => {
     setError(null);
     setMarginStatus(null);
     const ext = /\.([A-Za-z0-9]+)$/.exec(file.name)?.[1]?.toLowerCase() ?? '';
@@ -2558,7 +2565,10 @@ export default function App() {
         buffer,
       ]);
       const entries = [file, ...extra];
-      const bundle = !example && files[0]===file ? pendingCase : undefined;
+      const saved=restored?.registration;
+      const bundle:typeof pendingCase|undefined = saved ?
+        {images:saved.source.images,crown:saved.source.crown,ai:saved.source}
+        : !example && files[0]===file ? pendingCase : undefined;
       const reference = bundle?.reference?.tooth===toothRef.current ? bundle.reference : undefined;
       setPairedCrown(false);
       setCaseRef(reference);
@@ -2591,7 +2601,7 @@ export default function App() {
       setSources(parts);
       setCaseFiles(entries);
       setFileInfo({
-        ...openCaseInfo(),
+        ...(restored?{caseId:restored.id,opened:Date.now()}:openCaseInfo()),
         name: entries.map((f) => f.name).join(' + '),
         size: entries.reduce((n, f) => n + f.size, 0),
         format: ext,
@@ -2609,13 +2619,28 @@ export default function App() {
 
       if (crownMode && bundle?.crown) {
         const bytes=await bundle.crown.arrayBuffer();
-        const opened=await client.call<EditOpenResult>('crown_editor_open',{bytes,format:'stl'},[bytes]);
+        const ai=bundle.ai;
+        const prescription=restored?.plan ?? paramsRef.current.plan;
+        const opened=await client.call<EditOpenResult>('crown_editor_open',{
+          bytes,format:'stl',tooth:toothRef.current,minimum:+prescription.minimum,edge:+prescription.edge,
+          evidence:ai && {margin:ai.margin,axis:ai.axis,preparation:ai.preparation,segments:ai.segments},
+          resume:saved && restored ? {data:restored.data,history:saved.history}:undefined,
+        },[bytes]);
         if (token!==detectTokenRef.current) return;
         const z=parts.map(part=>(part.bounds[5]+part.bounds[2])/2);
         if (parts.length!==2 || Math.abs(z[0]-z[1])<=3 ||
           [0,1,2].some(i=>opened.bounds[i+3]<result.bounds[i] || opened.bounds[i]>result.bounds[i+3]))
           throw Error('牙冠与双颌坐标不匹配，请核对配准');
         setPairedCrown(true);
+        const pair:AiCase=ai ?? {crown:bundle.crown,scans:[file,extra[0]],images,segments:[],skipped:0};
+        setRegistered({...pair,tooth:toothRef.current});
+        setLining(opened.lining);
+        setHeatThreshold(+prescription.minimum);
+        if(restored){
+          draftId.current=restored.id;
+          setSavedVersion(opened.positions);
+          setRedoVersion(opened.canRedo?opened.positions:undefined);
+        }
         setEditMultiSource(false);
         applyEditOpen(opened,true);
         setAlpha({crown:100});
@@ -3501,11 +3526,12 @@ export default function App() {
     files.length > 0 || example || (sampleActive && draftMode === 'prep' && draftTooth !== tooth);
   const useDemo =
     example || (sampleActive && !files.length && draftTooth !== tooth && draftMode === 'prep');
+  const activePair=draftMode==='crown' ? (changingFile?pendingCase.ai:registered) : undefined;
   const fileLabel = useDemo
     ? '双颌示例 · ' + (draftTooth || '待选牙号')
     : changingFile
       ? pendingCase.reference || pendingCase.images.length || pendingCase.crown || pendingCase.bites || pendingCase.skipped || pendingCase.cadResults ?
-        [pendingCase.crown ? '已有单冠' : '', files.length+' 份扫描', pendingCase.reference ? pendingCase.reference.tooth+' 号病例参数' : '',
+        [pendingCase.ai ? 'AI 最终冠' : pendingCase.crown ? '已有单冠' : '', files.length+' 份扫描', pendingCase.reference ? pendingCase.reference.tooth+' 号病例参数' : '',
           pendingCase.images.length ? '纹理' : '', pendingCase.bites ? `已排除 ${pendingCase.bites} 份咬合记录` : '',
           pendingCase.cadResults ? `已跳过 ${pendingCase.cadResults} 份已有 CAD 结果` : '',
           pendingCase.skipped ? `已略过 ${pendingCase.skipped} 份附件` : ''].filter(Boolean).join(' · ') : files.map((f) => f.name).join(' + ')
@@ -3519,6 +3545,15 @@ export default function App() {
     setExample(false);
     setLoadingExample(true);
     try {
+      const ai=await readAiCase(entries);
+      if(id!==choiceId.current)return;
+      if(ai){
+        setDraftMode('crown');
+        setDraftTooth(ai.tooth ?? 0);
+        setPendingCase({images:ai.images,crown:ai.crown,skipped:ai.skipped,ai});
+        setFiles(ai.scans);
+        return;
+      }
       const {models,xml,images,skipped}=scanBundle(entries);
       let reference:CaseReference|undefined, referenceIssue:string|undefined;
       if (xml.length) {
@@ -3548,6 +3583,7 @@ export default function App() {
     } catch (e) {
       if(id===choiceId.current){
         setFiles([]);
+        setPendingCase({images:[]});
         setError(e instanceof Error ? e.message : String(e));
       }
     } finally { if(id===choiceId.current) setLoadingExample(false); }
@@ -3630,8 +3666,12 @@ export default function App() {
       const data = await client.call<Uint8Array>('save_crown_draft');
       const id = draftId.current ?? fileInfo?.caseId ?? crypto.randomUUID();
       const saved = Date.now();
-      await storeCrown({id, data, saved, plan, tooth, workingSide});
-      setDrafts(rows=>[{id,tooth,saved},...rows.filter(row=>row.id!==id)]);
+      const registration=pairedCrown && registered ? {
+        history:await client.call<Uint8Array>('case_history'),
+        source:await snapshotPair(registered),
+      }:undefined;
+      await storeCrown({id, data, saved, plan, tooth, workingSide, registration});
+      setDrafts(rows=>[{id,tooth,saved,paired:!!registration},...rows.filter(row=>row.id!==id)]);
       draftId.current = id;
       setSavedVersion(crownBuffers.positions);
       showOverview();
@@ -3645,17 +3685,43 @@ export default function App() {
     setError(null);
     try {
       if (remove) {
-        if (!window.confirm('从此浏览器删除这份牙冠草稿？此操作无法撤销。')) return;
+        if (!window.confirm('从此浏览器删除这份草稿及关联的本机病例数据？此操作无法撤销。')) return;
         setSavingCrown(true);
         await forgetCrown(id);
         if (draftId.current===id) {draftId.current=null; setSavedVersion(null);}
         setDrafts(prev=>prev.filter(item=>item.id!==id));
         return;
       }
-      if (mesh && !window.confirm('打开单冠草稿将替换当前会话。未保存的编辑将丢失，是否继续？')) return;
+      if (mesh && !window.confirm('打开草稿将替换当前会话。未保存的编辑将丢失，是否继续？')) return;
       setSavingCrown(true);
       const row = await readCrown(id);
       if (!row) throw Error('未找到本机草稿，请刷新页面');
+      if(row.registration){
+        const {source}=row.registration;
+        if(source.tooth && source.tooth!==row.tooth)throw Error('草稿与原病例牙位不一致');
+        switchImportMode('crown');
+        setDraftMode('crown');
+        toothRef.current=row.tooth;
+        setDraftTooth(row.tooth);
+        setTooth(row.tooth);
+        setPlan(row.plan);
+        setDraft(row.plan);
+        paramsRef.current={plan:row.plan,gridStep};
+        setWorkingSide(row.workingSide);
+        setPendingCase({images:[]});
+        setFiles([]);
+        setExample(false);
+        setInspectBoth(false);
+        setMarginEditMode(false);
+        setShowInner(false);
+        setCrownXray(false);
+        setToolsOpen(window.innerWidth>760);
+        setGroup(1);
+        setPage('editor');
+        showPrinting(false);
+        await handleFile(source.scans[0],[source.scans[1]],false,row);
+        return;
+      }
       const res = await client.call<EditOpenResult>('restore_crown_draft',{data:row.data});
       switchImportMode('crown');
       invalidateSculpt();
@@ -3805,6 +3871,30 @@ export default function App() {
       inputRef.current?.click();
       return;
     }
+    // Imported restorations have no generative template. Updating their
+    // records must not open a replacement mesh, invalidate undo, or refit.
+    if(!changingFile && isEditing && direct){
+      if(registered?.tooth && registered.tooth!==draftTooth){
+        setError('已绑定病例牙位，请先选择对应的病例文件夹');
+        return;
+      }
+      if(lining && (draft.minimum!==plan.minimum || draft.edge!==plan.edge)){
+        setEditBusy(true);
+        try{
+          await clientRef.current.call('case_targets',{minimum:+draft.minimum,edge:+draft.edge});
+          setEditCrown(prev=>prev?{...prev,referenceKey:{}}:null);
+        }catch(e){setError(String(e));return}
+        finally{setEditBusy(false)}
+      }
+      if(draft!==plan || draftTooth!==tooth)setSavedVersion(null);
+      setHeatThreshold(+draft.minimum);
+      setPlan(draft);
+      setTooth(draftTooth);
+      toothRef.current=draftTooth;
+      paramsRef.current={plan:draft,gridStep};
+      leaveSetup();
+      return;
+    }
     const refit=!changingFile && recalc && !!design && !direct && tooth===draftTooth &&
       designTooth===tooth && !!marginPoints;
     if (
@@ -3935,13 +4025,13 @@ export default function App() {
   const archOnly = !!adjustArch && canBuildArch;
   const targetPoint = useMemo(() => {
     if (!mesh || !multiTooth) return;
-    if (direct) return pairedCrown ? editPivot ?? undefined : undefined;
+    if (direct) return pairedCrown ? centerOfMargin(registeredMargin??null) ?? editPivot ?? undefined : undefined;
     if ((hasDesign || pendingModels || archOnly) && selected) {
       // A raw local print only needs the clicked crop centre. Never reuse
       // this as a preparation margin or for a die or socket.
       return centerOfMargin(marginPoints) ?? (archOnly ? toothRegion?.pick : undefined);
     }
-  }, [mesh, multiTooth, direct, pairedCrown, editPivot, hasDesign, pendingModels, selected, marginPoints, archOnly, toothRegion]);
+  }, [mesh, multiTooth, direct, pairedCrown, registeredMargin, editPivot, hasDesign, pendingModels, selected, marginPoints, archOnly, toothRegion]);
   // Compare the actual positions, including reset/undo after the undo stack
   // has been truncated. A crown-only edit must not change the preparation.
   const prep = useMemo(() => {
@@ -3953,8 +4043,8 @@ export default function App() {
     }
   }, [mesh, targetPoint, direct, focus, selected, patchFaces, sources, archOnly]);
   const models = useCaseModels(caseFiles, sources, tooth, archOnly ? {...plan,die:'一体代型'} : pendingModels ?? plan, sampleActive, targetPoint,
-    direct ? null : marginPoints, prep, crownBuffers, inOverview || tool === 'export' || tool === 'result' || !!adjustArch,
-    direct ? null : axis, !!pendingModels, archOnly, caseImages);
+    direct ? registeredMargin??null : marginPoints, prep, crownBuffers, inOverview || tool === 'export' || tool === 'result' || !!adjustArch,
+    direct ? registeredAxis??null : axis, !!pendingModels, archOnly, caseImages, registered?.segments);
   // Only the assembly hides duplicate scans by default. Editing, contact
   // analysis and jaw motion retain their existing original-mesh inputs.
   const assembly = inOverview && !detection;
@@ -4130,7 +4220,7 @@ export default function App() {
   const currentSide=detection==='contacts'?review?.[contactSide]:null;
   const currentFlank=detection==='contacts'?design?.flankFaces?.[contactSide==='mesial'?0:1]:undefined;
   const neighborColors=useMemo(()=>contactOverlay(currentSide??null,+plan.proximal),[currentSide,plan.proximal]);
-  const fitVisible=tool==='sculpt'&&!detection&&!direct&&!maskMode&&!inOverview && toolsOpen && !wide;
+  const fitVisible=tool==='sculpt'&&!detection&&(!direct||pairedCrown)&&!maskMode&&!inOverview && toolsOpen && !wide;
   const fitMap=useMemo(()=>{
     if(tool==='export'&&!detection&&motionView&&crownReview?.paths){
       const path=crownReview.paths.find(p=>p.motion===motionView);
@@ -4281,7 +4371,7 @@ export default function App() {
       preview={liveMap}
       showFlank={showFlank} toggleFlank={currentFlank?.length?()=>setShowFlank(!showFlank):undefined}
       side={contactSide} change={setContactSide} recheck={repeatReview} disabled={locked||!!pendingEdit}
-      adapt={()=>void applyLocalEdit()} status={crownEditStatus}/>
+      adapt={direct?undefined:()=>void applyLocalEdit()} status={crownEditStatus}/>
     :detection==='slice' ? <div className="inspect-body">
     <div className="section-tools">
       <button aria-pressed={drawing} onClick={()=>setDrawing(!drawing)}>
@@ -4408,6 +4498,11 @@ export default function App() {
   },[plan,selected]);
   const redoContact = () => {
     const next={...plan,...contactDraft};
+    if(direct){
+      setPlan(next);
+      setSavedVersion(null);
+      return;
+    }
     void runDesign(next);
   };
   // The quick buttons and the expanded table use exactly the same distance
@@ -4678,10 +4773,15 @@ export default function App() {
           choose={setDraftTooth}
           mode={draftMode}
           file={fileLabel}
+          fixedTooth={activePair?.tooth}
+          aiSummary={activePair ? `双颌 · ${activePair.segments.length} 份分牙 · ${activePair.margin?.length ? activePair.margin.length/3+' 个边缘点':'无边缘线'}` : undefined}
           scanFiles={!useDemo && (draftMode === 'prep' || pendingCase.crown) ? files : undefined}
           scanImages={pendingCase.images}
           referenceIssue={files.length ? pendingCase.referenceIssue : undefined}
           switchMode={(m) => {
+            ++choiceId.current;
+            setPendingCase({images:[]});
+            setLoadingExample(false);
             setDraftMode(m);
             setExample(false);
             setFiles([]);
@@ -4751,12 +4851,12 @@ export default function App() {
               marginPoints={inspectBoth ||
                 (tool === 'margin' && !marginEditMode) ? null :
                 tool === 'sink' ? sinkLayers[0] ? appliedSink?.before ?? marginPoints : null :
-                tool === 'margin' ? rimPreview ?? marginPoints : marginPoints??minimum?.margin??null}
+                tool === 'margin' ? rimPreview ?? marginPoints : registeredMargin??marginPoints??minimum?.margin??null}
               marginTool={marginTool}
               marginSnap={marginTool === 'point' ? marginSnap : lineSnap}
               marginPending={projectingMargin}
               marginHandles={handles}
-              marginAxis={axis}
+              marginAxis={registeredAxis??axis}
               marginView={tool === 'margin' || tool === 'sink'}
               localOrbit={orbitMode === 'auto' ? editing || tool === 'margin' || tool === 'sink' : orbitMode === 'free'}
               rotationSpeed={rotationSpeed}
@@ -4908,7 +5008,6 @@ export default function App() {
                   <p>自动模式下，编辑单牙时可自由翻转，总览时绕牙弓轴旋转。浏览时双击牙面可设为旋转中心。</p>
                 </details>
                 {mesh?.scanColors && <p className="hint" data-testid="scan-color">{colorLabel}</p>}
-                {pairedCrown && <p className="warn-box">已关联双颌。导入冠未分内外面，检测取整冠顶点。</p>}
                 {caseRef?.tooth===tooth && <details className="check-info">
                   <summary>病例记录 · {caseRef.margin.length/3} 点原线</summary>
                   <p className="hint">就位轴 {caseRef.axis.map(n=>n.toFixed(3)).join(' / ')}<br/>
@@ -4957,8 +5056,13 @@ export default function App() {
                   </button>}
                 </div>
                 {!trimView && crownBuffers && row('crown', tooth + ' · 单冠', 'tooth')}
+                {lining && <details className="check-info" data-testid="ai-lock">
+                  <summary>AI 原冠 · 内壁及颈缘已保护</summary>
+                  <p>内壁 {lining.innerCount} 点，颈缘 {lining.rimCount} 点。边缘线最大偏差 {lining.marginError.toFixed(3)} mm。就位方向 [{registeredAxis?.map(n=>n.toFixed(3)).join('，')}]。已载入 {registered?.segments.length} 份分牙。</p>
+                </details>}
+                {pairedCrown && !lining && <p className="warn-box">未能划分内外冠。测距可能包含内面，编辑前请手动保护内壁与颈缘。</p>}
                 {!trimView && design && row('inner', '内表面', 'layers')}
-                {!trimView && crownBuffers && (marginPoints || minimum?.margin.length) ? row('margin','边缘线','layers') : null}
+                {!trimView && crownBuffers && (registeredMargin || marginPoints || minimum?.margin.length) ? row('margin','边缘线','layers') : null}
                 {assembly && models.parts.map(({arch,job})=>job.valid &&
                   row(printKey(arch), names[arch]+'牙模', 'arch'))}
                 {assembly && models.parts.map(({arch,job})=>job.valid?.die &&
@@ -5040,7 +5144,7 @@ export default function App() {
               </>}
             </aside>
           )}
-          {fitVisible && fitExpanded && design && <section className="float-card fit-popover" data-testid="gap-details"
+          {fitVisible && fitExpanded && (design || pairedCrown) && <section className="float-card fit-popover" data-testid="gap-details"
             aria-label="三维测距" onKeyDown={e=>{if(e.key==='Escape'){setFitExpanded(false);setFitView(null)}}}>
             <button type="button" className="fit-close" aria-label="关闭三维测距"
               onClick={()=>{setFitExpanded(false);setFitView(null)}}><Icon name="close" size={15}/></button>
@@ -5054,6 +5158,8 @@ export default function App() {
               tool={tool}
               group={group}
               direct={direct}
+              segmented={!!registered?.segments.length}
+              lining={!!lining}
               select={chooseGroup}
               actions={historyTools}
               advanced={brushOptions}
@@ -5855,7 +5961,7 @@ export default function App() {
                       {!brushOptions && maskMode && <p className="hint">当前工具 · {maskMode==='paint'?'涂保护':'擦保护'}</p>}
                       {protectionInfo}
                       {refineMode && <p className="hint">单击外冠，优化平缓、未保护区域的细长三角面。</p>}
-                      {!direct && design && <>
+                      {((!direct && design) || pairedCrown) && <>
                         <fieldset className="fit-inputs" disabled={locked || !!maskMode}>
                           <Stepper label="邻接距离" value={+contactDraft.proximal} min={-0.5} max={1}
                             change={n=>setContactDraft(d=>({...d,proximal:n.toFixed(2)}))}/>
@@ -5870,13 +5976,16 @@ export default function App() {
                             aria-pressed={fitVisible && fitView==='antagonist'}
                             onClick={()=>showGap('antagonist')}><ContactIcon side="occlusal"/></button>
                         </fieldset>
-                        <button className="line-action contact-action" data-testid="apply-contact"
+                        {pairedCrown ? <button className="line-action contact-action" disabled={locked||!!maskMode||!contactDirty}
+                          data-testid="record-contact" onClick={redoContact} title="仅更新复核目标，不自动修改牙冠">
+                          <ContactIcon/>保存间距目标
+                        </button> : <button className="line-action contact-action" data-testid="apply-contact"
                           title={!contactDirty && !canAdapt ? '缺少可靠邻牙分区，已暂停自动调整。可修改目标间距重新拟合。'
                             : contactDirty ? '按新间距重新拟合并保留雕刻' : '按当前目标间距调整邻接和咬合，保留壁厚和保护区域约束'}
                           disabled={locked || !!maskMode || (contactDirty ? !!designDisabled : !!pendingEdit || !canAdapt)}
                           onClick={contactDirty ? redoContact : ()=>void applyLocalEdit()}>
                           <ContactIcon/>{contactDirty?'应用间距并保留编辑':'按目标调整接触点'}
-                        </button>
+                        </button>}
                       </>}
                     </div>
                   )}
@@ -6064,7 +6173,7 @@ export default function App() {
       {!showSetup && !wide && !details && (
         <footer className={'case-bar' + (trimView && editing ? ' refine-bar' : '')}>
           {inOverview ? <span role="status" className={'case-note' + (savedVersion && savedVersion === crownBuffers?.positions ? ' saved' : '')}>
-            {tooth} 号牙 · {pendingEdit ? pendingEdit + '未应用' : savedVersion && savedVersion === crownBuffers?.positions ? '单冠草稿已保存至此浏览器' : '本地案例'}
+            {tooth} 号牙 · {pendingEdit ? pendingEdit + '未应用' : savedVersion && savedVersion === crownBuffers?.positions ? (pairedCrown?'双颌病例已保存至此浏览器':'单冠草稿已保存至此浏览器') : '本地案例'}
           </span>
             : editing ? <button className="exit-trim" disabled={locked} onClick={()=>showOverview()}>
               <Icon name="undo" size={16}/>{trimView ? '退出模型修整':'退出冠编辑'}
@@ -6094,6 +6203,8 @@ export default function App() {
             <Icon name="inspect" size={16}/>{detection==='occlusion' ? '关闭咬合' : '查看咬合'}
           </button>}
           {inOverview && <button disabled={locked} onClick={settings}>设计需求</button>}
+          {inOverview && pairedCrown && <button disabled={locked||!!pendingEdit} data-testid="save-registered-case"
+            title="在本机浏览器保存双颌、原冠、编辑记录与设计需求" onClick={()=>void saveActiveCrown()}>{savingCrown?'保存中…':'保存病例'}</button>}
           {canPair && (inOverview || (editing && !trimView)) &&
             <button disabled={locked||!!pendingEdit} onClick={showPair} className="motion-entry"
               title="模型开合、前伸与左右侧移">动态咬合</button>}
@@ -6103,7 +6214,7 @@ export default function App() {
             {designBusy ? '生成中…' : (design || generatedForSelection.current) ? '保存并重新生成' : '保存并生成'}
           </button>}
           {editing && !trimView && <button className="primary-action" disabled={locked || !crownBuffers || !!pendingEdit}
-            data-testid="save-crown-draft" title="在此浏览器保存当前单冠及保护区，可从设计需求继续编辑。上下颌、牙模和撤销历史不随草稿保存。"
+            data-testid="save-crown-draft" title={pairedCrown?'在本机浏览器保存双颌、原冠、编辑记录与设计需求':'在此浏览器保存当前单冠及保护区，可从设计需求继续编辑。上下颌、牙模和撤销历史不随草稿保存。'}
             onClick={()=>void saveActiveCrown()}>{savingCrown?'保存中…':needsContactReview ? '保存草稿' : '保存'}</button>}
           {inOverview && !crownBuffers && <button className="primary-action" disabled={locked || !selected}
             onClick={()=>chooseGroup(0)}>继续修整</button>}

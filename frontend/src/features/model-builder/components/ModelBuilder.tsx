@@ -6,7 +6,7 @@ import type { Plan } from '../../../lib/prescription'
 import { scanTexture } from '../../../lib/scanSelection'
 import type { Assignment } from '../scanAssignment'
 import type { CaseModels } from '../hooks/useCaseModels'
-import { printStructure, volumeText } from '../format'
+import { printStructure, teethSummary, volumeText } from '../format'
 import type { FitState } from '../geometry/crownFit'
 import { names, printOptions } from '../casePlan'
 import Preview from './Preview'
@@ -58,6 +58,7 @@ function Jaw({ job, visible, fit, raw }: { job: Builder; visible: boolean; fit?:
   }
   const report = valid?.report
   const info = source?.info
+  const teeth = teethSummary(report)
   const message = busy || error || (report ? '网格检查通过' : info ? '等待重新计算' : '等待导入')
   const result = original ? undefined : output
   const viewingDie = insert && !!result?.die
@@ -107,6 +108,8 @@ function Jaw({ job, visible, fit, raw }: { job: Builder; visible: boolean; fit?:
         <div className="mb-name" title={name}>{name || '未选择文件'}</div>
         {source?.geometry.colors && <p data-testid="mb-scan-color">口扫原色 · {info?.colorSource} · 勾选「查看口扫」可对照原色</p>}
         {report && !original && !viewingDie && <p data-testid="mb-structure">{printStructure(report)}</p>}
+        {teeth && <p data-testid="mb-teeth">{teeth}</p>}
+        {info?.teethWarning && <p role="status"><strong>{info.teethWarning}</strong></p>}
         {info?.colorWarning && <p role="status">{info.colorWarning}，口扫使用单色显示。</p>}
         {report?.baseNotice && <p role="status"><strong>{report.baseNotice}</strong></p>}
         {info && <p>原始 {info.original.toLocaleString()} 面 · 移除 {info.removed} 面 · 补 {info.patched} 面
@@ -152,9 +155,9 @@ function Jaw({ job, visible, fit, raw }: { job: Builder; visible: boolean; fit?:
             <p>选中模型上的蓝点，再调节局部偏移。正值向牙列方向裁剪。</p>
           </>}
           {info && s.automatic && !info.closed && <p>侧壁碰撞时先调整侧壁，再尝试局部加裁最多 1.32 mm。外缘缺口或常规裁剪失败时尝试分层裁剪。</p>}
-          {report?.sidewall && report.sidewall!=='standard' && <p>当前侧壁采用{report.sidewall==='short' ? '短肩过渡' : '沿边界直降'}，请复核牙龈边界。</p>}
+          {report?.sidewall && report.sidewall!=='standard' && <p>当前侧壁采用{report.sidewall==='guided' ? '分牙引导裁剪' : report.sidewall==='short' ? '短肩过渡' : '沿边界直降'}，请复核牙龈边界。</p>}
           {info?.peripheralOpening && <p>外缘有 {info.peripheralCount ?? 1} 处缺口，将沿牙龈裁去缺口，不填补牙面。</p>}
-          {report?.bandDepth && report.retained != null && <p><strong>已分层裁剪，参考面下 {report.bandDepth.toFixed(2)} mm，
+          {!teeth && report?.bandDepth && report.retained != null && <p><strong>已分层裁剪，参考面下 {report.bandDepth.toFixed(2)} mm，
             保留约 {(report.retained*100).toFixed(1)}% 扫描面积。请对照口扫复核牙列和牙龈。</strong></p>}
         </section>
         <section>

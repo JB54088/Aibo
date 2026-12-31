@@ -1,6 +1,8 @@
 //! Independent, millimetre-based print model workspace.
 mod base;
 mod cavity;
+mod ear;
+mod labels;
 mod preparation;
 mod scan;
 mod trim;
@@ -133,6 +135,8 @@ pub struct ModelBuilder {
     edited: Vec<DVec3>,
     /// Inverse of the fixed PCA/occlusal registration applied when loading.
     frame_to_scan: DMat4,
+    pre_repair: Vec<(usize, DVec3)>,
+    labels: Option<labels::DentalField>,
     field: trim::Field,
     has_opening: bool,
     possible_bridge: bool,
@@ -171,7 +175,8 @@ impl ModelBuilder {
             patched,
             openings,
         } = scan::rim(&mut m, true)?;
-        let repair = scan::fix_folds(&mut m)?;
+        let pre_repair = scan::fix_folds(&mut m)?;
+        let repair = pre_repair.len();
         if rim.is_empty() && m.signed_volume() < 0. {
             m.flip_orientation()
         }
@@ -211,6 +216,8 @@ impl ModelBuilder {
             source: m,
             edited,
             frame_to_scan,
+            pre_repair,
+            labels: None,
             field,
             has_opening,
             possible_bridge,
@@ -226,6 +233,26 @@ impl ModelBuilder {
     pub fn build(&mut self, cfg: &Settings) -> Result<String, String> {
         self.result = None;
         cfg.validate()?;
+        // Automatic labelled builds operate on the registered, complete
+        // arch. Never replace a manual contour or bed adjustment silently.
+        if self.labels.is_some()
+            && cfg.automatic
+            && !cfg.flip
+            && !self.has_opening
+            && !self.field.handles.is_empty()
+            && (cfg.trim - Settings::default().trim).abs() < 1e-9
+            && cfg.profile.iter().all(|&x| x == 0.)
+        {
+            for mode in [
+                labels::Guided::Rim(0.4),
+                labels::Guided::Rim(0.35),
+                labels::Guided::Arch,
+            ] {
+                if let Ok(report) = self.try_build(cfg, None, false, Some(mode)) {
+                    return Ok(report);
+                }
+            }
+        }
         if self.has_opening {
             if !cfg.automatic {
                 return Err("外缘有未封闭缺口，请启用自动裁剪或重新补扫".into());
@@ -240,11 +267,11 @@ impl ModelBuilder {
             && cfg.automatic
             && self.possible_bridge
             && cfg.profile.iter().all(|&p| p == 0.)
-            && let Ok(arch) = self.try_build(cfg, Some(trim::BAND_DEPTH), true)
+            && let Ok(arch) = self.try_build(cfg, Some(trim::BAND_DEPTH), true, None)
         {
             return Ok(arch);
         }
-        match self.try_build(cfg, None, false) {
+        match self.try_build(cfg, None, false, None) {
             Err(reason) if cfg.automatic && self.band_limit.is_some() => self
                 .build_band(cfg)
                 .map_err(|other| format!("{reason}。牙龈分层裁剪也未通过检查（{other}）")),
@@ -257,11 +284,11 @@ impl ModelBuilder {
         // Keep the normal result stable. A deep scan can lose too much
         // area at the first plane. Retry with more gingiva retained, always
         // from the original mesh and with the same full manufacturing audit.
-        let mut result = self.try_build(cfg, Some(trim::BAND_DEPTH), false);
+        let mut result = self.try_build(cfg, Some(trim::BAND_DEPTH), false, None);
         if result.is_err() && limit - trim::BAND_DEPTH >= 0.2 {
             for fraction in [0.5, 1.0] {
                 let depth = trim::BAND_DEPTH + fraction * (limit - trim::BAND_DEPTH);
-                result = self.try_build(cfg, Some(depth), false);
+                result = self.try_build(cfg, Some(depth), false, None);
                 if result.is_ok() {
                     break;
                 }
@@ -275,6 +302,7 @@ impl ModelBuilder {
         cfg: &Settings,
         band_depth: Option<f64>,
         require_arch: bool,
+        guided: Option<labels::Guided>,
     ) -> Result<String, String> {
         let band = band_depth.is_some();
         let [x, y, z] = cfg.tilt.map(f64::to_radians);
@@ -291,7 +319,11 @@ impl ModelBuilder {
         let mut relief = vec![0.; rotated.positions.len()];
         for pass in 0..=6 {
             let mut m = rotated.clone();
-            self.field.cut(&mut m, cfg, &relief, band_depth)?;
+            if let (Some(labels), Some(mode)) = (&self.labels, guided) {
+                labels.clip(self, &mut m, mode)?;
+            } else {
+                self.field.cut(&mut m, cfg, &relief, band_depth)?;
+            }
             let scan::Rim {
                 outer: mut rim,
                 patched,
@@ -301,7 +333,12 @@ impl ModelBuilder {
                 return Err("没有找到可缝合的边界，请调整裁剪量".into());
             }
             preparation::verify_retained(&m, &self.edited, q)?;
-            let retained = if band {
+            let trimmed_high = if let Some(labels) = &self.labels {
+                labels.verify(&rotated, &m, &self.field.gingiva)?
+            } else {
+                0
+            };
+            let retained = if band || matches!(guided, Some(labels::Guided::Rim(_))) {
                 // Component cleanup must not consume even a small island
                 // from the protected occlusal envelope. Check before f32
                 // conversion, while unchanged vertices are still bit-exact.
@@ -321,6 +358,12 @@ impl ModelBuilder {
                 let fraction = m.surface_area() / self.source.surface_area();
                 if fraction < 0.55 {
                     return Err("分层裁剪会移除过多扫描表面，请检查模型方向或重新修边".into());
+                }
+                Some(fraction)
+            } else if guided.is_some() {
+                let fraction = m.surface_area() / self.source.surface_area();
+                if fraction < 0.55 {
+                    return Err("分牙裁剪损失过多扫描面积".into());
                 }
                 Some(fraction)
             } else {
@@ -353,7 +396,17 @@ impl ModelBuilder {
             let mut conflicts = Vec::new();
             let mut failure = None;
             let mut sidewall = None;
+            if let Some(mode) = guided {
+                let profile = match mode {
+                    labels::Guided::Rim(_) => ear::attempt(&mut m, &rim, cfg)?,
+                    labels::Guided::Arch => labels::flank(&mut m, &rim, &points, cfg)?,
+                };
+                sidewall = Some(("guided", profile));
+            }
             for style in ["standard", "short", "vertical"] {
+                if sidewall.is_some() {
+                    break;
+                }
                 // A steep palatal wall may fold the smoothed shoulder. In
                 // flush mode a direct projection keeps the exact manual
                 // boundary. It still passes the same collision and mesh
@@ -453,13 +506,22 @@ impl ModelBuilder {
             // Column-major order is shared with THREE.Matrix4.fromArray.
             let to_scan = self.frame_to_scan
                 * DMat4::from_rotation_translation(q.inverse(), q.inverse() * -shift);
-            let report = json!({
+            let mut report = json!({
                 "toScan":to_scan.to_cols_array(),
                 "size":m.bounds().unwrap().size().to_array(), "volume":m.signed_volume(),
                 "faces":m.triangles.len(), "scanFaces":self.scan_faces, "patched":patched,
                 "boundary":rim.len(), "adjustment":adjustment,
                 "bandDepth":band_depth, "retained":retained, "sidewall":sidewall, "baseProfile":base_profile
             });
+            if let Some(labels) = &self.labels {
+                report["labeledTeeth"] = json!(labels.teeth);
+                report["labeledPoints"] = json!(labels.count);
+                report["unmatchedPoints"] = json!(0);
+                report["trimmedHighPoints"] = json!(trimmed_high);
+                if let Some(mode) = guided {
+                    report["gingivalBand"] = json!(mode.width());
+                }
+            }
             self.result = Some(m);
             return Ok(report.to_string());
         }

@@ -200,6 +200,142 @@ pub fn restore_crown_draft(data: &[u8]) -> Result<CrownEditor, JsValue> {
     decode(data).ok_or_else(|| JsValue::from_str(BAD))
 }
 
+// Separate, versioned companion to the existing draft format. Keep the exact
+// undo deltas on the same indexed mesh without loading them for thumbnail views.
+// Topology replacement and rigid pose are explicit history boundaries.
+use super::{SCULPT_HISTORY_LIMIT, tools::CrownUndo};
+
+fn put_edits(out: &mut Vec<u8>, entries: &[(u32, DVec3)]) {
+    put_count(out, entries.len());
+    for &(i, p) in entries {
+        out.extend(i.to_le_bytes());
+        for x in p.to_array() {
+            out.extend(x.to_le_bytes());
+        }
+    }
+}
+fn read_edits(r: &mut Reader, n: usize, offset: usize) -> Option<Vec<(u32, DVec3)>> {
+    let len = r.count(28)?;
+    (0..len)
+        .map(|_| {
+            let i = r.index().filter(|i| (offset..n).contains(i))?;
+            Some((i as u32, r.point()?))
+        })
+        .collect()
+}
+
+#[wasm_bindgen]
+impl CrownEditor {
+    pub fn case_history(&self) -> Vec<u8> {
+        let mut out = b"AIBOH01 ".to_vec();
+        let start = self
+            .undo
+            .iter()
+            .rposition(|v| matches!(v, CrownUndo::Pose(..) | CrownUndo::Mesh(..)))
+            .map_or(0, |i| i + 1);
+        put_count(&mut out, self.mesh.vertex_count());
+        put_count(&mut out, self.mesh.triangle_count());
+        put_count(&mut out, self.outer_offset);
+        put_count(&mut out, self.undo.len() - start);
+        for item in &self.undo[start..] {
+            match item {
+                CrownUndo::Verts(v) => {
+                    out.push(0);
+                    put_edits(&mut out, v);
+                }
+                CrownUndo::Edges(faces) => {
+                    out.push(1);
+                    put_count(&mut out, faces.len());
+                    for (i, t) in faces {
+                        put_count(&mut out, *i);
+                        for v in t {
+                            out.extend(v.to_le_bytes());
+                        }
+                    }
+                }
+                _ => unreachable!(),
+            }
+        }
+        put_count(&mut out, self.redo.len());
+        for item in &self.redo {
+            put_edits(&mut out, item);
+        }
+        out.extend(check(&out).to_le_bytes());
+        out
+    }
+
+    pub fn restore_case_history(
+        &mut self,
+        data: &[u8],
+        source: &CrownEditor,
+    ) -> Result<(), JsValue> {
+        self.read_history(data, source)
+            .ok_or_else(|| JsValue::from_str("病例的编辑记录与牙冠不匹配"))
+    }
+}
+
+impl CrownEditor {
+    pub(super) fn read_history(&mut self, data: &[u8], source: &CrownEditor) -> Option<()> {
+        let (body, tag) = data.split_at_checked(data.len().checked_sub(4)?)?;
+        if check(body).to_le_bytes() != tag {
+            return None;
+        }
+        let mut r = Reader(body.strip_prefix(b"AIBOH01 ")?);
+        let n = self.mesh.vertex_count();
+        let f = self.mesh.triangle_count();
+        let offset = self.outer_offset;
+        if r.index()? != n || r.index()? != f || r.index()? != offset {
+            return None;
+        }
+        let len = r.index().filter(|&v| v <= SCULPT_HISTORY_LIMIT)?;
+        let mut undo = Vec::with_capacity(len);
+        for _ in 0..len {
+            undo.push(match r.take::<1>()?[0] {
+                0 => CrownUndo::Verts(read_edits(&mut r, n, offset)?),
+                1 => {
+                    let count = r.count(16).filter(|&v| v <= f)?;
+                    let mut entries = Vec::with_capacity(count);
+                    for _ in 0..count {
+                        let i = r.index().filter(|&v| v < f)?;
+                        let mut face = [0; 3];
+                        for v in &mut face {
+                            *v = r.index().filter(|v| (offset..n).contains(v))? as u32;
+                        }
+                        if face[0] == face[1] || face[0] == face[2] || face[1] == face[2] {
+                            return None;
+                        }
+                        entries.push((i, face));
+                    }
+                    CrownUndo::Edges(entries)
+                }
+                _ => return None,
+            });
+        }
+        let count = r.index().filter(|&v| v <= SCULPT_HISTORY_LIMIT - len)?;
+        let redo = (0..count)
+            .map(|_| read_edits(&mut r, n, offset))
+            .collect::<Option<Vec<_>>>()?;
+        if !r.0.is_empty() {
+            return None;
+        }
+        if n == source.mesh.vertex_count()
+            && f == source.mesh.triangle_count()
+            && offset == source.outer_offset
+        {
+            if self.mesh.positions[..offset] != source.mesh.positions[..offset] {
+                return None;
+            }
+            self.original_mesh = source.original_mesh.clone();
+            self.original_guard = source.original_guard.clone();
+        } else if offset != 0 {
+            return None;
+        }
+        self.undo = undo;
+        self.redo = redo;
+        Some(())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

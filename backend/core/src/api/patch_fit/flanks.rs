@@ -258,6 +258,60 @@ pub(super) fn extract(
 const BAND: f64 = 1.5;
 
 impl LocalFlank {
+    // A supplied FDI segment already identifies the candidate surface. The
+    // same conservative point, face and ray tests below apply to both paths.
+    pub(in crate::api) fn imported(mesh: TriMesh, inward: DVec3) -> Option<Self> {
+        let inward = inward.try_normalize()?;
+        if mesh.is_empty() || mesh.positions.iter().any(|p| !p.is_finite()) {
+            return None;
+        }
+        let mut border = vec![false; mesh.vertex_count()];
+        for ([a, b], adjacent) in mesh.edge_map() {
+            // A non-manifold edge, winding conflict, unsupported opening or
+            // long scan bridge invalidates local signs, not collision tests.
+            let forward = |id: u32| {
+                let t = mesh.triangles[id as usize];
+                (0..3).any(|i| t[i] == a && t[(i + 1) % 3] == b)
+            };
+            if adjacent.len() != 2
+                || forward(adjacent[0]) == forward(adjacent[1])
+                || mesh.positions[a as usize].distance(mesh.positions[b as usize]) > 1.
+            {
+                border[a as usize] = true;
+                border[b as usize] = true;
+            }
+        }
+        let max_inward = mesh
+            .positions
+            .iter()
+            .map(|p| p.dot(inward))
+            .fold(f64::NEG_INFINITY, f64::max);
+        let area = mesh.surface_area();
+        let bvh = Bvh::build(&mesh);
+        Some(Self {
+            ids: vec![],
+            mesh,
+            bvh,
+            border,
+            inward,
+            max_inward,
+            area,
+            issue: None,
+            status: "segment",
+            high_ratio: 0.,
+            other: None,
+        })
+    }
+
+    pub(in crate::api) fn imported_samples(&self, mesh: &TriMesh, offset: usize) -> Vec<f32> {
+        let crossings = self.crossings(mesh, offset).0;
+        let (min, samples) = self.measure(mesh, offset).unwrap_or((f64::NAN, Vec::new()));
+        [min as f32, self.area as f32, crossings as f32, BAND as f32]
+            .into_iter()
+            .chain(samples.into_iter().map(|x| x as f32))
+            .collect()
+    }
+
     pub(super) fn normal_at_contact(&self, p: DVec3) -> Option<DVec3> {
         if self.issue.is_some() {
             return None;

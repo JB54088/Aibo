@@ -322,10 +322,10 @@ pub(super) fn frame(m: &TriMesh, rim: &[u32]) -> Result<(DQuat, usize), String> 
 }
 // Constrain correction to vertices of proven intersecting faces. A hard
 // displacement bound applies relative to the input, across all iterations.
-pub(super) fn fix_folds(m: &mut TriMesh) -> Result<usize, String> {
+pub(super) fn fix_folds(m: &mut TriMesh) -> Result<Vec<(usize, DVec3)>, String> {
     let mut pairs = super::crossings(m, 0);
     if pairs.is_empty() {
-        return Ok(0);
+        return Ok(Vec::new());
     }
     let original = m.positions.clone();
     let adj = m.vertex_adjacency();
@@ -363,7 +363,10 @@ pub(super) fn fix_folds(m: &mut TriMesh) -> Result<usize, String> {
         let subset = TriMesh::new(m.positions.clone(), patch);
         let hits = super::crossings(&subset, 0);
         if hits.is_empty() {
-            return Ok(touched.len());
+            return Ok(touched
+                .into_iter()
+                .map(|i| (i as usize, original[i as usize]))
+                .collect());
         }
         let remap: Vec<_> = m
             .triangles

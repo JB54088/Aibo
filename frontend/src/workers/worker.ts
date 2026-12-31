@@ -2,6 +2,8 @@
 // 所有对 aier-core（wasm-bindgen 产物）的调用都在 Worker 内进行，避免阻塞 UI。
 
 import {reviewCrown, type ReviewRequest, type Feature} from '../lib/crownReview';
+import {openPaired, type LiningReport, type PairInput} from './pairedCrown';
+import type {AiContacts} from '../lib/aiContacts';
 import {adaptDynamic, type DynamicRequest} from '../lib/dynamicAdapt';
 import {referenceGroups, sliceLayers, sliceSurface, type SectionPlane} from '../lib/sectionMeasure';
 import type {LiveRequest, LiveSamples} from '../lib/liveContacts';
@@ -256,7 +258,7 @@ export interface EditResult {
 }
 
 /// `crown_editor_open` 返回给主线程的数据（含拓扑索引）。
-export type EditOpenResult = EditResult & { indices: Uint32Array };
+export type EditOpenResult = EditResult & { indices: Uint32Array; lining?: LiningReport };
 
 /// `detect_margin` 返回给主线程的数据。
 export interface MarginDetectResult {
@@ -281,6 +283,13 @@ const proposedAxis = new WeakMap<MarginTracerHandle,{revision:number;axis:number
 type RimArgs = {tooth:number; revision:number; plan:Plan; gridStep:number};
 /// 任务 8：导入牙冠模型的编辑器（真实顶点编辑 + 撤销 + 导出）。
 let crownEditor: CrownEditor | null = null;
+let linkedContacts:AiContacts|undefined;
+let registeredLining=false;
+function clearPair(){
+  linkedContacts?.free();
+  linkedContacts=undefined;
+  registeredLining=false;
+}
 /// 任务 9：每个已导入来源文件各保留一个独立网格句柄（多文件叠加，用于区分上下颌 / 对颌）。
 let sources: ImportedMesh[] = [];
 /// 任务 9：选中目标牙网格上的直接编辑器（数据修整：模型编辑笔刷 + 撤销）。
@@ -617,6 +626,7 @@ function packSculptResult(
 
 /** 安装新导入的模型句柄（释放旧网格、来源、追踪器与编辑器；新文件作为唯一来源）。 */
 function installImported(handle: ImportedMesh) {
+  clearPair();
   marginTracer?.free();
   marginTracer = null;
   toothMesh?.free();
@@ -637,6 +647,7 @@ function installImported(handle: ImportedMesh) {
 
 /** 追加一个来源文件：保留其独立句柄并把网格合并进整口模型。 */
 function appendImported(handle: ImportedMesh) {
+  clearPair();
   marginTracer?.free();
   marginTracer = null;
   toothMesh?.free();
@@ -847,7 +858,9 @@ export type CoreRequest =
   | { id: number; method: 'reset_sculpt' }
   | { id: number; method: 'sculpt_begin_stroke' }
   | { id: number; method: 'sculpt_end_stroke' }
-  | { id: number; method: 'crown_editor_open'; args?: { bytes: ArrayBuffer; format: string } }
+  | { id: number; method: 'crown_editor_open'; args?: PairInput }
+  | { id: number; method: 'case_history' }
+  | { id: number; method: 'case_targets'; args: {minimum:number; edge:number} }
   | {
       id: number;
       method: 'crown_sculpt';
@@ -908,6 +921,8 @@ self.onmessage = async (event: MessageEvent<CoreRequest>) => {
       || req.method === 'edit_feature' || req.method === 'adapt_current' || req.method === 'adapt_dynamic');
   try {
     await ensureReady();
+    if(registeredLining && (req.method==='crown_transform'||req.method==='crown_screw_channel'))
+      throw Error('已绑定原始内冠与边缘线，整体移位或打孔会破坏配准。可使用局部变形或雕刻。');
     let result: unknown;
     let fittedTemplate: Float64Array | undefined;
     let transfer: Transferable[] = [];
@@ -1126,7 +1141,8 @@ self.onmessage = async (event: MessageEvent<CoreRequest>) => {
         const editor=crownEditor??crownEdit9??temporary;
         if(!editor)throw Error('没有可复核的牙冠');
         try {
-          const review=reviewCrown(editor,crownEditor?null:marginTracer,sources,crownRevision,req.args);
+          const review=reviewCrown(editor,crownEditor?null:marginTracer,sources,crownRevision,req.args,
+            crownEditor ? linkedContacts : undefined);
           result=review;
           for(const side of [review.mesial,review.distal])if(side)transfer.push(side.values.buffer);
           if(review.opposingValues)transfer.push(review.opposingValues.buffer);
@@ -1695,25 +1711,39 @@ self.onmessage = async (event: MessageEvent<CoreRequest>) => {
         break;
       }
       case 'crown_editor_open': {
-        const standalone = req.args ? open_mesh(new Uint8Array(req.args.bytes),req.args.format) : null;
-        const mesh = standalone ?? activeMesh();
-        if (!mesh) throw new Error('请先导入模型文件');
         const started = performance.now();
-        try {
-          if (standalone && standalone.component_count !== 1) throw Error('双颌关联需要单个连通的牙冠模型');
-          const editor = make_sculpt_editor(mesh);
-          crownEditor?.free();
-          crownEditor = editor;
-        } finally {
-          standalone?.free();
+        const mesh = activeMesh();
+        if (!mesh) throw new Error('请先导入模型文件');
+        const version=crownRevision;
+        const pair=req.args ? await openPaired(req.args) : undefined;
+        if(version!==crownRevision){
+          pair?.editor.free();
+          pair?.contacts?.free();
+          throw Error('当前病例已变化，请重新打开牙冠');
         }
+        const editor=pair?.editor ?? make_sculpt_editor(mesh);
+        clearPair();
+        linkedContacts=pair?.contacts;
+        registeredLining=!!pair?.lining;
+        crownEditor?.free();
+        crownEditor=editor;
         const res = crownEditor.result();
         const elapsedMs = performance.now() - started;
         const packed = packEditResult(res, elapsedMs, true);
-        result = packed.out;
+        result = {...packed.out,lining:pair?.lining,canRedo:editor.can_redo()};
         transfer = packed.transfer;
         break;
       }
+      case 'case_history':
+        if(!crownEditor)throw Error('尚未加载病例牙冠');
+        result=crownEditor.case_history();
+        transfer=[(result as Uint8Array).buffer];
+        break;
+      case 'case_targets':
+        if(!crownEditor || !registeredLining)throw Error('当前病例未绑定内壁');
+        crownEditor.imported_targets(req.args.minimum,req.args.edge);
+        result=true;
+        break;
       case 'crown_sculpt': {
         if (!crownEditor) throw new Error('请先打开牙冠模型，再进行编辑');
         const a = req.args;

@@ -1,7 +1,8 @@
 import type { PreparationDelta } from './preparationSync'
 import type { Options } from './types'
+import { sameTeeth, type ArchTeeth } from './teeth.ts'
 
-export type Job = { file: File; texture?: File; sample: boolean; tooth: number; initial: Options; preparation?: PreparationDelta }
+export type Job = { file: File; texture?: File; sample: boolean; tooth: number; initial: Options; preparation?: PreparationDelta; teeth?: ArchTeeth }
 
 // printOptions returns small plain records and arrays, including a copy of
 // the complete margin. Compare without rounding or serialising invalid values.
@@ -35,8 +36,9 @@ function samePreparation(a?: PreparationDelta, b?: PreparationDelta) {
 // from a different worker, even for two files with the same name and size.
 export function reconcileJob(previous?: Job, next?: Job): Job | undefined {
   if (!previous || !next || previous === next || previous.file !== next.file ||
-      previous.texture !== next.texture ||
+      previous.texture !== next.texture || !sameTeeth(previous.teeth,next.teeth) ||
       previous.sample !== next.sample || !samePreparation(previous.preparation, next.preparation)) return next
   if (previous.tooth === next.tooth && sameOptions(previous.initial, next.initial)) return previous
-  return previous.preparation === next.preparation ? next : { ...next, preparation: previous.preparation }
+  return previous.preparation === next.preparation && previous.teeth === next.teeth ? next :
+    { ...next, preparation: previous.preparation, teeth: previous.teeth }
 }

@@ -1,4 +1,5 @@
-import init, { ModelBuilder } from '../../../../generated/wasm/aier_core.js'
+import init, { ModelBuilder, open_mesh } from '../../../../generated/wasm/aier_core.js'
+import { bindTeeth } from '../teeth'
 import { registeredFinish } from '../geometry/range'
 import { preparePrintPreview } from '../geometry/printPreview'
 import type { Request, Reply, Geometry, Report, Scan } from '../types'
@@ -8,6 +9,7 @@ let builder: ModelBuilder | undefined
 let mapColors: ReturnType<typeof colorMapper> | undefined
 let key = '', cachedReport = ''
 let approved = false, preparationVertices = 0
+let teethWarning: string | undefined
 let baseBytes: Uint8Array | undefined, dieBytes: Uint8Array | undefined
 const ready = init()
 
@@ -68,6 +70,8 @@ self.onmessage = async ({ data }: MessageEvent<Request>) => {
         : new ModelBuilder(scan, data.kind)
       preparationVertices = edit?.ids.length ?? 0
       const info: Scan = JSON.parse(builder.details())
+      teethWarning = await bindTeeth(builder,data.teeth,open_mesh)
+      if (teethWarning) info.teethWarning = teethWarning
       if (data.kind === 'ply' && !data.sample) {
         const { cloud, warning } = await readAppearance(scan,data.texture)
         if (cloud) {
@@ -89,6 +93,7 @@ self.onmessage = async ({ data }: MessageEvent<Request>) => {
         key = next
       }
       const report: Report = JSON.parse(cachedReport)
+      if (teethWarning) report.teethWarning = teethWarning
       const geometry = read(builder)
       // True only after the current scan, orientation and trim have passed
       // the Rust solid audit. Never recover using an older worker result.

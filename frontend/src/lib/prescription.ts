@@ -179,9 +179,9 @@ export const inactive = (p: Plan, k: Key) =>
   (p.groove === '否' && ['width', 'gingival', 'top'].includes(k)) ||
   (k === 'bur' && p.process !== '切削') ||
   (k === 'wall' && p.model === '实心');
-export function validate(p: Plan) {
+export function validate(p: Plan, includeRecords = false) {
   for (const f of fields) {
-    if (inactive(p, f.key)) continue;
+    if (inactive(p, f.key) && !(includeRecords && (f.key==='wall'||f.key==='bur'))) continue;
     const value = p[f.key].trim();
     if (!value) return '请填写' + f.label;
     if (f.options && !f.options.includes(p[f.key])) return '请选择有效的' + f.label;

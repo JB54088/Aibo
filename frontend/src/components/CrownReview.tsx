@@ -59,7 +59,8 @@ export function FitComparison({report,targets,dirty,view,select,move,transferred
   const toggle=(key:FitView)=>select(key===view?null:key);
   return <div className="review fit-compare" data-testid="fit-comparison">
     <small>当前冠三维测距 · mm{dirty?' · 目标待应用':''}</small>
-    {!!report?.flanks?.length && <small>近中、远中为局部分割估计，需复核。</small>}
+    {report?.opposingEstimate ? <small>开放扫描面局部估计，需复核。对颌有效 {report.opposingEstimate.valid}/{report.opposingEstimate.total} 点。</small>
+      : !!report?.flanks?.length && <small>近中、远中为局部分割估计，需复核。</small>}
     <div className="fit-columns"><span>位置</span><span>目标</span><span>实测</span><span>差值</span></div>
     {rows.map(({key,name,target,measured,delta,limit})=>
       <button key={key} type="button" className="fit-columns" disabled={measured===null}
@@ -84,7 +85,7 @@ export function ContactPanel({report,error,side,change,recheck,adapt,disabled,st
   report?:CrownReview;error?:string;side:'mesial'|'distal';change:(side:'mesial'|'distal')=>void;
   preview?:LiveOverlay;
   showFlank:boolean;toggleFlank?:()=>void;
-  recheck:()=>void;adapt:()=>void;disabled:boolean;status:string|null
+  recheck:()=>void;adapt?:()=>void;disabled:boolean;status:string|null
 }) {
   const item=report?.[side];
   const local=report?.flanks?.find(f=>f.side===side);
@@ -93,7 +94,7 @@ export function ContactPanel({report,error,side,change,recheck,adapt,disabled,st
       <button key={s} onClick={()=>change(s)} aria-pressed={s===side}>{s==='mesial'?'近中':'远中'}<br/>
         <strong>{flankDistance(report,s,preview?.request.side===s?preview.min:undefined)}</strong></button>)}</div>
     {local&&<div className="review survey-panel" data-testid="flank-evidence">
-      <b>连续牙弓 · {local.confidence==='supported'?'局部估计':local.confidence==='limited'?'证据有限':'无法分割'}</b>
+      <b>{local.source==='segment' ? `${local.tooth} 号分牙` : '连续牙弓'} · {local.confidence==='supported'?'局部估计':local.confidence==='limited'?'证据有限':'无法分割'}</b>
       <small>{local.faces} 面 · {local.area.toFixed(2)} mm² · {local.reason}</small>
       {local.crossings!=null&&<small>与候选扫描面相交或接触的冠面 {local.crossings} 个，其中未分型组织 {local.unclassifiedCrossings??0} 个。</small>}
       {toggleFlank&&<button className="line-action" data-testid="flank-map" aria-pressed={showFlank}
@@ -106,9 +107,9 @@ export function ContactPanel({report,error,side,change,recheck,adapt,disabled,st
       <div className="contact-key"><span>偏紧</span><span>目标 ±0.02</span><span>偏松</span></div>
       <small>{local?'局部法向估计，负值提示可能重叠。未测区域不着色。':'三维有符号距离，负值表示相交。远处不着色。'}悬停查看顶点值。</small></>:
       <p className="hint">{side==='distal'&&report.tooth%10===8?'末端牙无远中邻牙':'缺少可靠的邻牙分片，无法量化这一侧。'}</p>}
-    <button className="line-action" disabled={disabled||!!local||!(report?.mesial||report?.distal)}
-      onClick={adapt}>按设计目标适配当前冠</button>
-    <small>{local?'开放邻面仅用于测距复核，不据此自动切削。':'按已识别的邻牙和对颌局部调整，保护内壁，可撤销。'}</small>
+    {adapt && <button className="line-action" disabled={disabled||!!local||!(report?.mesial||report?.distal)}
+      onClick={adapt}>按设计目标适配当前冠</button>}
+    <small>{local||!adapt?'开放邻面仅用于测距复核，不据此自动切削。':'按已识别的邻牙和对颌局部调整，保护内壁，可撤销。'}</small>
     <button className="line-action" onClick={recheck} disabled={disabled}>重新检测邻接</button>
     {status&&<p role="status">{status}</p>}
   </div>;
@@ -192,7 +193,8 @@ export function ReviewPanel({r,error,retry,showShadow,toggleShadow,motion,toggle
       {showShadow&&<small>红色为干涉，青色为已测区域，原色为未测区域。紫色标出最小余量附近。<br/>
         XYZ · {r.shadow.point?.map(x=>x.toFixed(3)).join(' / ')} mm</small>}</>}
     {rimPanel}
-    <div className="map-label"><span>对颌三维距离</span><span>{mm(r.antagonist)}</span></div>
+    <div className="map-label"><span>对颌三维距离{r.opposingEstimate?'（估计）':''}</span><span>{r.opposingEstimate?.overRange?'≤'+mm(-r.opposingEstimate.limit):mm(r.antagonist)}</span></div>
+    {r.opposingEstimate && <small>有效覆盖 {r.opposingEstimate.valid}/{r.opposingEstimate.total} 点。开放扫描面需人工复核。</small>}
     {r.antagonistCrossings!=null&&<small>与对颌相交或接触的冠面 {r.antagonistCrossings} 个</small>}
     <div className="map-label"><span>静态 Z 向间隙</span><span>{mm(s?.min)}</span></div>
     {s&&<small>静态覆盖 {s.valid}/{s.total}</small>}

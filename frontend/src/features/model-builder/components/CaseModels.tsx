@@ -2,7 +2,7 @@ import type { CaseModels } from '../hooks/useCaseModels'
 import type { Arch, Report } from '../types'
 import type { FitState } from '../geometry/crownFit'
 import { names } from '../casePlan'
-import { pathText, printStructure, volumeText } from '../format'
+import { pathText, printStructure, teethSummary, volumeText } from '../format'
 import '../styles/caseModels.css'
 
 function FitSummary({fit}: {fit?: FitState}) {
@@ -43,6 +43,12 @@ function DieSummary({ report }: { report?: Report }) {
   </small>
 }
 
+function TeethSummary({ report, warning }: { report?: Report; warning?: string }) {
+  const summary = teethSummary(report)
+  if (warning || report?.teethWarning) return <small className="die-warning" role="status">{warning || report?.teethWarning}</small>
+  return summary ? <small data-testid="teeth-summary">{summary}</small> : null
+}
+
 export function ModelLayers({ models, adjust, edit, fit, overview, locked }: {
   models: CaseModels
   adjust: (side: Arch) => void; edit: () => void; fit: () => void; overview: boolean; locked: boolean
@@ -64,6 +70,7 @@ export function ModelLayers({ models, adjust, edit, fit, overview, locked }: {
       </div>
       {job.error && <p className="warn-box">{job.error}</p>}
       {job.valid && <small data-testid={'structure-'+arch}>{printStructure(job.valid.report)}</small>}
+      <TeethSummary report={job.valid?.report} warning={job.source?.info.teethWarning}/>
       {job.valid?.report.baseNotice && <>
         <p role="status" className="die-warning">{job.valid.report.baseNotice}</p>
         <button className="fit-models" disabled={locked || !!job.busy}
@@ -88,7 +95,7 @@ export function ModelLayers({ models, adjust, edit, fit, overview, locked }: {
       <DieSummary report={job.valid?.report} />
       {arch === models.arch && <FitSummary fit={models.fit} />}
       {!!job.source?.info.repaired && <p>已修复 {job.source.info.repaired} 个自交顶点，请复核。</p>}
-      {job.valid?.report.bandDepth && job.valid.report.retained != null &&
+      {!job.valid?.report.labeledTeeth && job.valid?.report.bandDepth && job.valid.report.retained != null &&
         <p>已分层裁剪，保留约 {(100*job.valid.report.retained).toFixed(1)}% 扫描面积，请复核牙龈边界。</p>}
     </div>)}
     <button className="fit-models" disabled={!layers.length || locked} onClick={fit}>
@@ -108,6 +115,7 @@ export function ModelDownloads({ models }: { models: CaseModels }) {
         {names[arch]}仅提供一体牙模。{job.valid.report.dieError}</p>}
       {job.valid?.report.baseNotice && <p className="die-warning" role="status">{job.valid.report.baseNotice}</p>}
       {job.valid && <small>{printStructure(job.valid.report)}</small>}
+      <TeethSummary report={job.valid?.report} warning={job.source?.info.teethWarning}/>
       <button className="btn" data-testid={'stl-'+arch} disabled={!job.valid || !!job.busy || !!job.error}
         onClick={() => job.download()}>{job.valid?.report.dieError && '单独'}导出{names[arch]}{job.valid?.report.baseNotice && '备用实心'}牙模 STL</button>
       {job.valid?.die && <button className="btn" data-testid="stl-die" disabled={!!job.busy || !!job.error}
