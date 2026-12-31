@@ -76,6 +76,7 @@ try{
   assert(original.closed && original.triangleCount===raw.readUInt32LE(80))
   console.log('Imported',original.triangleCount,'faces,',colors,'color samples')
   await b('冠编辑').click()
+  assert.deepEqual(await p.locator('footer.case-bar > button:visible').allTextContents(),['退出冠编辑','保存'])
   assert(await b('螺丝通道').isDisabled())
   await b('添加').click()
   await p.waitForTimeout(900)

@@ -6181,7 +6181,7 @@ export default function App() {
               <Icon name="undo" size={16}/>{trimView ? '退出模型修整':'退出冠编辑'}
             </button> : <strong>{tooth} 号牙</strong>}
           {!inOverview && !editing && <span>定位目标牙</span>}
-          {!inOverview && currentCase && mesh && <button className="edit-case-info" aria-label="案例详情"
+          {!inOverview && !editing && currentCase && mesh && <button className="edit-case-info" aria-label="案例详情"
             title="案例详情" disabled={locked || !!pendingEdit} onClick={()=>setDetailsOpen(true)}>
             <Icon name="file" size={16}/><span>案例详情</span></button>}
           <div />
@@ -6199,7 +6199,7 @@ export default function App() {
               {pendingEdit}未应用，请应用后保存
               <button disabled={locked} onClick={discardDraft}>放弃未应用修改</button>
             </aside>}
-          {!trimView && (crownBuffers || selected) && <button
+          {!editing && !trimView && (crownBuffers || selected) && <button
             className="occlusion-entry" disabled={locked || !!pendingEdit} aria-pressed={detection==='occlusion'}
             onClick={checkOcclusion}>
             <Icon name="inspect" size={16}/>{detection==='occlusion' ? '关闭咬合' : '查看咬合'}
@@ -6207,17 +6207,17 @@ export default function App() {
           {inOverview && <button disabled={locked} onClick={settings}>设计需求</button>}
           {inOverview && pairedCrown && <button disabled={locked||!!pendingEdit} data-testid="save-registered-case"
             title="在本机浏览器保存双颌、原冠、编辑记录与设计需求" onClick={()=>void saveActiveCrown()}>{savingCrown?'保存中…':'保存病例'}</button>}
-          {canPair && (inOverview || (editing && !trimView)) &&
+          {canPair && inOverview &&
             <button disabled={locked||!!pendingEdit} onClick={showPair} className="motion-entry"
               title="模型开合、前伸与左右侧移">动态咬合</button>}
           {trimView && !direct && selected && <button className="primary-action" data-testid="design-btn"
-            title={'保存并生成 ' + tooth + ' 号牙冠' + (multiTooth ? '与牙模' : '')}
+            title={(design || generatedForSelection.current ? '保存并重新生成 ' : '保存并生成 ') + tooth + ' 号牙冠' + (multiTooth ? '与牙模' : '')}
             disabled={locked || designDisabled} onClick={() => void runDesign()}>
-            {designBusy ? '生成中…' : (design || generatedForSelection.current) ? '保存并重新生成' : '保存并生成'}
+            {designBusy ? '生成中…' : '保存'}
           </button>}
           {editing && !trimView && <button className="primary-action" disabled={locked || !crownBuffers || !!pendingEdit}
             data-testid="save-crown-draft" title={pairedCrown?'在本机浏览器保存双颌、原冠、编辑记录与设计需求':'在此浏览器保存当前单冠及保护区，可从设计需求继续编辑。上下颌、牙模和撤销历史不随草稿保存。'}
-            onClick={()=>void saveActiveCrown()}>{savingCrown?'保存中…':needsContactReview ? '保存草稿' : '保存'}</button>}
+            onClick={()=>void saveActiveCrown()}>{savingCrown?'保存中…':'保存'}</button>}
           {inOverview && !crownBuffers && <button className="primary-action" disabled={locked || !selected}
             onClick={()=>chooseGroup(0)}>继续修整</button>}
           {(inOverview || inspectBoth) && crownBuffers && <button className="primary-action"
