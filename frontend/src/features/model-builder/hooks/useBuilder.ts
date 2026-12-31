@@ -102,7 +102,7 @@ export function useBuilder(arch: Arch, files: File[], request?: Job) {
     w.postMessage({ action: 'build', settings: options, id: ++sequence.current } satisfies Request)
   }
 
-  async function open(file: File) {
+  async function open(file: File, restarted = false) {
     const id = ++sequence.current
     worker.current?.terminate()
     worker.current = null
@@ -111,17 +111,27 @@ export function useBuilder(arch: Arch, files: File[], request?: Job) {
     setOutput(undefined)
     setFailure(undefined)
     setLoaded(job)
-    setBusy(preparation ? '同步预备体修整并核对口扫' : '清理口扫并拟合咬合平面')
+    setBusy(restarted ? '正在重新连接牙模计算模块' :
+      preparation ? '同步预备体修整并核对口扫' : '清理口扫并拟合咬合平面')
     try {
       if (!/\.(stl|ply|obj)$/i.test(file.name)) throw Error('请选择 STL、PLY 或 OBJ 口扫文件')
       const bytes = await file.arrayBuffer()
       if (sequence.current !== id) return
       const w = new Worker(new URL('../workers/builderWorker.ts', import.meta.url), { type: 'module' })
       worker.current = w
-      w.onerror = () => {
+      let opened = false
+      w.onerror = w.onmessageerror = () => {
         if (worker.current !== w) return
+        // Retry a lost worker startup once, from the original file. Never
+        // replay a geometry rejection, a download, or a superseded request.
+        if (!opened && !restarted && id === sequence.current) {
+          void open(file, true)
+          return
+        }
+        active.current = undefined
+        setOutput(undefined)
         setBusy('')
-        setFailure({ message: '几何内核运行中断，请重新导入单颌文件' })
+        setFailure({ message: '牙模计算中断，请重试。若工作台刚更新，请保存修改并重新打开工作台。' })
         worker.current = null
         w.terminate()
       }
@@ -148,7 +158,7 @@ export function useBuilder(arch: Arch, files: File[], request?: Job) {
         }
         switch (data.action) {
           case 'error': setFailure({ settings: request?.requested, message: data.error }); break
-          case 'open': setSource(data); break
+          case 'open': opened = true; setSource(data); break
           case 'export': {
             if (!request || !('download' in request)) return
             const url = URL.createObjectURL(new Blob([data.bytes], { type: 'model/stl' }))

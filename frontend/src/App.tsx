@@ -1,6 +1,6 @@
 import { patchColors, readReference, scanColors, type CaseReference } from './lib/scanCase';
 import { scanBundle, scanTexture, selectJawScans, selectPreparationScans } from './lib/scanSelection';
-import { locatePreparation, preparationAxes } from './lib/preparationAxis';
+import { clearPath, locatePreparation, marginSearchDegrees, preparationAxes, prepareInsertion } from './lib/preparationAxis';
 import { lazy, Suspense, useEffect, useMemo, useRef, useState } from 'react';
 import { MarginStroke, marginHandles, moveMarginAt, rememberMargin, restoreMargin, type MarginHistory } from './lib/margin';
 import { finalizeRedraw, redrawMargin } from './lib/marginRedraw';
@@ -391,12 +391,15 @@ export default function App() {
   const [editCanUndo, setEditCanUndo] = useState(false);
   const [editMultiSource, setEditMultiSource] = useState(false);
   const [sculptKind, setBrushKind] = useState<Exclude<BrushKind,'drag'>>('add');
+  const [brushOptions, setBrushOptions] = useState(false);
   const [exportStatus, setExportStatus] = useState<string | null>(null);
   const [exportBusy, setExportBusy] = useState(false);
 
   const [seed, setSeed] = useState<[number, number, number] | null>(null);
   const automaticSeed = useRef<typeof seed>(null);
   const [axis, setAxis] = useState<number[] | null>(null);
+  // Keep a manually applied or registered case direction authoritative.
+  const fixedInsertion = useRef(false);
   const [marginPoints, setMarginPoints] = useState<Float32Array | null>(null);
   const [marginHistory, setMarginHistory] = useState<MarginHistory>({ past: [], future: [] });
   const marginStroke = useRef<MarginStroke | null>(null);
@@ -612,6 +615,7 @@ export default function App() {
   }, []);
 
   const pointCount = marginPoints ? Math.floor(marginPoints.length / 3) : 0;
+  useEffect(() => { setBrushOptions(false); }, [tool, selected, importMode]);
   const handles = useMemo(() => marginHandles(pointCount), [pointCount]);
   const handleCount = handles.length;
   useEffect(() => {
@@ -1361,9 +1365,13 @@ export default function App() {
     setTransformStatus(null);
     try {
       if (!axis) throw Error('请先设置就位方向');
-      const report = await client.call<AxisAnalyzeResult>('analyze_axis', { axis, points: pts });
-      if (token !== designTokenRef.current || marginVersion !== marginVersionRef.current) return;
-      if (!report.overhang || report.obstructions.length) {
+      const current = () => token === designTokenRef.current && marginVersion === marginVersionRef.current &&
+        clientRef.current === client && marginPointsRef.current === pts && toothRef.current === code;
+      const automatic = !fixedInsertion.current && !design && !generatedForSelection.current;
+      const checked = await prepareInsertion(client, axis, pts, automatic, current);
+      if (!checked || !current()) return;
+      const {report} = checked;
+      if (!clearPath(report)) {
         showSurvey(report);
         setGroup(0);
         setOverview(false);
@@ -1372,8 +1380,20 @@ export default function App() {
         setMarginEditMode(false);
         setDetection(null);
         setAlpha(a => ({...a, focus:100}));
-        setAxisStatus('生成已暂停。请优化或手动调整就位道，也可返回边缘线编辑。');
+        const reason = !report.overhang || !report.regionFaces ? '未识别完整的预备体区域。'
+          : automatic ? '自动搜索后仍有悬突，请调整边缘线或就位道。'
+          : '所选方向有悬突，已保留该方向。请优化就位道或调整边缘线。';
+        setAxisStatus(null);
+        setDesignStatus('牙冠生成已暂停。' + reason);
         return;
+      }
+      if (checked.applied) {
+        const applied = checked.applied;
+        setAxis(applied);
+        setWorkingSide(applied[2] < 0 ? -1 : 1);
+        setMarginMeta(prev => prev ? {...prev,axis:applied} : prev);
+        showSurvey(report, false);
+        setAxisStatus(`已自动调整就位道 ${checked.tilt.toFixed(1)}°，悬突 ${checked.previousDepth.toFixed(4)} → ${report.overhang!.depth.toFixed(4)} mm。边缘线已保留。`);
       }
       const params = revised ? {...paramsRef.current,plan:revised} : paramsRef.current;
       // The print jobs only need the scan and surveyed curve. Start them
@@ -1913,6 +1933,8 @@ export default function App() {
       setLayerOpen(window.innerWidth > 760);
       setToolsOpen(window.innerWidth > 760);
       const direction = { upper: isUpperFdi(code), plateau: !!item?.isPrep, sources: parts };
+      fixedInsertion.current = !!reference?.axis;
+      setAxisStatus(null);
       const current = () => token === detectTokenRef.current;
       initialSurvey.current = null;
       let m: MarginDetectResult;
@@ -2113,6 +2135,7 @@ export default function App() {
     setAxisStatus(null);
     try {
       const applied = await client.call<number[]>('set_axis', { axis: unit });
+      fixedInsertion.current = true;
       const arr = Array.from(applied);
       setAxis(arr);
       setWorkingSide(arr[2] < 0 ? -1 : 1);
@@ -2154,7 +2177,7 @@ export default function App() {
       const opt = await client.call<OptimizeAxisResult>('optimize_axis', {
         axis: base,
         points,
-        maxTiltDeg: 15,
+        maxTiltDeg: marginSearchDegrees,
       });
       const ana = opt.after ?? await client.call<AxisAnalyzeResult>('analyze_axis', { axis: opt.axis, points });
       if (points && points !== marginPointsRef.current) return;
@@ -2163,6 +2186,7 @@ export default function App() {
         return;
       }
       const applied = await client.call<number[]>('set_axis', { axis: opt.axis });
+      fixedInsertion.current = true;
       const arr = Array.from(applied);
       showSurvey(ana);
       setAxis(arr);
@@ -3902,6 +3926,8 @@ export default function App() {
   const pendingModels = designBusy && !hasDesign ? buildingModels : undefined;
   const canBuildArch = multiTooth && !direct && !crownBuffers && !hasDesign && !pendingModels &&
     caseFiles.length > 0 && caseFiles.length === sources.length && caseFiles.length <= 2;
+  const needsPrintTarget = plan.range !== '全颌' && !marginPoints && !(selected && toothRegion);
+  const canPrintNow = canBuildArch && !locked && !pendingEdit && !needsPrintTarget && !adjustArch;
   const archOnly = !!adjustArch && canBuildArch;
   const targetPoint = useMemo(() => {
     if (!mesh || !multiTooth) return;
@@ -3928,6 +3954,14 @@ export default function App() {
   // Only the assembly hides duplicate scans by default. Editing, contact
   // analysis and jaw motion retain their existing original-mesh inputs.
   const assembly = inOverview && !detection;
+  const failedPrint = models.parts.some(({job}) => !!job.error);
+  const pendingPrint = models.parts.filter(({job}) => !job.valid && !job.error);
+  useEffect(() => {
+    if (assembly && failedPrint) {
+      setLayerOpen(true);
+      setReviewOpen(true);
+    }
+  }, [assembly, failedPrint]);
   // Showing a separate die hides the matching arch. If the next revision
   // only has a validated arch, clear that exclusive selection once, without
   // overriding later opacity edits or affecting the opposing jaw.
@@ -4051,6 +4085,7 @@ export default function App() {
       setCrownXray(false);
       setFitView(null);
       setDesign(res);
+      fixedInsertion.current = true;
       setAxis(res.axis);
       setWorkingSide(res.axis[2]<0?-1:1);
       setMarginMeta(m=>m?{...m,axis:res.axis}:m);
@@ -4324,16 +4359,22 @@ export default function App() {
     sculptQueueRef.current.push({kind:'mask', op});
     void drainSculptQueue();
   };
+  const brushSettingsButton = tool === 'sculpt' && (editCrown || design) &&
+    <button type="button" aria-label="笔刷设置与保护" title="笔刷设置与保护" data-testid="brush-settings"
+      aria-expanded={brushOptions} className="brush-settings-toggle"
+      disabled={strokeActive} onClick={()=>setBrushOptions(v=>!v)}><Icon name="sliders" size={16}/></button>;
   const historyTools = tool === 'margin' || tool === 'sink' ? marginActions :
     tool === 'model' ? <div className="margin-actions">
       <button aria-label="撤销模型编辑" disabled={!reconCanUndo || locked} onClick={()=>void reconOp('undo')}><Icon name="undo"/></button>
       <button aria-label="重置模型" disabled={!reconCanUndo || locked} onClick={()=>void reconOp('reset')}><Icon name="reset"/></button>
     </div> : tool === 'sculpt' && maskMode ? <div className="margin-actions">
+      {brushSettingsButton}
       <button data-testid="mask-undo" aria-label="撤销区域保护" title="撤销区域保护" disabled={locked}
         onClick={()=>changeMask('undo')}><Icon name="undo"/></button>
       <button data-testid="mask-clear" aria-label="清空区域保护" title="清空区域保护" disabled={locked || !protectedCount}
         onClick={()=>changeMask('clear')}><Icon name="reset"/></button>
     </div> : group === 1 ? <div className="margin-actions">
+      {brushSettingsButton}
       <button data-testid="sculpt-undo" aria-label="撤销冠编辑" title="撤销冠编辑" disabled={locked || !(direct ? editCanUndo : crownOverride?.canUndo || sculptSteps)}
         onClick={()=>crownOverride ? void undoCrownEdit() : void sculptOp('undo')}><Icon name="undo"/></button>
       <button data-testid="sculpt-redo" aria-label="重做雕刻" title="重做雕刻"
@@ -4918,18 +4959,21 @@ export default function App() {
                 </div>}
               </>}
               {canBuildArch && <button type="button" className="build-from-scan" data-testid="build-arch-only"
-                title={plan.range !== '全颌' && !marginPoints && !(selected && toothRegion)
+                title={needsPrintTarget
                   ? '半颌或局部需先点选目标牙' : '先生成一体牙模。分离代型随牙冠设计生成。'}
-                disabled={locked || !!pendingEdit || (plan.range !== '全颌' && !marginPoints && !(selected && toothRegion))}
+                disabled={!canPrintNow}
                 onClick={()=>setAdjustArch(models.arch)}><Icon name="cube" size={17}/>先生成牙模<Icon name="next" size={14}/></button>}
               {models.issue && <p className="warn-box">{models.issue}
                 {archOnly && <button className="line-action" onClick={()=>setAdjustArch(undefined)}>关闭</button>}</p>}
+              {assembly && !reviewOpen && pendingPrint.length > 0 && <p role="status" className="hint" data-testid="print-progress">
+                牙冠已生成，{pendingPrint.map(({arch,job}) => names[arch]+'正在'+(job.busy || '准备牙模')).join('，')}…
+              </p>}
               {(!!design || !!contactSummary || (!archOnly && models.parts.length > 0)) && <>
                 <button type="button" className="review-toggle" data-testid="model-review"
                   aria-expanded={reviewOpen} onClick={()=>setReviewOpen(v=>!v)}>
                   {models.parts.length ? '牙模检查与调整' : '设计核查'}
-                  {(blocked || needsContactReview || models.warnings.length>0) &&
-                    <strong role="status">{blocked ? '未封闭' : '需复核'}</strong>}
+                  {(failedPrint || blocked || needsContactReview || models.warnings.length>0) &&
+                    <strong role="status">{failedPrint ? '牙模失败' : blocked ? '未封闭' : '需复核'}</strong>}
                   <Icon name="next" size={14}/>
                 </button>
                 {reviewOpen && <section className="layer-reports">
@@ -4950,6 +4994,7 @@ export default function App() {
                   </details>}
                   {design && <details className="check-info" data-testid="prescription-report">
                     <summary>设计需求与生成核查</summary>
+                    {axisStatus?.startsWith('已自动调整就位道') && <p className="hint">{axisStatus}</p>}
                     {design.manufacturingReport.split('\n').map((line,i)=>
                       <p key={i} className={/请复核|无法核查/.test(line)?'warn-box':'hint'}>{line}</p>)}
                     <p className="hint">{modelCheck}</p>
@@ -5758,9 +5803,7 @@ export default function App() {
                     <div className="transform-box" data-testid="sculpt-panel">
                       {brushRow}
                       {brushSize}
-                      <details className="brush-advanced" data-testid="brush-advanced">
-                        <summary>笔刷设置与保护{sculptMode && (refineMode || maskMode)
-                          ? ' · '+(refineMode?'优化局部网格':maskMode==='paint'?'涂保护':'擦保护') : ''}</summary>
+                      {brushOptions && <div className="brush-advanced" data-testid="brush-options">
                         {brushProfileControls}
                         <div className="switch-row protection-mode" role="group" aria-label="修改保护">
                           <button data-testid="brush-paint" disabled={locked} aria-pressed={maskMode==='paint' && sculptMode}
@@ -5772,7 +5815,8 @@ export default function App() {
                           aria-pressed={refineMode && sculptMode} disabled={locked} onClick={()=>chooseBrush('refine')}>
                           优化局部网格
                         </button>
-                      </details>
+                      </div>}
+                      {!brushOptions && maskMode && <p className="hint">当前工具 · {maskMode==='paint'?'涂保护':'擦保护'}</p>}
                       {protectionInfo}
                       {refineMode && <p className="hint">单击外冠，优化平缓、未保护区域的细长三角面。</p>}
                       {editCrown && !editCrown.outerOffset && <p className="hint">未识别内冠分区，请避开内壁和颈缘，编辑后复核壁厚。</p>}
@@ -5973,6 +6017,9 @@ export default function App() {
             <div role="status" className={'notice ' + (locked ? 'working' : '')}>
               {locked && <i />}
               {status}
+              {canPrintNow && (awaitingPick || designStatus || marginStatus) &&
+                <button type="button" data-testid="print-without-crown"
+                  onClick={()=>setAdjustArch(models.arch)}>仅生成一体牙模</button>}
               {error ? <button onClick={() => setError(null)}>关闭</button>
                 : designStatus && !locked && <button onClick={()=>setDesignStatus(null)}>关闭</button>}
             </div>

@@ -38,6 +38,8 @@
 .studio .trim-dock .tool-body { flex:0 0 auto; overflow:visible; padding:8px }
 .trim-dock .float-card { border:1px solid #dfe5f0; box-shadow:0 3px 11px #20324912; border-radius:10px }
 .trim-heading button[aria-expanded=false] svg { transform:rotate(180deg) }
+.trim-heading button.brush-settings-toggle svg { transform:none }
+.trim-heading button.brush-settings-toggle[aria-expanded=true] { color:#345fff; background:#edf3ff; border-radius:5px }
 .trim-row { height:clamp(34px,4.6vh,45px); font-weight:500; color:#617391 }
 .trim-row svg:first-child { color:#73839b }
 .trim-row[aria-expanded=true] svg { color:inherit }

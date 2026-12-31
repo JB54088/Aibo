@@ -4,8 +4,9 @@ import { scanRole } from '../../../lib/scanSelection'
 import { assignScan, suggestScans, type Assignment } from '../scanAssignment'
 import type { ScanResult } from '../scanPreflight'
 import { names } from '../casePlan'
+import { loadModelBuilder } from './loadModelBuilder'
 
-const ScanPrint = lazy(() => import('./ModelBuilder').then(m => ({ default:m.ScanPrint })))
+const ScanPrint = lazy(() => loadModelBuilder().then(m => ({ default:m.ScanPrint })))
 
 // Keep the identifying suffix visible even for long scanner project names.
 function optionLabel(file: File, paired: boolean) {

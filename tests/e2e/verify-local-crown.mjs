@@ -40,7 +40,8 @@ try {
   await page.getByLabel('目标牙位',{exact:true}).selectOption(tooth)
   const [dialog]=await Promise.all([page.waitForEvent('filechooser'),button('导入扫描模型').click()])
   await dialog.setFiles(files)
-  await id('scan-preflight').filter({hasText:'牙模预检'}).waitFor()
+  // Clean scans have no warning panel after preflight.
+  await page.locator('.scan-preflight.checking').waitFor({state:'hidden'})
   await button('下一步').click()
   await page.locator('.req-footer .primary-action').click()
   await page.waitForFunction(()=>window.__aierState().pointCount>0)
@@ -48,12 +49,19 @@ try {
   await page.getByText('自动定位候选',{exact:false}).first().waitFor()
   await button('模型与视角设置').click()
   await page.getByText(/悬突超限|边缘就位检查通过/).first().waitFor()
-  if(!await button('按边缘线优化就位道').isVisible())await button('就位道编辑').click()
-  await button('按边缘线优化就位道').click()
-  await page.waitForFunction(()=>!!window.__aierState().axisStatus&&!window.__aierState().axisBusy)
-  await page.getByText('边缘就位检查通过',{exact:false}).first().waitFor()
+  const blocked=await page.getByText('悬突超限',{exact:true}).first().isVisible()
+  if(process.env.AIBO_MANUAL_AXIS){
+    if(!await button('按边缘线优化就位道').isVisible())await button('就位道编辑').click()
+    await button('按边缘线优化就位道').click()
+    await page.waitForFunction(()=>!!window.__aierState().axisStatus&&!window.__aierState().axisBusy)
+    await page.getByText('边缘就位检查通过',{exact:false}).first().waitFor()
+  }
   await id('design-btn').click()
   await page.waitForFunction(()=>window.__aierViewport?.printInfo().length===3,undefined,{timeout:300000})
+  if(blocked&&!process.env.AIBO_MANUAL_AXIS){
+    assert.match(await page.evaluate(()=>window.__aierState().axisStatus),/已自动调整就位道/)
+    console.log('PASS one-click margin constrained axis search and paired print')
+  }
   const fit=id(Number(tooth)<30?'print-upper':'print-lower')
   const checkFit=async label=>{
     const toggle=id('model-review')

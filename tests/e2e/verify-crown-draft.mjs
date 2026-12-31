@@ -69,7 +69,7 @@ async function verifyDraft(start,x,y){
   await page.waitForFunction(s=>window.__aierState().editCrown.checksum===s,edited)
   assert(await id('sculpt-redo').isDisabled())
   console.log('PASS pointer held, on-mesh updates before release, undo and redo')
-  await id('brush-advanced').locator('summary').click()
+  await id('brush-settings').click()
   await id('brush-paint').click()
   await page.mouse.click(x,y)
   await page.waitForFunction(()=>!window.__aierState().sculptBusy && window.__aierViewport.sculptInfo().maskVisible)

@@ -5,4 +5,4 @@ export { preparationSync } from './preparationSync'
 export type { Arch } from './types'
 
 // Keep the print editor and its 3D preview out of the initial bundle.
-export const loadModelBuilder = () => import('./components/ModelBuilder')
+export { loadModelBuilder } from './components/loadModelBuilder'

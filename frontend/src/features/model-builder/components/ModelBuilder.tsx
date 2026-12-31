@@ -266,7 +266,8 @@ function Jaw({ job, visible, fit, raw }: { job: Builder; visible: boolean; fit?:
         {report.baseNotice && <strong>当前为备用实心牙模，请先复核实际范围和结构。</strong>}
         {report.dieFaces != null && <span>　独立代型 {report.dieFaces.toLocaleString()} 面</span>}
       </> : <span>{error ? '检查未通过，已禁止导出' : message}</span>}</div>
-      <button disabled={!source} onClick={() => update({})}>重新计算</button>
+      {error ? <button disabled={!!busy} onClick={job.retry}>重试</button> :
+        <button disabled={!source} onClick={() => update({})}>重新计算</button>}
       {valid?.die && <button disabled={!!busy || !!error || placing != null} onClick={() => download(true)}>导出代型 STL</button>}
       <button className="mb-primary" disabled={!valid || !!busy || !!error || placing != null} onClick={() => download()}>
         {report?.baseNotice ? '导出'+names[arch]+'备用实心牙模' :

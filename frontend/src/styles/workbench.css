@@ -1044,6 +1044,13 @@ p {
   flex: none;
   color: #375ffc;
 }
+.build-notice {
+  position:fixed; bottom:16px; left:50%; transform:translateX(-50%); z-index:50;
+  display:flex; gap:10px; align-items:center; width:max-content; max-width:92vw;
+  padding:10px 14px; font-size:13px; border:1px solid #c7d7fa; border-radius:8px;
+  background:#fff; color:#263c68; box-shadow:var(--shadow);
+}
+.build-notice a,.build-notice button { flex:none; color:#315cde }
 .working i {
   width: 15px;
   height: 15px;

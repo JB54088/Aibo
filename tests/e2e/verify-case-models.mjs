@@ -94,7 +94,9 @@ try {
   assert.deepEqual(await page.getByRole('group',{name:'牙冠笔刷'}).getByRole('button').allTextContents(),['添加','去除','光滑','平滑'])
   for(const removed of ['feature','rbf','drag'])assert.equal(await page.getByTestId('brush-'+removed).count(),0)
   assert.equal(await page.getByTestId('brush-paint').isVisible(),false)
-  await page.getByTestId('brush-advanced').locator('summary').click()
+  assert.equal(await page.getByTestId('brush-advanced').count(),0)
+  assert.equal(await page.getByTestId('brush-options').count(),0)
+  await page.getByTestId('brush-settings').click()
   const before = await page.evaluate(()=>window.__aierState().editCrown.checksum)
   const [rimX,rimY] = await page.evaluate(()=>window.__aierViewport.crownExtremeScreenPoint([0,0,-1]))
   for (const kind of ['add','remove','smooth','flatten']) {

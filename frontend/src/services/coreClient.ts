@@ -18,6 +18,7 @@ export class CoreClient {
   private candidate?: CoreClient;
   private disposed = false;
   private worker: Worker;
+  private failure?: Error;
   private seq = 0;
   private pending = new Map<
     number,
@@ -32,6 +33,7 @@ export class CoreClient {
   }
 
   private attach() {
+    this.failure = undefined;
     this.worker.onmessage = (event: MessageEvent<CoreResponse>) => {
       const res = event.data;
       const slot = this.pending.get(res.id);
@@ -40,12 +42,16 @@ export class CoreClient {
       if (res.ok) slot.resolve(res.result, res.fittedTemplate);
       else slot.reject(new Error(res.error));
     };
-    this.worker.onerror = (event) => {
+    const failed = (detail?: string) => {
+      this.failure = new Error(detail || '几何内核加载失败或已中断，请保存当前修改并重新打开工作台。');
       for (const [, slot] of this.pending) {
-        slot.reject(new Error(event.message || '核心 Worker 出错'));
+        slot.reject(this.failure);
       }
       this.pending.clear();
+      this.worker.terminate();
     };
+    this.worker.onerror = event => failed(event.message);
+    this.worker.onmessageerror = () => failed('几何计算结果无法读取，请重新打开工作台。');
   }
 
   call<T>(
@@ -54,6 +60,7 @@ export class CoreClient {
     transfer?: Transferable[]
   ): Promise<T> {
     if (this.disposed) return Promise.reject(new Error('计算已取消'));
+    if (this.failure) return Promise.reject(this.failure);
     // Keep an independent input copy before postMessage detaches a transferred scan.
     const step: Step | null = replayable.has(method)
       ? {method,args: structuredClone(args)} : null;

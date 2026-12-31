@@ -5,6 +5,7 @@ import { existsSync, readFileSync, readdirSync, realpathSync, statSync } from 'n
 import { fileURLToPath } from 'node:url'
 import { parseArgs } from 'node:util'
 import { openWindowsPreview } from './open-windows-preview.mjs'
+import { previewAssets } from './preview-assets.mjs'
 
 const root = realpathSync(fileURLToPath(new URL('../..',import.meta.url)))
 process.chdir(root)
@@ -87,6 +88,12 @@ async function main() {
   try {
     const server = await preview({
       root:root+'/frontend',
+      plugins:local ? [{
+        name:'aibo:keep-open-cases',
+        configurePreviewServer(server) {
+          server.middlewares.use(previewAssets(root+'/frontend/dist',port))
+        },
+      }] : [],
       preview:{host,port,strictPort:true,open:!!values.open && !windowsOpen,headers:{'X-Aibo-Preview':identity}},
     })
     server.printUrls()
